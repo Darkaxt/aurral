@@ -1,3 +1,4 @@
+import { isLifecycleEnabled } from "../lifecycleAdmission.ts";
 import { lifecycleProtectionReason } from "../lifecycleProtection.ts";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -536,7 +537,11 @@ export async function applyCleanupItem(
   context: CleanupApplyContext,
 ) {
   // minipc fork: Clean up never renames, retags or removes a protected file.
-  const protection = await lifecycleProtectionReason(path.resolve(item.sourcePath));
+  // Only when the lifecycle runs: an await here shifts the timing upstream's
+  // Clean up (and its tests) were written for.
+  const protection = isLifecycleEnabled()
+    ? await lifecycleProtectionReason(path.resolve(item.sourcePath))
+    : null;
   if (protection)
     return {
       status: "skipped",
