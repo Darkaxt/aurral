@@ -1,0 +1,719 @@
+import { useId, useState, type FormEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { parseResponse, type InferResponseType } from "hono/client";
+import { CONNECT_SLUG_PATTERN } from "../../../../../lib/connectTokens.ts";
+import { ConfirmModal } from "../../../components/ConfirmModal";
+import { DotLoader } from "../../../components/DotLoader";
+import PillToggle from "../../../components/PillToggle";
+import { ExternalLink } from "../../../components/icons";
+import { useHubLink } from "../../../components/PlayerFriends";
+import { useAuth } from "../../../contexts/AuthContext";
+import { useToast } from "../../../contexts/ToastContext";
+import { SettingsLink } from "../../../navigation/settingsRoute";
+import { queryKeys } from "../../../queryClient.ts";
+import { connectClient } from "../../../utils/api/clients/connect.ts";
+import { readApiError } from "../../../utils/api/errors.ts";
+import { HOSTED } from "../../../utils/server.ts";
+import { ConnectAddressRow } from "../components/ConnectAddressRow";
+import { HubLinkStartRow } from "../components/HubLinkGroup";
+import { SettingsCommitInput, SettingsInput } from "../components/SettingsField";
+import {
+  SettingsActions,
+  SettingsGroup,
+  SettingsNote,
+  SettingsPage,
+  SettingsRow,
+} from "../SettingsLayout";
+
+type ConnectStatus = InferResponseType<typeof connectClient.$get, 200>;
+
+const STATUS_POLL_MS = 3000;
+const CONNECT_DOCS = "https://docs.aurral.org/using/connect/";
+const SLUG_HELP = "3 to 32 lowercase letters, numbers, or hyphens.";
+const RETRYING_STATES = new Set<ConnectStatus["state"]>([
+  "connecting",
+  "error",
+  "subscription_required",
+]);
+const SLUG_ERROR_CODES = new Set([
+  "slug_invalid",
+  "slug_reserved",
+  "slug_not_allowed",
+  "slug_taken",
+]);
+
+const HUB_SIGN_IN_HELP =
+  "People here who link their aurral.org account can sign in on music.aurral.org without a password.";
+
+const normalizeSlugInput = (value: string) => value.trim().toLowerCase();
+
+const hostOfUrl = (url: string | null, slug: string | null, domain: string) => {
+  if (url) {
+    try {
+      return new URL(url).host;
+    } catch {}
+  }
+  return slug ? `${slug}.${domain}` : domain;
+};
+
+export function useConnectNeedsAttention({ enabled = true }: { enabled?: boolean } = {}) {
+  const query = useQuery({
+    queryKey: queryKeys.connectStatus,
+    queryFn: ({ signal }) => parseResponse(connectClient.$get({}, { init: { signal } })),
+    enabled,
+    staleTime: 60_000,
+  });
+  const data = query.data;
+  return Boolean(
+    data?.enabled &&
+    (!data.available ||
+      data.state === "subscription_required" ||
+      data.state === "replaced" ||
+      data.state === "error"),
+  );
+}
+
+function connectErrorInfo(error: unknown) {
+  const failure = readApiError(error);
+  const code = failure.error;
+  const message = failure.message || failure.text || "Couldn't reach aurral.org. Try again.";
+  return { code, message, isSlugError: Boolean(code && SLUG_ERROR_CODES.has(code)) };
+}
+
+function LinkedBillingHelp({ handle, hubOrigin }: { handle: string | null; hubOrigin: string }) {
+  const accountUrl = `${hubOrigin}/account`;
+  if (!handle) {
+    return (
+      <a href={accountUrl} target="_blank" rel="noopener noreferrer" className="settings-link">
+        Manage billing
+      </a>
+    );
+  }
+  return (
+    <>
+      Linked as @{handle}
+      {"\u00A0·\u00A0"}
+      <a href={accountUrl} target="_blank" rel="noopener noreferrer" className="settings-link">
+        Manage billing
+      </a>
+    </>
+  );
+}
+
+function SetupIntro() {
+  return (
+    <>
+      Give this server its own address, like https://home.aurral.dev, so everyone on it can listen
+      away from home with no router setup. You don&apos;t need it at home.{" "}
+      <a href={CONNECT_DOCS} target="_blank" rel="noopener noreferrer" className="settings-link">
+        How it works
+      </a>
+    </>
+  );
+}
+
+function useConnectAccount(userId: number | undefined) {
+  return useQuery({
+    queryKey: queryKeys.connectAccount(userId),
+    queryFn: ({ signal }) => parseResponse(connectClient.account.$get({}, { init: { signal } })),
+    enabled: userId != null,
+    refetchOnWindowFocus: "always",
+  });
+}
+
+function SetupConnect({
+  status,
+  handle,
+  userId,
+  onEnabled,
+}: {
+  status: ConnectStatus;
+  handle: string;
+  userId: number | undefined;
+  onEnabled: (next: ConnectStatus) => void;
+}) {
+  const formId = useId();
+  const { showSuccess } = useToast();
+  const [name, setName] = useState(status.name || "Home Server");
+  const [slug, setSlug] = useState(status.slug || handle.replace(/_/g, "-"));
+  const [allowHubSignIn, setAllowHubSignIn] = useState(true);
+  const [slugError, setSlugError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const accountQuery = useConnectAccount(userId);
+
+  const enable = useMutation({
+    mutationFn: (payload: {
+      name: string;
+      slug: string;
+      allowHubSignIn: boolean;
+      startTrial: boolean;
+    }) => parseResponse(connectClient.enable.$post({ json: payload })),
+    onSuccess: (next) => {
+      setSlugError(null);
+      setFormError(null);
+      onEnabled(next);
+      showSuccess("Aurral Connect is on");
+    },
+    onError: (error) => {
+      const info = connectErrorInfo(error);
+      if (info.isSlugError) {
+        setSlugError(info.message);
+        setFormError(null);
+      } else {
+        setFormError(info.message);
+      }
+    },
+  });
+
+  const entitlement = accountQuery.data?.account?.entitlement ?? null;
+  const serverCount = accountQuery.data?.account?.serverCount ?? 0;
+  const alreadySubscribed = entitlement?.active === true;
+  const trialAvailable = entitlement ? entitlement.trialAvailable : true;
+  const normalizedSlug = normalizeSlugInput(slug);
+  const slugValid = CONNECT_SLUG_PATTERN.test(normalizedSlug);
+  const canSubmit = name.trim().length > 0 && slugValid && !enable.isPending;
+  const mustSubscribe = !alreadySubscribed && !trialAvailable;
+
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!slugValid) {
+      setSlugError(`Use ${SLUG_HELP}`);
+      return;
+    }
+    setSlugError(null);
+    setFormError(null);
+    enable.mutate({
+      name: name.trim(),
+      slug: normalizedSlug,
+      allowHubSignIn,
+      startTrial: !alreadySubscribed && trialAvailable,
+    });
+  };
+
+  const linkedAs = `Linked as @${handle}.`;
+  const ctaNote = alreadySubscribed
+    ? `Linked as @${handle}${entitlement ? `\u00A0·\u00A0${serverCount} of ${entitlement.maxServers} servers used` : ""}`
+    : mustSubscribe
+      ? `$5/month or $50/year. Come back here once you've subscribed. ${linkedAs}`
+      : `No card needed. Then $5/month or $50/year to keep it. ${linkedAs}`;
+
+  return (
+    <SettingsGroup title="Set up Aurral Connect" note={<SetupIntro />}>
+      <form onSubmit={handleSubmit}>
+        <SettingsRow
+          label="Server name"
+          htmlFor={`${formId}-name`}
+          help="Shown when you pick a server on music.aurral.org."
+        >
+          <SettingsInput
+            id={`${formId}-name`}
+            type="text"
+            maxLength={64}
+            autoComplete="off"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+          />
+        </SettingsRow>
+        <SettingsRow
+          label="Address"
+          htmlFor={`${formId}-slug`}
+          help={
+            slugError ??
+            (normalizedSlug
+              ? `Your server will be at https://${normalizedSlug}.${status.connectDomain}.`
+              : SLUG_HELP)
+          }
+          tone={slugError ? "error" : "default"}
+        >
+          <SettingsInput
+            id={`${formId}-slug`}
+            type="text"
+            maxLength={32}
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            suffix={`.${status.connectDomain}`}
+            value={slug}
+            onChange={(event) => {
+              setSlug(event.target.value);
+              if (slugError) setSlugError(null);
+            }}
+          />
+        </SettingsRow>
+        <SettingsRow
+          label="Sign in with aurral.org"
+          htmlFor={`${formId}-hub-signin`}
+          help={HUB_SIGN_IN_HELP}
+        >
+          <PillToggle
+            id={`${formId}-hub-signin`}
+            checked={allowHubSignIn}
+            aria-label="Sign in with aurral.org"
+            onChange={(event) => setAllowHubSignIn(event.target.checked)}
+          />
+        </SettingsRow>
+        {formError ? (
+          <SettingsNote tone="error">
+            {formError}{" "}
+            <a
+              href={`${status.hubOrigin}/account`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="settings-link"
+            >
+              Manage on aurral.org
+            </a>
+          </SettingsNote>
+        ) : null}
+        <SettingsActions>
+          {mustSubscribe ? (
+            <a
+              href={`${status.hubOrigin}/account`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-primary btn-sm"
+            >
+              Subscribe on aurral.org
+              <ExternalLink aria-hidden="true" />
+            </a>
+          ) : (
+            <button type="submit" className="btn btn-primary btn-sm" disabled={!canSubmit}>
+              {enable.isPending ? <DotLoader size="xs" label={null} /> : null}
+              {enable.isPending
+                ? "Turning on…"
+                : alreadySubscribed
+                  ? "Turn on Aurral Connect"
+                  : "Start 14-day free trial"}
+            </button>
+          )}
+          <span className="settings-group__note">{ctaNote}</span>
+        </SettingsActions>
+      </form>
+    </SettingsGroup>
+  );
+}
+
+function ActiveConnect({
+  status,
+  handle,
+  userId,
+  onUpdated,
+}: {
+  status: ConnectStatus;
+  handle: string | null;
+  userId: number | undefined;
+  onUpdated: (next: ConnectStatus) => void;
+}) {
+  const formId = useId();
+  const accountQuery = useConnectAccount(userId);
+  const planStatus = accountQuery.data?.account?.entitlement.status;
+  const paidPlan = planStatus === "active" || planStatus === "past_due";
+  const { showSuccess, showError } = useToast();
+  const [slugDraft, setSlugDraft] = useState<string | null>(null);
+  const [pendingSlug, setPendingSlug] = useState<string | null>(null);
+  const [slugError, setSlugError] = useState<string | null>(null);
+  const [confirmTurnOff, setConfirmTurnOff] = useState(false);
+
+  const update = useMutation({
+    mutationFn: (payload: { name?: string; slug?: string; allowHubSignIn?: boolean }) =>
+      parseResponse(connectClient.$patch({ json: payload })),
+    onSuccess: (next, variables) => {
+      onUpdated(next);
+      if (variables.slug !== undefined) {
+        setPendingSlug(null);
+        setSlugDraft(null);
+        setSlugError(null);
+        showSuccess("Address changed");
+      } else if (variables.name !== undefined) {
+        showSuccess("Server name saved");
+      }
+    },
+    onError: (error, variables) => {
+      const info = connectErrorInfo(error);
+      if (variables.slug !== undefined) {
+        setPendingSlug(null);
+        setSlugError(info.message);
+      } else {
+        showError(info.message);
+      }
+    },
+  });
+
+  const reconnect = useMutation({
+    mutationFn: () => parseResponse(connectClient.reconnect.$post()),
+    onSuccess: (next) => {
+      onUpdated(next);
+      showSuccess("Reconnecting…");
+    },
+    onError: (error) => showError(connectErrorInfo(error).message),
+  });
+
+  const disable = useMutation({
+    mutationFn: () => parseResponse(connectClient.disable.$post()),
+    onSuccess: (next) => {
+      setConfirmTurnOff(false);
+      onUpdated(next);
+      showSuccess("Aurral Connect is off");
+    },
+    onError: (error) => showError(connectErrorInfo(error).message),
+  });
+
+  const currentSlug = status.slug ?? "";
+  const currentHost = hostOfUrl(status.connectUrl, status.slug, status.connectDomain);
+  const displayedSlug = slugDraft ?? currentSlug;
+  const normalizedDraft = normalizeSlugInput(displayedSlug);
+  const isEditingSlug = slugDraft !== null && normalizedDraft !== currentSlug;
+
+  const commitSlugDraft = () => {
+    if (slugDraft === null) return;
+    const candidate = normalizeSlugInput(slugDraft);
+    if (!candidate || candidate === currentSlug) {
+      setSlugDraft(null);
+      setSlugError(null);
+      return;
+    }
+    if (!CONNECT_SLUG_PATTERN.test(candidate)) {
+      setSlugError(`Use ${SLUG_HELP}`);
+      return;
+    }
+    setSlugError(null);
+    setPendingSlug(candidate);
+  };
+
+  const billingUrl = `${status.hubOrigin}/account`;
+  const appHost = new URL(status.appOrigin).host;
+  const turnOffWarning = `${currentHost} stops working. Nobody else can claim it for 90 days. Aurral keeps working at home.`;
+
+  return (
+    <>
+      <SettingsGroup title="Connection">
+        {status.state === "subscription_required" ? (
+          <SettingsNote tone="warning">
+            Renew on aurral.org to bring {currentHost} back online. Aurral keeps trying.
+          </SettingsNote>
+        ) : null}
+        {status.state === "replaced" ? (
+          <SettingsNote tone="warning">
+            Another copy of this server is using {currentHost}, probably one restored from a backup.
+          </SettingsNote>
+        ) : null}
+        {status.state === "error" ? (
+          <SettingsNote tone="error">
+            {status.lastError || "Couldn't reach aurral.org."} Aurral keeps trying.
+          </SettingsNote>
+        ) : null}
+
+        {status.state === "online" ? (
+          <SettingsRow
+            label="Online"
+            help={<LinkedBillingHelp handle={handle} hubOrigin={status.hubOrigin} />}
+          >
+            {!HOSTED ? (
+              <a
+                href={`${status.appOrigin}/#${status.connectUrl}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-secondary btn-sm"
+              >
+                Open {appHost}
+                <ExternalLink aria-hidden="true" />
+              </a>
+            ) : null}
+          </SettingsRow>
+        ) : status.state === "connecting" ? (
+          <SettingsRow
+            label={
+              <>
+                <DotLoader size="xs" label={null} /> Connecting…
+              </>
+            }
+            help={<LinkedBillingHelp handle={handle} hubOrigin={status.hubOrigin} />}
+          />
+        ) : status.state === "subscription_required" ? (
+          <SettingsRow
+            label="Subscription needed"
+            help={handle ? `Linked as @${handle}` : undefined}
+          >
+            <a
+              href={billingUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-primary btn-sm"
+            >
+              Manage billing
+            </a>
+          </SettingsRow>
+        ) : status.state === "replaced" ? (
+          <SettingsRow
+            label="Disconnected"
+            help={<LinkedBillingHelp handle={handle} hubOrigin={status.hubOrigin} />}
+          >
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={reconnect.isPending}
+              onClick={() => reconnect.mutate()}
+            >
+              {reconnect.isPending ? <DotLoader size="xs" label={null} /> : null}
+              Use this copy
+            </button>
+          </SettingsRow>
+        ) : (
+          <SettingsRow
+            label="Offline"
+            help={<LinkedBillingHelp handle={handle} hubOrigin={status.hubOrigin} />}
+          />
+        )}
+
+        {status.connectUrl ? <ConnectAddressRow connectUrl={status.connectUrl} /> : null}
+      </SettingsGroup>
+
+      {status.state === "online" ? (
+        <SettingsGroup title="Where to use it">
+          <SettingsRow
+            label="In a browser"
+            help={`Open ${appHost} and enter this address${
+              status.allowHubSignIn ? ", or choose Sign in with aurral.org" : ""
+            }.`}
+          />
+          <SettingsRow
+            label="Subsonic apps"
+            help="Use this address with your username and password, not an API key."
+          />
+          <SettingsRow
+            label="People on this server"
+            help="Send them this address. They sign in with their username and password, at no extra cost."
+          />
+        </SettingsGroup>
+      ) : null}
+
+      <SettingsGroup title="Server details">
+        <SettingsRow
+          label="Server name"
+          htmlFor={`${formId}-name`}
+          help="Shown when you pick a server on music.aurral.org."
+        >
+          <SettingsCommitInput
+            id={`${formId}-name`}
+            type="text"
+            maxLength={64}
+            autoComplete="off"
+            value={status.name ?? ""}
+            disabled={update.isPending}
+            onCommit={(nextName) => {
+              const trimmed = nextName.trim();
+              if (trimmed && trimmed !== status.name) update.mutate({ name: trimmed });
+            }}
+          />
+        </SettingsRow>
+        <SettingsRow
+          label="Address"
+          htmlFor={`${formId}-slug`}
+          help={
+            slugError ??
+            (isEditingSlug && normalizedDraft
+              ? `Your server will be at https://${normalizedDraft}.${status.connectDomain}.`
+              : "Changing it breaks the old address in apps and listen links.")
+          }
+          tone={slugError ? "error" : "default"}
+        >
+          <SettingsInput
+            id={`${formId}-slug`}
+            type="text"
+            maxLength={32}
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            suffix={`.${status.connectDomain}`}
+            value={displayedSlug}
+            disabled={update.isPending}
+            onChange={(event) => {
+              setSlugDraft(event.target.value);
+              if (slugError) setSlugError(null);
+            }}
+            onBlur={commitSlugDraft}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                commitSlugDraft();
+              } else if (event.key === "Escape") {
+                setSlugDraft(null);
+                setSlugError(null);
+              }
+            }}
+          />
+        </SettingsRow>
+        <SettingsRow
+          label="Sign in with aurral.org"
+          htmlFor={`${formId}-hub-signin`}
+          help={HUB_SIGN_IN_HELP}
+        >
+          <PillToggle
+            id={`${formId}-hub-signin`}
+            checked={
+              update.isPending && update.variables.allowHubSignIn !== undefined
+                ? update.variables.allowHubSignIn
+                : status.allowHubSignIn
+            }
+            disabled={update.isPending}
+            aria-label="Sign in with aurral.org"
+            onChange={(event) => update.mutate({ allowHubSignIn: event.target.checked })}
+          />
+        </SettingsRow>
+      </SettingsGroup>
+
+      <SettingsGroup>
+        <SettingsRow label="Turn off Aurral Connect" help={turnOffWarning}>
+          <button
+            type="button"
+            className="btn btn-danger btn-sm"
+            onClick={() => setConfirmTurnOff(true)}
+          >
+            Turn off
+          </button>
+        </SettingsRow>
+      </SettingsGroup>
+
+      <ConfirmModal
+        open={pendingSlug !== null}
+        title="Change address?"
+        body={`Move to ${pendingSlug ?? ""}.${status.connectDomain}? Apps and listen links using ${currentHost} stop working. Nobody else can claim ${currentHost} for 90 days.`}
+        confirmLabel="Change address"
+        busyLabel="Changing…"
+        busy={update.isPending}
+        onCancel={() => {
+          setPendingSlug(null);
+          setSlugDraft(null);
+          setSlugError(null);
+        }}
+        onConfirm={() => {
+          if (pendingSlug) update.mutate({ slug: pendingSlug });
+        }}
+      />
+
+      <ConfirmModal
+        open={confirmTurnOff}
+        title="Turn off Aurral Connect?"
+        body={
+          paidPlan
+            ? `${turnOffWarning} Your plan keeps running until you cancel it on aurral.org.`
+            : turnOffWarning
+        }
+        confirmLabel="Turn off"
+        busyLabel="Turning off…"
+        tone="danger"
+        busy={disable.isPending}
+        onCancel={() => setConfirmTurnOff(false)}
+        onConfirm={() => disable.mutate()}
+      />
+    </>
+  );
+}
+
+export function ConnectSection() {
+  const { user } = useAuth();
+  const queryClient = useQueryClient();
+  const hubLink = useHubLink();
+  const statusQuery = useQuery({
+    queryKey: queryKeys.connectStatus,
+    queryFn: ({ signal }) => parseResponse(connectClient.$get({}, { init: { signal } })),
+    refetchInterval: (query) =>
+      query.state.data?.enabled && RETRYING_STATES.has(query.state.data.state)
+        ? STATUS_POLL_MS
+        : false,
+  });
+
+  const setStatus = (next: ConnectStatus) => {
+    queryClient.setQueryData(queryKeys.connectStatus, next);
+    void queryClient.invalidateQueries({ queryKey: queryKeys.connectAccount(user?.id) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.mySessions(user?.id) });
+  };
+
+  const status = statusQuery.data;
+  const linkedHandle = hubLink.data?.state === "linked" ? hubLink.data.handle : null;
+
+  return (
+    <SettingsPage title="Aurral Connect">
+      {statusQuery.isPending ? (
+        <SettingsGroup>
+          <p className="settings-loading">
+            <DotLoader size="sm" label={null} /> Loading Aurral Connect…
+          </p>
+        </SettingsGroup>
+      ) : statusQuery.isError || !status ? (
+        <SettingsGroup>
+          <SettingsNote tone="error">
+            Couldn&apos;t load Aurral Connect.{" "}
+            <button type="button" className="settings-link" onClick={() => statusQuery.refetch()}>
+              Try again
+            </button>
+          </SettingsNote>
+        </SettingsGroup>
+      ) : !status.available ? (
+        status.enabled ? (
+          <SettingsGroup title="Connection">
+            <SettingsRow
+              label="Offline"
+              help="aurral.org accounts are off in Users, so Aurral Connect is offline."
+            >
+              <SettingsLink to="users" className="btn btn-secondary btn-sm">
+                Open Users
+              </SettingsLink>
+            </SettingsRow>
+          </SettingsGroup>
+        ) : (
+          <SettingsGroup>
+            <SettingsNote>
+              aurral.org accounts are off on this server.{" "}
+              <SettingsLink to="users" className="settings-link">
+                Turn them on in Users
+              </SettingsLink>
+              .
+            </SettingsNote>
+          </SettingsGroup>
+        )
+      ) : status.enabled ? (
+        <ActiveConnect
+          status={status}
+          handle={linkedHandle}
+          userId={user?.id}
+          onUpdated={setStatus}
+        />
+      ) : hubLink.isPending ? (
+        <SettingsGroup>
+          <p className="settings-loading">
+            <DotLoader size="sm" label={null} /> Checking aurral.org link…
+          </p>
+        </SettingsGroup>
+      ) : !linkedHandle ? (
+        <SettingsGroup title="Set up Aurral Connect" note={<SetupIntro />}>
+          {hubLink.data?.state === "broken" ? (
+            <SettingsRow
+              label="aurral.org account"
+              help="This link stopped working. Relink it in Profile."
+              tone="error"
+            >
+              <SettingsLink to="profile" className="btn btn-primary btn-sm">
+                Open Profile
+              </SettingsLink>
+            </SettingsRow>
+          ) : (
+            <HubLinkStartRow
+              label="aurral.org account"
+              help="Free. Aurral Connect is a paid add-on to it."
+              primary
+            />
+          )}
+        </SettingsGroup>
+      ) : (
+        <SetupConnect
+          status={status}
+          handle={linkedHandle}
+          userId={user?.id}
+          onEnabled={setStatus}
+        />
+      )}
+    </SettingsPage>
+  );
+}

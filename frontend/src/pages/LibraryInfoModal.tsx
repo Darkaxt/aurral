@@ -10,8 +10,8 @@ import { playlistJobsClient } from "../utils/api/clients/playlistJobs.ts";
 import type { LibraryAlbum, LibraryArtist, LibraryTrack } from "../utils/libraryPageData.ts";
 import { formatDuration } from "./library/libraryShared.tsx";
 import { ModalBackdrop } from "../components/ModalBackdrop";
+import { formatQuality, type FileQuality } from "../utils/formatQuality.ts";
 
-type LibraryQuality = NonNullable<LibraryTrack["files"][number]["quality"]>;
 type LibraryMetadata = {
   genres?: unknown;
   genre?: unknown;
@@ -42,7 +42,7 @@ interface LibraryInfoEntity {
   durationMs?: number | null;
   metadata?: LibraryMetadata | null;
   streamFormat?: string | null;
-  quality?: LibraryQuality | string | null;
+  quality?: FileQuality | null;
   qualityTier?: string | null;
   qualityLabel?: string | null;
   status?: string;
@@ -78,7 +78,9 @@ const metadataGenres = (entity: LibraryInfoEntity | null | undefined) => {
   return formatList([
     ...toList(metadata.genres),
     ...toList(metadata.genre),
+    ...toList(metadata.common?.genres),
     ...toList(metadata.common?.genre),
+    ...toList(metadata.tags?.genres),
     ...toList(metadata.tags?.genre),
   ]);
 };
@@ -95,16 +97,6 @@ const durationMs = (
   if (Number(track?.metadata?.durationMs) > 0) return Number(track.metadata?.durationMs);
   const seconds = Number(track?.metadata?.duration);
   return seconds > 0 ? Math.round(seconds * 1000) : 0;
-};
-
-const formatQuality = (quality: LibraryQuality | string | null | undefined) => {
-  if (!quality || typeof quality !== "object") return text(quality);
-  return [
-    quality.bitrate ? Math.round(quality.bitrate / 1000) + " kbps" : "",
-    quality.bitsPerSample ? quality.bitsPerSample + " bit" : "",
-  ]
-    .filter(Boolean)
-    .join(" · ");
 };
 
 const getRows = ({ kind, source, entity, artist, album, trackNumber }: LibraryInfoItem) => {

@@ -162,6 +162,12 @@ export const getCachedAlbumTracks = (
 export const yearOf = (value: string | null | undefined) =>
   /^(\d{4})/.exec(String(value || "").trim())?.[1] || "";
 
+const datedRelease = (album: LibraryAlbum) =>
+  yearOf(album.releaseDate) ? String(album.releaseDate).trim() : "";
+
+export const newestReleaseFirst = (left: LibraryAlbum, right: LibraryAlbum) =>
+  datedRelease(right).localeCompare(datedRelease(left));
+
 const RELEASE_TYPES: Partial<Record<string, string>> = {
   single: "Single",
   ep: "EP",
@@ -172,7 +178,13 @@ export const releaseTypeOf = (album: LibraryAlbum | null | undefined) => {
   const metadata = album?.metadata || {};
   const { tags } = metadata;
   const tagType =
-    tags && typeof tags === "object" && "releasetype" in tags ? tags.releasetype : null;
+    tags && typeof tags === "object"
+      ? "releaseType" in tags
+        ? tags.releaseType
+        : "releasetype" in tags
+          ? tags.releasetype
+          : null
+      : null;
   const type = metadata.albumType || metadata.releaseType || [tagType].flat()[0];
   const key = String(type || "")
     .trim()

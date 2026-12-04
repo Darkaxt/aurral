@@ -30,19 +30,21 @@ export async function resolveDeezerAlbumToMbid(
   const deezerId = String(deezerAlbumId || "")
     .replace(/^dz-/, "")
     .trim();
-  const dzKey = deezerId ? `dz:${deezerId}` : null;
-  const aaKey = normalizeArtistAlbumKey(artistName, albumName);
-  const cached = (dzKey && dbOps.getDeezerMbidCache(dzKey)) || dbOps.getDeezerMbidCache(aaKey);
-  if (cached) return cached;
-
-  if (dzKey) {
+  if (deezerId) {
     const key = `deezer-album:${deezerId}`;
     const linked = (await lookupIds([key]).catch(() => null))?.get(key)?.albumMbid;
+    const cacheKey = `dz:${deezerId}`;
+    const previous = dbOps.getDeezerMbidCache(cacheKey);
     if (linked) {
-      dbOps.setDeezerMbidCache(dzKey, linked);
+      if (linked !== previous) dbOps.setDeezerMbidCache(cacheKey, linked);
       return linked;
     }
+    if (previous) return previous;
   }
+
+  const aaKey = normalizeArtistAlbumKey(artistName, albumName);
+  const cached = dbOps.getDeezerMbidCache(aaKey);
+  if (cached) return cached;
 
   const artist = String(artistName || "").trim();
   const album = String(albumName || "").trim();
@@ -55,7 +57,6 @@ export async function resolveDeezerAlbumToMbid(
       albumTitle: album,
     });
     if (!id) return null;
-    if (dzKey) dbOps.setDeezerMbidCache(dzKey, id);
     dbOps.setDeezerMbidCache(aaKey, id);
     return id;
   } catch (e) {
@@ -67,7 +68,7 @@ export async function resolveDeezerAlbumToMbid(
 // album is not one of the artist's own, such as a soundtrack credited to the
 // game. The album the song came with wins. MusicBrainz answers for a song the
 // search index leaves out.
-async function findTrackReleaseGroup(lookup: {
+export async function findTrackReleaseGroup(lookup: {
   artistMbid: string;
   artistName: string;
   trackName: string;
@@ -77,14 +78,17 @@ async function findTrackReleaseGroup(lookup: {
     () => [],
   );
   const onAlbum = (title: string | null) => Number(scoreTextMatch(title, lookup.albumName) >= 85);
+  const titleScore = (title: string) => scoreTextMatch(title, lookup.trackName);
   const [best] = tracks
     .filter(
       (track) =>
-        track.albumId &&
-        track.artistId === lookup.artistMbid &&
-        scoreTextMatch(track.title, lookup.trackName) >= 85,
+        track.albumId && track.artistId === lookup.artistMbid && titleScore(track.title) >= 85,
     )
-    .toSorted((left, right) => onAlbum(right.albumTitle) - onAlbum(left.albumTitle));
+    .toSorted(
+      (left, right) =>
+        onAlbum(right.albumTitle) - onAlbum(left.albumTitle) ||
+        titleScore(right.title) - titleScore(left.title),
+    );
   return best?.albumId ?? musicbrainzFindTrackReleaseGroup(lookup).catch(() => null);
 }
 

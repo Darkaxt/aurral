@@ -222,7 +222,7 @@ test("renaming a Subsonic playlist keeps its library song and file", async () =>
   await fs.access(finalPath);
 });
 
-test("Subsonic deletion keeps a download the provider will not cancel", async () => {
+test("Subsonic deletion drops a download the provider will not cancel", async () => {
   const playlistId = "subsonic-delete-provider-failure";
   const jobId = playlistWithTrack(playlistId, "Subsonic Provider Failure", {
     artistName: "Retry Artist",
@@ -259,7 +259,7 @@ test("Subsonic deletion keeps a download the provider will not cancel", async ()
     await requestReceived;
     assert.ok(await deletion);
 
-    assert.ok(downloadTracker.getJob(jobId));
+    assert.equal(downloadTracker.getJob(jobId), null);
     assert.equal(flowPlaylistConfig.getStaticPlaylist(playlistId), null);
     assert.equal(
       listDownloadProviderWork({ playlistId: "library", provider: "slskd-search" }).length,
@@ -308,4 +308,48 @@ test("Subsonic edits wait behind other playlist mutations", async () => {
     await Promise.all([currentMutation, update, followingMutation]);
   }
   assert.equal(flowPlaylistConfig.getStaticPlaylist(playlistId)?.name, "After Ordered Edit");
+});
+
+test("Subsonic playlist edits keep pinned edition and disc metadata from playlist jobs", async () => {
+  const sourceId = "subsonic-edition-source";
+  const releaseMbid = "22222222-2222-4222-8222-222222222222";
+  const albumMbid = "33333333-3333-4333-8333-333333333333";
+  const jobId = downloadTracker.addJob(
+    {
+      artistName: "Edition Artist",
+      albumName: "Double Album",
+      trackName: "Disc Two Opener",
+      albumMbid,
+      releaseMbid,
+      discNumber: 2,
+      trackNumber: 1,
+    },
+    "library",
+    { startedByPlaylist: sourceId },
+  );
+  assert.ok(jobId != null);
+  flowPlaylistConfig.createStaticPlaylist({
+    id: sourceId,
+    name: "Edition Source",
+    ownerUserId: user.id,
+    tracks: [
+      {
+        artistName: "Edition Artist",
+        albumName: "Double Album",
+        trackName: "Disc Two Opener",
+        albumMbid,
+        releaseMbid,
+        discNumber: 2,
+        trackNumber: 1,
+        canonicalJobId: jobId,
+      },
+    ],
+  });
+
+  const created = await subsonic.createSubsonicPlaylist(user, {
+    name: "Copied Edition",
+    songIds: [`shared-song:${sourceId}:${jobId}`],
+  });
+  assert.equal(created?.tracks[0]?.releaseMbid, releaseMbid);
+  assert.equal(created?.tracks[0]?.discNumber, 2);
 });

@@ -1,4 +1,6 @@
 import { requireFixture } from "../playlists/fixtures.ts";
+import { resumePausedServices } from "../../backend/services/apiClients/outagePause.ts";
+import { stubMissingMusicbrainz } from "../helpers/stubFetch.ts";
 import type * as Rows from "../../backend/db/rows.ts";
 import { test, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
@@ -8,6 +10,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
+import Database from "better-sqlite3";
 import { db } from "../../backend/config/db-sqlite.ts";
 import {
   getLibrary,
@@ -19,6 +22,7 @@ import {
 import {
   buildFallbackIdentityKey,
   linkLibraryAlbumTrack,
+  reconcileLibraryAlbums,
   removeLibraryTrackIfNoAvailableMedia,
   upsertLibraryAlbum,
   upsertLibraryArtist,
@@ -27,12 +31,17 @@ import {
   withLibraryScan,
 } from "../../backend/services/libraryMediaStore.ts";
 import {
+  applyMetadataEnrichment,
+  buildMetadataRecord,
   createPathScopeMatcher,
   scanMusicRoot,
   scanMusicRoots,
 } from "../../backend/services/libraryFileScanner.ts";
 import { scanConfiguredLibrary } from "../../backend/services/libraryIndexService.ts";
+import { classifyLibraryFileQuality } from "../../backend/services/qualityProfile.ts";
+import { getQualityState } from "../../backend/services/qualityProfileModel.ts";
 import { libraryManager } from "../../backend/services/libraryManager.ts";
+import { downloadTracker } from "../../backend/services/downloadJobs/downloadTracker.ts";
 import { setLibraryManagement } from "../../backend/services/libraryManagementStore.ts";
 import { dbOps } from "../../backend/db/helpers/index.ts";
 import { clearMetadataProviderCaches } from "../../backend/services/providers/metadataProvider.ts";
@@ -216,15 +225,13 @@ test("a scan of several folders reconciles only those folders", async () => {
     ...metadata,
     common: {
       ...metadata.common,
-      albumartist: `Local Artist ${process.pid}`,
+      albumArtist: `Local Artist ${process.pid}`,
       artist: `Local Artist ${process.pid}`,
       album: `Local Album ${process.pid}`,
       title: `Local Track ${process.pid}`,
-      musicbrainz_albumartistid: [
-        `11111111-1111-4111-8111-${String(process.pid).padStart(12, "0")}`,
-      ],
-      musicbrainz_releasegroupid: `22222222-2222-4222-8222-${String(process.pid).padStart(12, "0")}`,
-      musicbrainz_recordingid: `33333333-3333-4333-8333-${String(process.pid).padStart(12, "0")}`,
+      mbAlbumArtistId: [`11111111-1111-4111-8111-${String(process.pid).padStart(12, "0")}`],
+      mbReleaseGroupId: `22222222-2222-4222-8222-${String(process.pid).padStart(12, "0")}`,
+      mbRecordingId: `33333333-3333-4333-8333-${String(process.pid).padStart(12, "0")}`,
     },
   };
   let trackId: number | undefined;
@@ -372,15 +379,17 @@ test("a scan of several roots drops songs whose files are gone from albums nobod
 
 const metadata = {
   common: {
-    albumartist: "Aurral Fixture",
+    albumArtist: "Aurral Fixture",
     artist: "Aurral Fixture",
     album: "Playback Roadmap",
     title: "First Step",
-    track: { no: 1, of: 4 },
-    disk: { no: 1, of: 1 },
-    musicbrainz_albumartistid: ["11111111-1111-4111-8111-111111111111"],
-    musicbrainz_releasegroupid: "22222222-2222-4222-8222-222222222222",
-    musicbrainz_recordingid: "33333333-3333-4333-8333-333333333333",
+    trackNumber: 1,
+    trackTotal: 4,
+    discNumber: 1,
+    discTotal: 1,
+    mbAlbumArtistId: ["11111111-1111-4111-8111-111111111111"],
+    mbReleaseGroupId: "22222222-2222-4222-8222-222222222222",
+    mbRecordingId: "33333333-3333-4333-8333-333333333333",
   },
   format: {
     duration: 123.4,
@@ -395,7 +404,7 @@ const songAt = (filePath: string) => ({
   common: {
     ...metadata.common,
     title: path.basename(filePath, path.extname(filePath)),
-    musicbrainz_recordingid: undefined,
+    mbRecordingId: undefined,
   },
 });
 
@@ -468,7 +477,7 @@ test("scanMusicRoot indexes tagged media, dated by the original release, and ign
       source,
       metadataReader: async () => ({
         ...metadata,
-        common: { ...metadata.common, date: "2016-02-12", originaldate: "2004-09-07" },
+        common: { ...metadata.common, date: "2016-02-12", originalDate: "2004-09-07" },
       }),
     });
     const snapshot = getLibrarySnapshot();
@@ -513,6 +522,32 @@ test("scanMusicRoot stores the duration of an Ogg file longer than music-metadat
     assert.equal(
       getLibrarySnapshot().files.find((file) => file.path === filePath)?.duration_ms,
       2000,
+    );
+  } finally {
+    deleteIndexedFile(source, filePath);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("scanMusicRoot indexes a WMA file as playable and below the quality cutoff", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "aurral-library-wma-"));
+  const source = `test-wma-${process.pid}`;
+  const filePath = path.join(root, "Aurral Fixture/Playback Roadmap/01 First Step.wma");
+  try {
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await promisify(execFile)("ffmpeg", [
+      ...["-hide_banner", "-loglevel", "error", "-nostdin", "-y"],
+      ...["-f", "lavfi", "-i", "sine=frequency=440:duration=2"],
+      ...["-c:a", "wmav2", "-b:a", "192k", filePath],
+    ]);
+
+    await scanMusicRoot({ rootPath: root, source });
+
+    const file = getLibrarySnapshot().files.find((entry) => entry.path === filePath);
+    assert.equal(file?.available, 1);
+    assert.equal(
+      getQualityState(classifyLibraryFileQuality(file), { cutoff: "mp3-128" }),
+      "below-floor",
     );
   } finally {
     deleteIndexedFile(source, filePath);
@@ -1191,6 +1226,51 @@ test("a song an album keeps after its untagged file is gone is listed once", asy
       ["Two", "missing"],
       ["Three", "missing"],
     ]);
+  });
+});
+
+test("an untagged download takes its job's release on a rescan and keeps its track list", async (t: import("vite-plus/test").TestContext) => {
+  const downloads = await mkdtemp(path.join(tmpdir(), "aurral-job-release-"));
+  const artist = `Job Release ${process.pid}`;
+  const title = `Job Release Album ${process.pid}`;
+  const album = listedAlbum(artist, uuid("dddddddd", 5), title, 50, ["One"]);
+  const release = uuid("bbbbbbbb", 50);
+  const filePath = await makeTrack(path.join(downloads, artist, title, "01 One.flac"), {
+    ARTIST: artist,
+    ALBUMARTIST: artist,
+    ALBUM: title,
+    TITLE: "One",
+    TRACKNUMBER: 1,
+  });
+  const job = requireValue(
+    downloadTracker.ensureLibraryTrackJob(
+      { artistName: artist, trackName: "One", albumName: title, albumMbid: album.releaseGroup },
+      filePath,
+    ),
+  );
+  t.onTestFinished(async () => {
+    downloadTracker.removeJob(job.id);
+    removeArtistsNamed(artist);
+    await rm(downloads, { recursive: true, force: true });
+  });
+  const albumIds = () =>
+    db
+      .prepare<[string], Pick<Rows.LibraryAlbumsRow, "mbid" | "release_group_mbid">>(
+        "SELECT mbid, release_group_mbid FROM library_albums WHERE title = ?",
+      )
+      .get(title);
+  await withReleaseGroups({ [album.releaseGroup]: album.group }, async (provider) => {
+    await scanConfiguredLibrary({ musicRoot: downloads, includeReadOnly: false });
+    assert.deepEqual(albumIds(), { mbid: null, release_group_mbid: album.releaseGroup });
+    const groupLookups = () => provider.requests.filter((id) => id === album.releaseGroup).length;
+    assert.equal(groupLookups(), 1);
+
+    downloadTracker.updateMetadata(job.id, { releaseMbid: release });
+    clearMetadataProviderCaches();
+    await scanConfiguredLibrary({ musicRoot: downloads, includeReadOnly: false, force: true });
+
+    assert.deepEqual(albumIds(), { mbid: release, release_group_mbid: album.releaseGroup });
+    assert.equal(groupLookups(), 1);
   });
 });
 
@@ -2055,7 +2135,9 @@ test("an album someone asked for keeps the release it lists after its files are 
   });
 });
 
-test("an album the metadata provider does not know keeps its songs and does not stop the others being listed", async () => {
+test("an album the metadata provider does not know keeps its songs and does not stop the others being listed", async (t) => {
+  stubMissingMusicbrainz(t);
+  resumePausedServices();
   const root = await mkdtemp(path.join(tmpdir(), "aurral-track-list-unknown-"));
   const artist = `Unknown List ${process.pid}`;
   const artistMbid = uuid("dddddddd", 2);
@@ -2184,11 +2266,13 @@ const artistAlbums = (artistName: string) =>
 const untagged = (artist: string, album: string, title: string, track: number = 1) => ({
   common: {
     artist,
-    albumartist: artist,
+    albumArtist: artist,
     album,
     title,
-    track: { no: track, of: 2 },
-    disk: { no: 1, of: 1 },
+    trackNumber: track,
+    trackTotal: 2,
+    discNumber: 1,
+    discTotal: 1,
   },
   format: { duration: 100 + track },
 });
@@ -2245,8 +2329,8 @@ test("a file that gains MusicBrainz IDs keeps its album and track, with their fa
 
     const tagged = untagged(artist, "22 Grand Job", "22 Grand Job");
     Object.assign(tagged.common, {
-      musicbrainz_releasegroupid: releaseGroup,
-      musicbrainz_recordingid: recording,
+      mbReleaseGroupId: releaseGroup,
+      mbRecordingId: recording,
     });
     await scanMusicRoot({
       rootPath: root,
@@ -2375,10 +2459,10 @@ test("MusicBrainz IDs tagged in capitals are the same IDs, other services' IDs a
       Number(path.basename(filePath).slice(0, 2)),
     );
     Object.assign(metadata.common, {
-      musicbrainz_albumartistid: [file.artist],
-      musicbrainz_releasegroupid: file.group,
-      musicbrainz_albumid: "1KLBdhphdiK82hYpAiw8DR",
-      musicbrainz_recordingid: file.recording,
+      mbAlbumArtistId: [file.artist],
+      mbReleaseGroupId: file.group,
+      mbReleaseId: "1KLBdhphdiK82hYpAiw8DR",
+      mbRecordingId: file.recording,
     });
     return metadata;
   };
@@ -2491,7 +2575,7 @@ test("an artist an older scan keyed by another service's ID becomes unlinked, ke
   const filePath = await createAudioFile(root, `${artist}/Violent Things/01 One.flac`);
   const metadataReader = async () => {
     const metadata = untagged(artist, "Violent Things", "One");
-    Object.assign(metadata.common, { musicbrainz_albumartistid: [spotify] });
+    Object.assign(metadata.common, { mbAlbumArtistId: [spotify] });
     return metadata;
   };
   try {
@@ -2712,8 +2796,8 @@ const tagged = (
 ) => {
   const metadata = untagged(artist, album, title, track);
   Object.assign(metadata.common, {
-    musicbrainz_releasegroupid: releaseGroup,
-    musicbrainz_recordingid: recording,
+    mbReleaseGroupId: releaseGroup,
+    mbRecordingId: recording,
   });
   return metadata;
 };
@@ -2832,6 +2916,20 @@ test("an untagged file joins the one of an artist's same-titled releases that li
   } finally {
     for (const filePath of Object.keys(tags)) deleteIndexedFile(source, filePath);
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a Library tidy with nothing to change never waits for another process's write", () => {
+  reconcileLibraryAlbums();
+  const other = new Database(db.name);
+  db.pragma("busy_timeout = 0");
+  try {
+    other.exec("BEGIN IMMEDIATE");
+    reconcileLibraryAlbums();
+  } finally {
+    other.exec("ROLLBACK");
+    other.close();
+    db.pragma("busy_timeout = 5000");
   }
 });
 
@@ -3447,7 +3545,7 @@ test("scanMusicRoot reads Aurral identity markers from portable comments", async
       source,
       metadataReader: async () => ({
         common: {
-          comment: [
+          comments: [
             {
               text: 'AURRAL_IDS={"artistMbid":"11111111-1111-4111-1111-111111111111","albumMbid":"22222222-2222-2222-2222-222222222222","trackMbid":"33333333-3333-3333-3333-333333333333"}',
             },
@@ -3487,6 +3585,38 @@ test("scanMusicRoot reads Aurral identity markers from portable comments", async
   }
 });
 
+test("scan metadata keeps recording, release-track, release group, and edition IDs distinct", () => {
+  const file = "/music/Artist/Album/01 Track.flac";
+  const group = "11111111-1111-4111-8111-111111111111";
+  const edition = "22222222-2222-4222-8222-222222222222";
+  const releaseTrack = "33333333-3333-4333-8333-333333333333";
+  const recording = "44444444-4444-4444-8444-444444444444";
+  const metadata = { common: { mbReleaseTrackId: releaseTrack }, format: {} };
+  const groupOnly = buildMetadataRecord(
+    applyMetadataEnrichment(metadata, { albumMbid: group }),
+    file,
+    "/music",
+  );
+  assert.deepEqual(
+    [groupOnly.releaseGroupMbid, groupOnly.albumMbid, groupOnly.trackMbid],
+    [group, null, null],
+  );
+
+  const matched = buildMetadataRecord(
+    applyMetadataEnrichment(metadata, {
+      albumMbid: group,
+      releaseMbid: edition,
+      trackMbid: recording,
+    }),
+    file,
+    "/music",
+  );
+  assert.deepEqual(
+    [matched.releaseGroupMbid, matched.albumMbid, matched.trackMbid],
+    [group, edition, recording],
+  );
+});
+
 test("scanMusicRoot reads Aurral identity markers from grouping tags", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "aurral-library-grouping-metadata-"));
   const source = `test-grouping-metadata-${process.pid}`;
@@ -3499,7 +3629,7 @@ test("scanMusicRoot reads Aurral identity markers from grouping tags", async () 
       metadataReader: async () => ({
         common: {
           grouping: 'AURRAL_IDS={"trackMbid":"33333333-3333-3333-3333-333333333333"}',
-          comment: [
+          comments: [
             {
               text: 'AURRAL_IDS={"artistMbid":"11111111-1111-4111-1111-111111111111","albumMbid":"22222222-2222-2222-2222-222222222222"}',
             },
@@ -3552,11 +3682,11 @@ test("scanMusicRoot reads Aurral identity markers from native ID3 comments", asy
       source,
       metadataReader: async () => ({
         common: {
-          albumartist: "Aurral Artist",
+          albumArtist: "Aurral Artist",
           artist: "Aurral Artist",
           album: "Aurral Album",
           title: "Track",
-          musicbrainz_trackid: "44444444-4444-4444-8444-444444444444",
+          mbReleaseTrackId: "44444444-4444-4444-8444-444444444444",
         },
         native: {
           "ID3v2.4": [
@@ -3880,13 +4010,13 @@ test("a forced rescan of an unchanged folder does not rewrite library rows", asy
     ...metadata,
     common: {
       ...metadata.common,
-      albumartist: "Stable Artist",
+      albumArtist: "Stable Artist",
       artist: "Stable Artist",
       album: "Stable Album",
       title: "Stable Track",
-      musicbrainz_albumartistid: [artistMbid],
-      musicbrainz_releasegroupid: albumMbid,
-      musicbrainz_recordingid: trackMbid,
+      mbAlbumArtistId: [artistMbid],
+      mbReleaseGroupId: albumMbid,
+      mbRecordingId: trackMbid,
     },
   };
   const scan = () =>
@@ -3999,13 +4129,13 @@ test("a read-only file joins only the album it is tagged with", async () => {
         ...metadata,
         common: {
           ...metadata.common,
-          albumartist: "Eve 6",
+          albumArtist: "Eve 6",
           artist: "Eve 6",
           album: "Eve 6",
           title: "Showerhead",
-          musicbrainz_albumartistid: [artistMbid],
-          musicbrainz_releasegroupid: firstAlbumMbid,
-          musicbrainz_recordingid: recordingMbid,
+          mbAlbumArtistId: [artistMbid],
+          mbReleaseGroupId: firstAlbumMbid,
+          mbRecordingId: recordingMbid,
         },
       }),
       syncSearch: false,

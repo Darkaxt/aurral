@@ -18,6 +18,7 @@ import {
   buildPlaylistTrackIdentity,
   filterMissingPlaylistTracks,
   normalizePlaylistTrack,
+  recordingsConflict,
   tracksShareMembership,
 } from "./playlistTracks.ts";
 import {
@@ -27,7 +28,7 @@ import {
 } from "../downloadJobs/fileReuse.ts";
 import { downloadTracker } from "../downloadJobs/downloadTracker.ts";
 import { resolveAurralOwnedTrackJob } from "../libraryTrackResearchService.ts";
-import { isAurralOwnedPath } from "../qualityProfile.ts";
+import { classifyLibraryFileQuality, isAurralOwnedPath } from "../qualityProfile.ts";
 import { playlistManager } from "./playlistManager.ts";
 import { isAnyDownloadSourceConfigured } from "../downloadSourceService.ts";
 import { downloadWorker } from "../downloadJobs/downloadWorker.ts";
@@ -36,7 +37,7 @@ import { withPlaylistMutation } from "../downloadJobs/mutationGuards.ts";
 import { withLock } from "../jobs/queue.ts";
 import { flowRunSpec } from "../flows/flowTrackSource.ts";
 import type { DownloadJob } from "../downloadJobs/downloadTracker.ts";
-import type { ArtistMatchFields } from "../discovery/artistKeys.ts";
+import type { ArtistMatchFields } from "../../../lib/artistMatch.ts";
 import type { FlowConfig, StaticPlaylist } from "./flowPlaylistConfig.ts";
 import type { PlaylistTrack, PlaylistTrackInput } from "./playlistTracks.ts";
 import { schedulePlaylistMbidEnrichment } from "../playlistMbidEnrichmentService.ts";
@@ -174,7 +175,7 @@ async function reuseSavedFlowTracks(flowId: string, jobIds: string[]) {
 
 const indexedFileStmt = db.prepare<
   [string],
-  Pick<LibraryMediaFilesRow, "path" | "source" | "duration_ms"> &
+  Pick<LibraryMediaFilesRow, "path" | "source" | "duration_ms" | "quality_json"> &
     Pick<LibraryTracksRow, "title"> &
     Partial<Pick<LibraryAlbumTracksRow, "track_number" | "disc_number">> & {
       track_mbid: string | null;
@@ -184,7 +185,7 @@ const indexedFileStmt = db.prepare<
       album_mbid: string | null;
     }
 >(`
-  SELECT media.path, media.source, media.duration_ms, track.title, track.mbid AS track_mbid,
+  SELECT media.path, media.source, media.duration_ms, media.quality_json, track.title, track.mbid AS track_mbid,
     COALESCE(track.artist_name, artist.name) AS artist_name,
     CASE WHEN track.artist_name IS NULL OR track.artist_name = artist.name THEN artist.mbid END AS artist_mbid,
     album.title AS album_title, album.release_group_mbid AS album_mbid,
@@ -240,6 +241,7 @@ const linkIndexedFiles = async (tracks: unknown, ownerUserId: unknown) => {
     const external = file.source === "readonly";
     downloadTracker.setDone(jobId, finalPath, input.albumName, external ? file.path : null, {
       reusedLibraryFile: true,
+      quality: classifyLibraryFileQuality(file),
     });
     libraryJobsByPath.set(finalPath, downloadTracker.getJob(jobId)!);
     linked.push({ ...input, canonicalJobId: jobId });
@@ -489,17 +491,19 @@ async function createStaticPlaylist({
   });
   let playlist;
   try {
-    playlist = flowPlaylistConfig.createStaticPlaylist({
-      id: safePlaylistId,
-      name,
-      sourceName,
-      sourceFlowId,
-      discoverPresetId,
-      tracks: linked.tracks,
-      ownerUserId,
-      importSource: isRecord(importSource) ? importSource : null,
-      description,
-    });
+    playlist = linked.commit(() =>
+      flowPlaylistConfig.createStaticPlaylist({
+        id: safePlaylistId,
+        name,
+        sourceName,
+        sourceFlowId,
+        discoverPresetId,
+        tracks: linked.tracks,
+        ownerUserId,
+        importSource: isRecord(importSource) ? importSource : null,
+        description,
+      }),
+    );
   } catch (error) {
     await discardLibraryJobs(linked.createdJobIds);
     throw error;
@@ -533,12 +537,17 @@ async function appendStaticPlaylistTracks({
   }
   const linked = await linkTracksToLibrary(tracksToAdd, { startedByPlaylist: safePlaylistId });
   const updatedPlaylist = await withPlaylistMutationLock(safePlaylistId, () =>
-    flowPlaylistConfig.appendStaticPlaylistTracks(
-      safePlaylistId,
-      linked.tracks,
-      Number(actorUserId) || null,
+    linked.commit(() =>
+      flowPlaylistConfig.appendStaticPlaylistTracks(
+        safePlaylistId,
+        linked.tracks,
+        Number(actorUserId) || null,
+      ),
     ),
-  );
+  ).catch(async (error: unknown) => {
+    await discardLibraryJobs(linked.createdJobIds);
+    throw error;
+  });
   if (!updatedPlaylist) {
     await discardLibraryJobs(linked.createdJobIds);
     return { missing: true };
@@ -576,7 +585,11 @@ function matchCurrentTracks(
     }
     incoming.forEach((track, index) => {
       if (assigned.has(index)) return;
-      const match = byKey.get(key(track))?.find((candidate) => unused.has(candidate));
+      const match = byKey.get(key(track))?.find((candidate) => {
+        const current = unused.get(candidate);
+        if (!current || recordingsConflict(current, track)) return false;
+        return !recordingsConflict(downloadTracker.getJob(current.canonicalJobId), track);
+      });
       if (match === undefined) return;
       assigned.set(index, unused.get(match)!);
       unused.delete(match);
@@ -645,10 +658,15 @@ async function updateStaticPlaylistLocked({
     const nextTracks = normalizedTracks.map((track, index) => {
       const current = assigned.get(index);
       if (!current) return linkedTracks.shift()!;
-      const sameTrack = buildImportTrackIdentity(track) === buildImportTrackIdentity(current);
+      const sameTrack =
+        buildImportTrackIdentity(track) === buildImportTrackIdentity(current) ||
+        (!track.albumName &&
+          !track.albumMbid &&
+          buildCoreTrackIdentity(track) === buildCoreTrackIdentity(current));
       return {
         ...track,
         ...(sameTrack && {
+          albumName: track.albumName || current.albumName,
           artistMbid: track.artistMbid || current.artistMbid,
           albumMbid: track.albumMbid || current.albumMbid,
           trackMbid: track.trackMbid || current.trackMbid,
@@ -659,10 +677,12 @@ async function updateStaticPlaylistLocked({
     });
     const keptJobIds = new Set(nextTracks.map((track) => track.canonicalJobId));
     return {
-      playlist: flowPlaylistConfig.updateStaticPlaylist(safePlaylistId, {
-        ...metadata,
-        tracks: nextTracks,
-      }),
+      playlist: linked.commit(() =>
+        flowPlaylistConfig.updateStaticPlaylist(safePlaylistId, {
+          ...metadata,
+          tracks: nextTracks,
+        }),
+      ),
       linked,
       tracksReused: assigned.size + linked.reusedJobIds.length,
       removedJobIds: unusedJobIds.filter((jobId) => !keptJobIds.has(jobId)),
@@ -885,6 +905,8 @@ export async function processPlaylistOperation(
         return researchPlaylistTrack(payload);
       case "library-track-research":
         return researchLibraryTrack(payload);
+      case "research-missing":
+        return downloadWorker.researchMissingTracks(unknownList(payload.playlistIds).map(String));
       case "static-playlist-delete":
         return deleteStaticPlaylist(payload);
       default:

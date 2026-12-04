@@ -125,7 +125,7 @@ const SYSTEM_TASKS = {
   "release-metadata-refresh": {
     queue: "releaseMetadata",
     label: "Release metadata refresh",
-    description: "Refreshes recent and upcoming releases from ListenBrainz.",
+    description: "Refreshes recent and upcoming releases.",
     schedule: { everyMs: 24 * HOUR, priority: -5 },
     startup: { delayMs: 12_000, priority: -5 },
     interruptible: true,
@@ -230,13 +230,11 @@ const SYSTEM_TASKS = {
     schedule: { everyMs: HOUR, priority: -10 },
     async run(payload) {
       const { runQualityUpgradeCheck } = await import("../qualityProfileService.ts");
-      await runQualityUpgradeCheck({
+      return runQualityUpgradeCheck({
         force: payload.force === true,
-        playlistIds:
-          typeof payload.playlistId === "string" && payload.playlistId
-            ? [payload.playlistId]
-            : null,
-        limit: typeof payload.limit === "number" ? payload.limit : undefined,
+        playlistIds: stringList(payload.playlistIds),
+        limit:
+          typeof payload.limit === "number" || payload.limit === null ? payload.limit : undefined,
       });
     },
   },
@@ -319,11 +317,14 @@ const SYSTEM_TASKS = {
   "history-server-sync": {
     queue: "system",
     label: "Listening history import",
-    description: "Imports new plays from connected Navidrome, Plex, and Jellyfin servers.",
+    description:
+      "Imports new plays from connected Navidrome, Plex, and Jellyfin servers, and sends Plex the playlists it couldn't take yet.",
     schedule: { everyMs: HOUR },
     async run(payload) {
       const { HISTORY_SERVER_PROVIDERS, syncAllHistoryServers, syncHistoryServer } =
         await import("../historyServers.ts");
+      const { playlistManager } = await import("../playlists/playlistManager.ts");
+      playlistManager.requestPlexRetry();
       if (
         typeof payload.userId === "number" &&
         v.is(v.picklist(HISTORY_SERVER_PROVIDERS), payload.provider)
@@ -405,6 +406,16 @@ const SYSTEM_TASKS = {
         entityIds: stringList(payload.entityIds),
         rewrite: payload.rewrite === true,
       });
+    },
+  },
+  "plex-playlist-retry": {
+    queue: "playback",
+    label: "Plex playlist retry",
+    description: "Sends Plex the playlists it couldn't take before it scanned their tracks.",
+    async run() {
+      const { playlistManager } = await import("../playlists/playlistManager.ts");
+      const { sendPlaylistsToPlex } = await import("../plex.ts");
+      await sendPlaylistsToPlex(playlistManager.downloadRoot, { upload: [], remove: [] });
     },
   },
   "read-only-folder-release": {

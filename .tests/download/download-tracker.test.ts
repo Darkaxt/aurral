@@ -9,6 +9,7 @@ import type { PipelinePayload } from "../../backend/services/downloadPipeline.ts
 import { test, beforeEach, afterAll, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import path from "node:path";
 import Database from "better-sqlite3";
 
@@ -361,7 +362,10 @@ test("album track outcomes retain source, failures, and timestamps after retry a
   assert.equal(tracker.getJob(ids[1])!.error, null);
   tracker.clearCompleted();
   const after = (await getAurralHistoryRequests()).filter((item) => ids.includes(item.jobId!));
-  assert.deepEqual(after, before);
+  assert.deepEqual(
+    after,
+    before.map((item) => ({ ...item, jobRemoved: true })),
+  );
 });
 
 test("history limits keep an album together and pruning does not recreate removed track records", async () => {
@@ -703,6 +707,29 @@ test("a job keeps why it was queued across restart, and upgrades and flows say s
     playlistId: null,
   });
   assert.equal(causeOf(legacyId), null);
+});
+
+test("an upgrade skips the files and releases its track already rejected", () => {
+  const tracker = new DownloadTracker();
+  const doneId = requireFixture(
+    tracker.addJob({ artistName: "The Band", trackName: "Song" }, "library"),
+  );
+  tracker.recordDeniedSource(doneId, "slskd", "peer\0Album\\08 - Other Song.flac");
+  tracker.recordDeniedSource(doneId, "usenet", "album:release-guid");
+  tracker.setDone(doneId, "/music/song.m4a");
+  const upgradeId = requireFixture(tracker.addUpgradeJob(tracker.getJob(doneId)));
+
+  const denied = [
+    ["slskd", "peer\0Album\\08 - Other Song.flac"],
+    ["usenet", "album:release-guid"],
+  ];
+  assert.deepEqual(trackedJob(tracker, upgradeId).deniedRemoteSources, denied);
+  const stored = db
+    .prepare<[string], { denied_remote_sources: string | null }>(
+      "SELECT denied_remote_sources FROM download_jobs WHERE id = ?",
+    )
+    .get(upgradeId);
+  assert.deepEqual(JSON.parse(stored?.denied_remote_sources ?? "null"), denied);
 });
 
 test("partial album fallback persists per-track mode across restart", async () => {
@@ -1396,13 +1423,19 @@ test("classifies a file outside the Library folder without making it eligible fo
   const tracker = trackerModule.downloadTracker;
   const sharedPath = path.join(isolatedState.baseDir, "shared", "Song.mp3");
   await mkdir(path.dirname(sharedPath), { recursive: true });
-  await writeFile(
+  execFileSync("ffmpeg", [
+    "-loglevel",
+    "error",
+    "-f",
+    "lavfi",
+    "-i",
+    "anullsrc",
+    "-t",
+    "0.1",
+    "-b:a",
+    "128k",
     sharedPath,
-    Buffer.from(
-      "SUQzBAAAAAAAIlRTU0UAAAAOAAADTGF2ZjYxLjcuMTAzAAAAAAAAAAAAAAD/+5DAAAAAAAAAAAAAAAAAAAAAAABJbmZvAAAADwAAAAIAAATkAKqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr//////////////////////////////////////////////////////////////////wAAAABMYXZjNjEuMTkAAAAAAAAAAAAAAAAkBQcAAAAAAAAE5MAlg1kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
-      "base64",
-    ),
-  );
+  ]);
   dbOps.updateSettings({
     ...dbOps.getSettings(),
     downloadFolderPath: path.join(isolatedState.baseDir, "managed"),
@@ -1456,4 +1489,86 @@ test("clearing a playlist removes all of its jobs or none of them", () => {
       .get("atomic-clear")?.count,
     2,
   );
+});
+
+test("file reuse finds matching jobs across status changes, reloads, and removals", () => {
+  const tracker = new DownloadTracker();
+  const track = { artistName: "Artist", trackName: "Écoute" };
+  const libraryId = createTrackedJob(tracker, track, "library");
+  const flowId = createTrackedJob(tracker, track, "discover");
+  assert.ok(libraryId != null && flowId != null);
+
+  assert.deepEqual(
+    tracker.getActiveReuseJobsByTrackName("  ÉCOUTE ").map((job) => job.id),
+    [flowId],
+  );
+  tracker.setDownloading(flowId);
+  tracker.reconcileCommittedJobs();
+  assert.deepEqual(
+    tracker.getActiveReuseJobsByTrackName(track.trackName).map((job) => job.id),
+    [flowId],
+  );
+
+  tracker.setDone(flowId, "/library/ecoute.flac", "Album");
+  assert.deepEqual(tracker.getActiveReuseJobsByTrackName(track.trackName), []);
+  assert.deepEqual(
+    tracker.getDoneByTrackName(track.trackName).map((job) => job.id),
+    [flowId],
+  );
+
+  tracker.removeJob(flowId);
+  assert.deepEqual(tracker.getDoneByTrackName(track.trackName), []);
+});
+
+test("Search all can retry a batch rolled back by SQLite", async () => {
+  const tracker = trackerModule.downloadTracker;
+  const worker = workerModule.downloadWorker;
+  const [first, last] = tracker.addJobs(
+    [
+      { artistName: "Artist", trackName: "First" },
+      { artistName: "Artist", trackName: "Last" },
+    ],
+    "library",
+    { saved: true },
+  );
+  assert.ok(first && last);
+  tracker.setFailed(first, "No match");
+  tracker.setFailed(last, "No match");
+  db.exec(`
+    CREATE TEMP TRIGGER abort_research_batch BEFORE UPDATE ON download_jobs
+    WHEN NEW.track_name = 'Last' AND NEW.status = 'pending'
+    BEGIN SELECT RAISE(ABORT, 'Could not queue a track'); END
+  `);
+  try {
+    await assert.rejects(worker.researchMissingTracks(["library"]), /Could not queue a track/);
+    assert.equal(tracker.getJob(first)?.status, "failed");
+    assert.equal(tracker.getJob(last)?.status, "failed");
+  } finally {
+    db.exec("DROP TRIGGER abort_research_batch");
+  }
+
+  assert.equal(await worker.researchMissingTracks(["library"]), 2);
+  assert.deepEqual(new Set(tracker.peekPending().map((job) => job.id)), new Set([first, last]));
+});
+
+test("an upgrade for a file blocks another upgrade from a job that shares the file under another name", () => {
+  const tracker = new DownloadTracker();
+  const original = createTrackedJob(
+    tracker,
+    { artistName: "Artist", trackName: "Song" },
+    "library",
+  );
+  const imported = createTrackedJob(
+    tracker,
+    { artistName: "Artist", trackName: "Song (Remastered)" },
+    "library",
+  );
+  assert.ok(original != null && imported != null);
+  tracker.setDone(original, "/library/song.flac", "Album");
+  tracker.setDone(imported, "/library/song.flac", "Album");
+
+  const upgrade = tracker.addUpgradeJob(tracker.getJob(original));
+  assert.equal(tracker.findActiveUpgradeJob(tracker.getJob(imported))?.id, upgrade);
+  tracker.reconcileCommittedJobs();
+  assert.equal(tracker.findActiveUpgradeJob(tracker.getJob(imported))?.id, upgrade);
 });

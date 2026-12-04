@@ -36,10 +36,17 @@ import {
   readAurralIdentity,
   type AurralIdentity,
   type DownloadTrackFields,
+  withJobRelease,
 } from "./downloadUtils.ts";
 import { logger, safeLogDiagnostic } from "./logger.ts";
 import { isPathWithin } from "./libraryFolders.ts";
-import { trackArtistCreditFromTags } from "../../lib/artistCredit.ts";
+import { yearFirstReleaseDate } from "../../lib/releaseDate.ts";
+import {
+  tagValues,
+  trackArtistCreditFromTags,
+  VARIOUS_ARTISTS_MBID,
+  isVariousArtistsCredit,
+} from "../../lib/artistCredit.ts";
 
 type ScannedMetadata = {
   common?: Partial<ICommonTagsResult>;
@@ -77,6 +84,7 @@ const AUDIO_EXTENSIONS = new Set([
   ".ogg",
   ".opus",
   ".wav",
+  ".wma",
   ".wv",
 ]);
 
@@ -98,8 +106,8 @@ const text = (value: unknown) => String(value || "").trim();
 
 const first = (value: unknown): unknown => (Array.isArray(value) ? value[0] : value);
 
-const numberPart = (value: { no?: number | null } | null | undefined, fallback = 0) => {
-  const number = Number(value?.no ?? value);
+const numberPart = (value: number | null | undefined, fallback = 0) => {
+  const number = Number(value ?? undefined);
   return Number.isFinite(number) ? Math.max(0, Math.trunc(number)) : fallback;
 };
 
@@ -130,21 +138,22 @@ const applyMetadataEnrichment = (
   if ((!enrichment || typeof enrichment !== "object") && Object.keys(embedded).length === 0) {
     return metadata;
   }
-  const trusted: DownloadTrackFields = { ...embedded, ...(enrichment || {}) };
+  const trusted = withJobRelease({ ...embedded, ...(enrichment || {}) });
+  const taggedGroup = normalizeMbid(common.mbReleaseGroupId);
+  const otherGroup = taggedGroup !== null && taggedGroup !== normalizeMbid(trusted.albumMbid);
   const fallbackFields = {
-    albumartist: trusted.artistName,
+    albumArtist: trusted.artistName,
     artist: trusted.artistName,
     album: trusted.albumName,
     title: trusted.trackName,
     date: trusted.releaseYear,
-    track: trusted.trackNumber,
-    disk: trusted.discNumber,
-    musicbrainz_artistid: trusted.artistMbid,
-    musicbrainz_albumartistid: trusted.artistMbid,
-    musicbrainz_albumid: trusted.albumMbid,
-    musicbrainz_releasegroupid: trusted.albumMbid,
-    musicbrainz_recordingid: trusted.trackMbid,
-    musicbrainz_trackid: trusted.trackMbid,
+    trackNumber: trusted.trackNumber,
+    discNumber: trusted.discNumber,
+    mbArtistId: trusted.artistMbid,
+    mbAlbumArtistId: trusted.artistMbid,
+    mbReleaseId: otherGroup ? null : trusted.releaseMbid,
+    mbReleaseGroupId: trusted.albumMbid,
+    mbRecordingId: trusted.trackMbid,
   };
   for (const [key, value] of Object.entries(fallbackFields)) {
     if (value == null || String(value).trim() === "") continue;
@@ -170,25 +179,31 @@ function readPathFallback(filePath: string, rootPath: string) {
 function buildMetadataRecord(metadata: ScannedMetadata, filePath: string, rootPath: string) {
   const common = normalizeMetadata(metadata);
   const fallback = readPathFallback(filePath, rootPath);
-  const artistName = text(common.albumartist || common.artist) || fallback.artistName;
+  const [taggedAlbumArtist = ""] = tagValues(common.albumArtist);
   const albumName = text(common.album) || fallback.albumName;
   const title = text(common.title) || fallback.title;
-  const trackNumber = numberPart(common.track, fallback.trackNumber);
-  const discNumber = numberPart(common.disk, fallback.discNumber) || 1;
-  const artistMbids = common.musicbrainz_albumartistid
+  const trackNumber = numberPart(common.trackNumber, fallback.trackNumber);
+  const discNumber = numberPart(common.discNumber, fallback.discNumber) || 1;
+  const artistMbids = common.mbAlbumArtistId
     ? [
         ...new Set(
-          [common.musicbrainz_albumartistid]
+          [common.mbAlbumArtistId]
             .flat()
             .map(normalizeMbid)
             .filter((mbid) => mbid !== null),
         ),
       ]
-    : [normalizeMbid(common.musicbrainz_artistid)].filter((mbid) => mbid !== null);
+    : isVariousArtistsCredit(taggedAlbumArtist)
+      ? [VARIOUS_ARTISTS_MBID]
+      : [normalizeMbid(common.mbArtistId)].filter((mbid) => mbid !== null);
   const artistMbid = artistMbids.length === 1 ? artistMbids[0] : null;
-  const albumMbid = normalizeMbid(common.musicbrainz_albumid);
-  const releaseGroupMbid = normalizeMbid(common.musicbrainz_releasegroupid);
-  const trackMbid = normalizeMbid(common.musicbrainz_recordingid || common.musicbrainz_trackid);
+  const artistName =
+    artistMbid === VARIOUS_ARTISTS_MBID
+      ? "Various Artists"
+      : taggedAlbumArtist || tagValues(common.artist)[0] || fallback.artistName;
+  const albumMbid = normalizeMbid(common.mbReleaseId);
+  const releaseGroupMbid = normalizeMbid(common.mbReleaseGroupId);
+  const trackMbid = normalizeMbid(common.mbRecordingId);
   const artistKey =
     (artistMbid && buildIdentityKey("mbid", artistMbid)) ||
     buildFallbackIdentityKey("artist", artistName);
@@ -215,9 +230,16 @@ function buildMetadataRecord(metadata: ScannedMetadata, filePath: string, rootPa
     title,
     trackNumber,
     discNumber,
-    albumArtist: text(common.albumartist) || artistName,
-    releaseDate:
-      text(common.originaldate || common.originalyear || common.releasedate || common.date) || null,
+    albumArtist: taggedAlbumArtist || artistName,
+    releaseDate: yearFirstReleaseDate(
+      text(
+        common.originalDate ||
+          common.originalYear ||
+          common.releaseDate ||
+          common.date ||
+          common.year,
+      ),
+    ),
     artistMetadata: { tags: common },
     albumMetadata: { tags: common },
     trackMetadata: { tags: common },
@@ -564,6 +586,7 @@ export async function scanMusicRoot({
             durationMs: record.durationMs,
             quality: record.quality,
             artistTag: record.trackArtistName,
+            releaseTagged: !untagged,
             scanId,
           });
           if (before) releaseLibraryFileRows(before, { albumId: album.id, trackId: track.id });

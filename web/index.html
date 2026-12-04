@@ -34,7 +34,8 @@
         --surface: #111111;
         --text: #f5f5f5;
         --text-muted: rgb(255 255 255 / 58%);
-        --text-subtle: rgb(255 255 255 / 46%);
+        --text-soft: rgb(255 255 255 / 72%);
+        --text-subtle: rgb(255 255 255 / 50%);
         --border: rgb(255 255 255 / 8%);
         --border-strong: rgb(255 255 255 / 14%);
         --hover: rgb(255 255 255 / 9%);
@@ -68,6 +69,7 @@
         font: 400 17px / 1.55 var(--font-sans);
         isolation: isolate;
         margin: 0;
+        position: relative;
         -webkit-font-smoothing: antialiased;
         -moz-osx-font-smoothing: grayscale;
         text-rendering: optimizeLegibility;
@@ -178,6 +180,7 @@
       .brand {
         align-items: center;
         display: inline-flex;
+        flex-shrink: 0;
         font-size: 17px;
         font-weight: 600;
         gap: 10px;
@@ -210,7 +213,6 @@
       }
 
       .nav ul a span {
-        color: var(--text-subtle);
         font-variant-numeric: tabular-nums;
       }
 
@@ -232,6 +234,7 @@
         gap: 8px;
         height: 40px;
         justify-content: center;
+        background: rgb(0 0 0 / 40%);
         padding-inline: 16px;
         transition:
           background-color 150ms ease,
@@ -272,7 +275,7 @@
         }
 
         .button:hover {
-          background: var(--hover);
+          background: rgb(51 51 51 / 45%);
           border-color: rgb(255 255 255 / 22%);
         }
 
@@ -300,7 +303,7 @@
       /* Type */
 
       h1 {
-        font-size: clamp(36px, 6vw, 72px);
+        font-size: min(10vw, clamp(36px, 6vw, 72px));
         font-weight: 600;
         letter-spacing: -0.035em;
         line-height: 1.02;
@@ -312,17 +315,25 @@
         letter-spacing: -0.025em;
         line-height: 1.15;
         max-width: 34ch;
+        text-wrap: balance;
       }
 
-      .quiet {
-        color: var(--text-muted);
+      .lead {
+        display: grid;
+        gap: 12px;
+      }
+
+      .lead .body {
+        max-width: 60ch;
+        text-wrap: balance;
       }
 
       .lede {
-        color: var(--text-muted);
+        color: var(--text-soft);
         font-size: clamp(18px, 1.6vw, 20px);
         line-height: 1.5;
         max-width: 38ch;
+        text-wrap: balance;
       }
 
       .meta {
@@ -341,77 +352,122 @@
         text-align: center;
       }
 
-      .hero-atmosphere {
-        height: 800px;
+      .sky {
         inset: 0 0 auto;
-        isolation: isolate;
-        mask-image: linear-gradient(#000 40%, transparent 100%);
+        opacity: 0;
         overflow: hidden;
         pointer-events: none;
-        position: fixed;
+        position: absolute;
+        transition: opacity 900ms ease;
         z-index: -1;
       }
 
-      .hero-light,
-      .hero-glow,
-      .hero-grain {
+      .sky.is-drawn {
+        opacity: 1;
+      }
+
+      .sky-stars,
+      .sky-ground,
+      .sky canvas {
         inset: 0;
         position: absolute;
       }
 
-      .hero-light,
-      .hero-glow {
-        filter: brightness(var(--light-power, 1));
-        transform: scale(var(--light-power, 1));
-        transform-origin: left top;
-        will-change: transform;
-      }
-
-      .hero-light {
-        background:
-          radial-gradient(
-            ellipse 24% 34% at var(--pulled-x, 0%) var(--pulled-y, 0%),
-            rgb(211 200 176 / var(--pulled-energy, 0)),
-            transparent 75%
-          ),
-          radial-gradient(
-            ellipse 95% 130% at var(--source-x, 0%) var(--source-y, -8%),
-            color-mix(in srgb, #f3e5c5 var(--source-energy, 100%), transparent) 0%,
-            color-mix(in srgb, #b5afa2b0 var(--source-energy, 100%), transparent) 18%,
-            color-mix(in srgb, #65625880 var(--source-energy, 100%), transparent) 40%,
-            transparent 73%
-          );
-      }
-
-      .hero-glow {
-        display: none;
+      .sky canvas {
+        display: block;
         height: 100%;
-        opacity: var(--pull-opacity, 0);
         width: 100%;
       }
 
-      .hero-grain {
-        background-image: url("spotlight-grain.svg");
-        mask-image: linear-gradient(145deg, #000, transparent 85%);
-        mix-blend-mode: soft-light;
-        opacity: calc(0.6 * var(--light-power, 1));
+      .sky-ground {
+        background: var(--chrome) var(--grain);
+        background-size: 256px 256px;
       }
 
-      @media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
-        .hero-glow {
-          display: block;
+      .hell {
+        bottom: 0;
+        left: 0;
+        opacity: 0;
+        overflow: hidden;
+        pointer-events: none;
+        position: absolute;
+        right: 0;
+        transition: opacity 900ms ease;
+        z-index: -1;
+      }
+
+      .hell.is-drawn {
+        opacity: 1;
+      }
+
+      .hell-scene,
+      .hell canvas,
+      .hell-range,
+      .hell-ceiling,
+      .hell::after {
+        inset: 0;
+        position: absolute;
+      }
+
+      .hell::after {
+        background: var(--grain);
+        background-size: 256px 256px;
+        content: "";
+      }
+
+      .hell canvas {
+        display: block;
+        height: 100%;
+        width: 100%;
+      }
+
+      .hell-range {
+        background: linear-gradient(to top, rgb(9 3 2), rgb(28 7 4) 130px);
+      }
+
+      .hell-range + .hell-range {
+        background: linear-gradient(to top, rgb(3 1 1), rgb(13 4 2) 70px);
+      }
+
+      .hell-ceiling {
+        background: var(--chrome);
+      }
+
+      @keyframes sky-drift {
+        to {
+          transform: translateY(900px);
         }
       }
 
-      @media (prefers-reduced-motion: reduce) {
-        .hero-light {
-          transform: none;
+      @keyframes hell-drift {
+        from {
+          transform: translateY(-900px);
+        }
+      }
+
+      @supports (animation-timeline: scroll()) {
+        @media (prefers-reduced-motion: no-preference) {
+          .sky-stars {
+            animation: sky-drift linear both;
+            animation-range: 0 2000px;
+            animation-timeline: scroll(root);
+          }
+
+          .hell-scene {
+            animation: hell-drift linear both;
+            animation-range: calc(100% - 2000px) 100%;
+            animation-timeline: scroll(root);
+          }
         }
       }
 
       .hero .actions {
         justify-content: center;
         margin-top: 8px;
+      }
+
+      .hero .meta {
+        color: var(--text);
       }
 
       .shot {
@@ -503,17 +559,23 @@
       .features {
         display: grid;
         gap: 28px 32px;
-        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      }
+
+      @media (min-width: 560px) {
+        .features {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+
+      @media (min-width: 960px) {
+        .features {
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+        }
       }
 
       .features li {
         display: grid;
         gap: 4px;
-      }
-
-      .features .icon {
-        color: var(--text);
-        margin-bottom: 8px;
       }
 
       .features h3,
@@ -529,6 +591,7 @@
         color: var(--text-muted);
         font-size: 15px;
         line-height: 1.5;
+        text-wrap: pretty;
       }
 
       /* Numbers */
@@ -549,6 +612,7 @@
         display: flex;
         flex-direction: column-reverse;
         gap: 4px;
+        justify-content: flex-end;
       }
 
       .numbers dd {
@@ -562,15 +626,15 @@
       .numbers dt {
         color: var(--text-muted);
         font-size: 15px;
+        text-wrap: balance;
       }
 
       /* The rest */
 
       .rest ul {
         display: grid;
-        gap: 8px;
-        grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-        margin-inline: -16px;
+        gap: 8px 0;
+        margin: -16px;
       }
 
       .rest a {
@@ -587,9 +651,15 @@
         align-content: start;
       }
 
+      @media (min-width: 560px) {
+        .rest ul {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+
       @media (min-width: 960px) {
         .rest ul {
-          grid-template-columns: repeat(4, 1fr);
+          grid-template-columns: repeat(4, minmax(0, 1fr));
         }
       }
 
@@ -603,6 +673,18 @@
         display: grid;
         gap: 32px 24px;
         grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      }
+
+      @media (min-width: 560px) {
+        .stack .groups {
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+      }
+
+      @media (min-width: 960px) {
+        .stack .groups {
+          grid-template-columns: repeat(5, minmax(0, 1fr));
+        }
       }
 
       .stack h3 {
@@ -705,14 +787,16 @@
       .body {
         color: var(--text-muted);
         max-width: 44ch;
+        text-wrap: pretty;
       }
 
       .body code {
         color: var(--text);
         font: 400 0.9em var(--font-mono);
+        white-space: nowrap;
       }
 
-      @media (max-width: 767px) {
+      @media (max-width: 959px) {
         .code pre {
           font-size: 13px;
         }
@@ -758,7 +842,7 @@
 
       .footer {
         border-top: 1px solid var(--border);
-        color: var(--text-muted);
+        color: var(--text-soft);
         font-size: 15px;
         padding-block: 48px;
       }
@@ -798,7 +882,13 @@
       }
 
       .footer .meta {
+        color: inherit;
         grid-column: 1 / -1;
+      }
+
+      .footer .meta a {
+        text-decoration: underline;
+        text-underline-offset: 3px;
       }
 
       @media (min-width: 768px) {
@@ -826,7 +916,7 @@
         }
 
         .footer .wrap {
-          grid-template-columns: 2fr repeat(3, minmax(0, 1fr));
+          grid-template-columns: 2fr repeat(2, minmax(0, 1fr));
         }
 
         .footer .about {
@@ -834,8 +924,29 @@
         }
       }
 
-      @media (max-width: 440px) {
-        .nav .hide-narrow {
+      @media (max-width: 400px) {
+        .code pre {
+          font-size: 12px;
+        }
+      }
+
+      @media (max-width: 360px) {
+        .button {
+          padding-inline: 12px;
+        }
+      }
+
+      @media (max-width: 480px) {
+        .nav .wrap {
+          gap: 8px;
+        }
+
+        .nav ul a {
+          padding-inline: 8px;
+        }
+
+        .nav .hide-narrow,
+        .nav ul a span {
           display: none;
         }
       }
@@ -855,39 +966,6 @@
   </head>
   <body>
     <svg width="0" height="0" style="position: absolute" aria-hidden="true">
-      <symbol id="i-inbox" viewBox="0 0 24 24">
-        <path d="M22 12h-6l-2 3h-4l-2-3H2" />
-        <path
-          d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"
-        />
-      </symbol>
-      <symbol id="i-news" viewBox="0 0 24 24">
-        <path
-          d="M4 22h16a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v16a2 2 0 0 1-2 2Zm0 0a2 2 0 0 1-2-2v-9c0-1.1.9-2 2-2h2"
-        />
-        <path d="M18 14h-8" />
-        <path d="M15 18h-5" />
-        <path d="M10 6h8v4h-8V6Z" />
-      </symbol>
-      <symbol id="i-palette" viewBox="0 0 24 24">
-        <path
-          d="M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z"
-        />
-        <path d="M13.5 6.5h.01" />
-        <path d="M17.5 10.5h.01" />
-        <path d="M6.5 12.5h.01" />
-        <path d="M8.5 7.5h.01" />
-      </symbol>
-      <symbol id="i-sparkles" viewBox="0 0 24 24">
-        <path
-          d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"
-        />
-      </symbol>
-      <symbol id="i-folder" viewBox="0 0 24 24">
-        <path
-          d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
-        />
-      </symbol>
       <symbol id="i-upgrade" viewBox="0 0 24 24">
         <circle cx="12" cy="12" r="10" />
         <path d="m16 12-4-4-4 4" />
@@ -910,57 +988,16 @@
         <path d="M5 12h14" />
         <path d="m12 5 7 7-7 7" />
       </symbol>
-      <symbol id="i-history" viewBox="0 0 24 24">
-        <path d="M2 10v3" />
-        <path d="M6 6v11" />
-        <path d="M10 3v18" />
-        <path d="M14 8v7" />
-        <path d="M18 5v13" />
-        <path d="M22 10v3" />
-      </symbol>
-      <symbol id="i-tune" viewBox="0 0 24 24">
-        <path d="M21 4h-7" />
-        <path d="M10 4H3" />
-        <path d="M21 12h-9" />
-        <path d="M8 12H3" />
-        <path d="M21 20h-5" />
-        <path d="M12 20H3" />
-        <path d="M14 2v4" />
-        <path d="M8 10v4" />
-        <path d="M16 18v4" />
-      </symbol>
-      <symbol id="i-trending" viewBox="0 0 24 24">
-        <path d="M22 7 13.5 15.5 8.5 10.5 2 17" />
-        <path d="M16 7h6v6" />
-      </symbol>
-      <symbol id="i-pin" viewBox="0 0 24 24">
-        <path
-          d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0"
-        />
-        <circle cx="12" cy="10" r="3" />
-      </symbol>
-      <symbol id="i-refresh" viewBox="0 0 24 24">
-        <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
-        <path d="M21 3v5h-5" />
-        <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
-        <path d="M8 16H3v5" />
-      </symbol>
-      <symbol id="i-calendar" viewBox="0 0 24 24">
-        <path d="M8 2v4" />
-        <path d="M16 2v4" />
-        <rect width="18" height="18" x="3" y="4" rx="2" />
-        <path d="M3 10h18" />
-      </symbol>
-      <symbol id="i-import" viewBox="0 0 24 24">
-        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-        <path d="m7 10 5 5 5-5" />
-        <path d="M12 15V3" />
-      </symbol>
       <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 3v18l14-9z" /></symbol>
       <symbol id="i-heart" viewBox="0 0 24 24">
         <path
           d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"
         />
+      </symbol>
+      <symbol id="i-window" viewBox="0 0 24 24">
+        <rect x="2" y="4" width="20" height="16" rx="2" />
+        <path d="M2 9h20" />
+        <path d="M6 6.5h.01M9 6.5h.01" />
       </symbol>
       <symbol id="i-globe" viewBox="0 0 24 24">
         <circle cx="12" cy="12" r="10" />
@@ -999,56 +1036,12 @@
 
     <a class="skip" href="#main">Skip to content</a>
 
-    <div class="hero-atmosphere" aria-hidden="true">
-      <div class="hero-light" aria-hidden="true"></div>
-      <svg class="hero-glow" viewBox="0 0 720 440" preserveAspectRatio="none" aria-hidden="true">
-        <defs>
-          <filter
-            id="hero-merge"
-            filterUnits="userSpaceOnUse"
-            x="-160"
-            y="-160"
-            width="1040"
-            height="760"
-            color-interpolation-filters="sRGB"
-          >
-            <feGaussianBlur stdDeviation="12" />
-            <feColorMatrix type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 14 -3.8" />
-            <feGaussianBlur stdDeviation="14" />
-          </filter>
-          <mask
-            id="hero-light-mask"
-            maskUnits="userSpaceOnUse"
-            x="0"
-            y="0"
-            width="720"
-            height="440"
-            style="mask-type: alpha"
-          >
-            <g filter="url(#hero-merge)" fill="white">
-              <g transform="translate(5 -10)">
-                <ellipse rx="180" ry="155" />
-                <path data-light-neck d="M0 0 Z" />
-                <circle data-light-blob r="0" />
-              </g>
-            </g>
-          </mask>
-          <linearGradient
-            id="hero-warmth"
-            gradientUnits="userSpaceOnUse"
-            x1="0"
-            y1="0"
-            x2="117"
-            y2="0"
-          >
-            <stop data-source-warmth stop-color="#f3e5c5" />
-            <stop offset="0.5" stop-color="#a8a598" />
-            <stop offset="1" stop-color="#d3c8b0" />
-          </linearGradient>
-        </defs>
-        <rect width="720" height="440" fill="url(#hero-warmth)" mask="url(#hero-light-mask)" />
-      </svg>
-      <div class="hero-grain" aria-hidden="true"></div>
+    <div class="sky" aria-hidden="true" data-sky>
+      <div class="sky-stars">
+        <canvas></canvas>
+        <canvas></canvas>
+      </div>
+      <div class="sky-ground"></div>
     </div>
 
     <header class="nav" data-nav>
@@ -1063,7 +1056,7 @@
             <li><a href="https://docs.aurral.org/faq/">FAQ</a></li>
             <li>
               <a href="https://github.com/lklynet/aurral"
-                >GitHub <span data-stat="stars">2K</span><span class="sr"> stars</span></a
+                >GitHub <span data-stat="stars">2.5K</span><span class="sr"> stars</span></a
               >
             </li>
             <li class="hide-narrow"><a href="https://discord.gg/cpPYfgVURJ">Discord</a></li>
@@ -1085,23 +1078,23 @@
           >
           <a class="button" href="https://github.com/lklynet/aurral">View on GitHub</a>
         </div>
-        <p class="meta">Free and MIT licensed · <span data-stat="version">v3.0.1</span></p>
+        <p class="meta">Free and MIT licensed · <span data-stat="version">v3.1.0</span></p>
       </section>
 
       <div class="wrap">
         <figure class="shot layered">
           <img
             src="screenshots/discover.webp"
-            width="3840"
-            height="2160"
+            width="2400"
+            height="1350"
             fetchpriority="high"
             alt="The Aurral Discover page in immersive mode, tinted by artwork"
             data-shot-mode="immersive"
           />
           <img
             src="screenshots/discover-2.webp"
-            width="3840"
-            height="2160"
+            width="2400"
+            height="1350"
             loading="lazy"
             decoding="async"
             fetchpriority="low"
@@ -1122,15 +1115,15 @@
           <dl>
             <div>
               <dt>GitHub stars</dt>
-              <dd data-stat="stars">2K</dd>
+              <dd data-stat="stars">2.5K</dd>
             </div>
             <div>
               <dt>Docker pulls</dt>
-              <dd data-stat="pulls">1.7M</dd>
+              <dd data-stat="pulls">2.6M</dd>
             </div>
             <div>
-              <dt>Latest release, <span data-stat="released">recently</span></dt>
-              <dd data-stat="version">v3.0.1</dd>
+              <dt>Latest release<span data-stat="released"></span></dt>
+              <dd data-stat="version">v3.1.0</dd>
             </div>
             <div>
               <dt>Integrations</dt>
@@ -1142,30 +1135,24 @@
 
       <section class="chapter" aria-labelledby="discover-title">
         <div class="wrap">
-          <h2 id="discover-title">
-            Discovery that shows its work.
-            <span class="quiet"
-              >Built from what you listen to, with a real reason for every pick.</span
-            >
-          </h2>
+          <div class="lead">
+            <h2 id="discover-title">Discovery that shows its work.</h2>
+            <p class="body">Built from what you listen to, with a real reason for every pick.</p>
+          </div>
           <ul class="features">
             <li>
-              <svg class="icon" aria-hidden="true"><use href="#i-history" /></svg>
               <h3>Start from your history</h3>
               <p>Bring your Spotify history, your existing library, ListenBrainz, or Koito.</p>
             </li>
             <li>
-              <svg class="icon" aria-hidden="true"><use href="#i-tune" /></svg>
               <h3>Adjustable depth</h3>
               <p>Safer, balanced, or deeper cuts. Block artists or genres you never want to see.</p>
             </li>
             <li>
-              <svg class="icon" aria-hidden="true"><use href="#i-trending" /></svg>
               <h3>Trends</h3>
               <p>Global and local charts, tags, and fresh releases in one place.</p>
             </li>
             <li>
-              <svg class="icon" aria-hidden="true"><use href="#i-play" /></svg>
               <h3>Preview before you grab</h3>
               <p>Hear track previews, top songs, and music videos right on the artist page.</p>
             </li>
@@ -1173,10 +1160,10 @@
           <figure class="shot">
             <img
               src="screenshots/playback.webp"
-              width="3840"
-              height="2160"
+              width="2400"
+              height="1350"
               loading="lazy"
-              alt="An Aurral artist page for Daft Punk with popular tracks, videos, and the player"
+              alt="An Aurral artist page for Bad Bunny with popular tracks, videos, and the player"
             />
           </figure>
           <a class="link" href="https://docs.aurral.org/using/discover/"
@@ -1187,33 +1174,29 @@
 
       <section class="chapter" aria-labelledby="playlists-title">
         <div class="wrap">
-          <h2 id="playlists-title">
-            Playlists that refill themselves.
-            <span class="quiet"
-              >Pick the vibe and the schedule. Aurral builds the tracklist, grabs the files, and
-              cleans up after itself.</span
-            >
-          </h2>
+          <div class="lead">
+            <h2 id="playlists-title">Playlists that refill themselves.</h2>
+            <p class="body">
+              Pick the vibe and the schedule. Aurral builds the tracklist, grabs the files, and
+              cleans up after itself.
+            </p>
+          </div>
           <ul class="features">
             <li>
-              <svg class="icon" aria-hidden="true"><use href="#i-refresh" /></svg>
               <h3>Rotating flows</h3>
               <p>Pick the mix, the size, and the days. Aurral does the rest.</p>
             </li>
             <li>
-              <svg class="icon" aria-hidden="true"><use href="#i-calendar" /></svg>
               <h3>Made for you</h3>
               <p>
                 Daily mixes and Blends from what you play. Nothing downloads until you save one.
               </p>
             </li>
             <li>
-              <svg class="icon" aria-hidden="true"><use href="#i-import" /></svg>
               <h3>Bring your playlists</h3>
               <p>Import from Spotify, YouTube Music, Last.fm, ListenBrainz, or an M3U file.</p>
             </li>
             <li>
-              <svg class="icon" aria-hidden="true"><use href="#i-play" /></svg>
               <h3>Play them anywhere</h3>
               <p>In the browser, any Subsonic app, or Navidrome, Plex, and Jellyfin.</p>
             </li>
@@ -1221,8 +1204,8 @@
           <figure class="shot cropped">
             <img
               src="screenshots/playlists.webp"
-              width="3840"
-              height="2160"
+              width="2400"
+              height="1350"
               loading="lazy"
               alt="An Aurral playlist called Indie Sleaze and its tracklist"
             />
@@ -1234,37 +1217,33 @@
       </section>
       <section class="chapter" aria-labelledby="inbox-title">
         <div class="wrap">
-          <h2 id="inbox-title">
-            One Inbox for your artists.
-            <span class="quiet">New releases, shows, and news as they come in.</span>
-          </h2>
+          <div class="lead">
+            <h2 id="inbox-title">One Inbox for your artists.</h2>
+            <p class="body">New releases, shows, and news as they come in.</p>
+          </div>
           <ul class="features">
             <li>
-              <svg class="icon" aria-hidden="true"><use href="#i-inbox" /></svg>
               <h3>Your own feed</h3>
               <p>Releases, shows, news, and friend requests. Read, save, or dismiss each one.</p>
             </li>
             <li>
-              <svg class="icon" aria-hidden="true"><use href="#i-calendar" /></svg>
               <h3>Out now, out soon</h3>
-              <p>Albums from your library artists from the last 30 days and the next 90.</p>
+              <p>Albums from your Library artists from the last 30 days and the next 90.</p>
             </li>
             <li>
-              <svg class="icon" aria-hidden="true"><use href="#i-news" /></svg>
               <h3>Artist news</h3>
-              <p>Stories from your RSS feeds that mention your library and recommended artists.</p>
+              <p>Stories from your RSS feeds that mention your Library and recommended artists.</p>
             </li>
             <li>
-              <svg class="icon" aria-hidden="true"><use href="#i-pin" /></svg>
               <h3>Shows nearby</h3>
-              <p>Upcoming concerts for your library artists when you connect Ticketmaster.</p>
+              <p>Upcoming concerts for your Library artists when you connect Ticketmaster.</p>
             </li>
           </ul>
           <figure class="shot align-right">
             <img
               src="screenshots/inbox.webp"
-              width="3840"
-              height="2160"
+              width="2400"
+              height="1350"
               loading="lazy"
               alt="The Aurral Inbox popover showing new artist discoveries and upcoming releases"
             />
@@ -1276,30 +1255,26 @@
       </section>
       <section class="chapter" aria-labelledby="themes-title">
         <div class="wrap">
-          <h2 id="themes-title">
-            Themes.
-            <span class="quiet"
-              >Built-in themes, your own themes, and colors that follow the music.</span
-            >
-          </h2>
+          <div class="lead">
+            <h2 id="themes-title">Themes that follow the music.</h2>
+            <p class="body">
+              Pick a built-in palette, bring your own, or let the cover art set the colors.
+            </p>
+          </div>
           <ul class="features">
             <li>
-              <svg class="icon" aria-hidden="true"><use href="#i-palette" /></svg>
               <h3>Built-in palettes</h3>
               <p>Catppuccin, Rosé Pine, Nord, Gruvbox, and more, light or dark.</p>
             </li>
             <li>
-              <svg class="icon" aria-hidden="true"><use href="#i-import" /></svg>
               <h3>Bring a scheme</h3>
               <p>Create a theme, or import any base16 or base24 scheme.</p>
             </li>
             <li>
-              <svg class="icon" aria-hidden="true"><use href="#i-sparkles" /></svg>
               <h3>Immersive mode</h3>
               <p>Accents and backgrounds take their color from the cover art.</p>
             </li>
             <li>
-              <svg class="icon" aria-hidden="true"><use href="#i-users" /></svg>
               <h3>Synced to your account</h3>
               <p>Your theme is saved to your account, on every device.</p>
             </li>
@@ -1307,10 +1282,10 @@
           <figure class="shot">
             <img
               src="screenshots/themes.webp"
-              width="3840"
-              height="2160"
+              width="2400"
+              height="1350"
               loading="lazy"
-              alt="Aurral in the Catppuccin light theme, with the theme picker"
+              alt="Aurral in its light theme, with the theme picker"
             />
           </figure>
           <a class="link" href="https://docs.aurral.org/using/overview/#settings"
@@ -1339,9 +1314,18 @@
             </li>
             <li>
               <a href="https://docs.aurral.org/using/music-aurral-org/">
-                <svg class="icon" aria-hidden="true"><use href="#i-globe" /></svg>
+                <svg class="icon" aria-hidden="true"><use href="#i-window" /></svg>
                 <h3>music.aurral.org</h3>
-                <p>Your server at one address, from any browser.</p>
+                <p>Aurral in any browser, signed in to your server.</p>
+              </a>
+            </li>
+            <li>
+              <a href="https://docs.aurral.org/using/connect/">
+                <svg class="icon" aria-hidden="true"><use href="#i-globe" /></svg>
+                <h3>Aurral Connect</h3>
+                <p>
+                  Your server at its own address, from anywhere. No router setup. Optional, paid.
+                </p>
               </a>
             </li>
             <li>
@@ -1355,14 +1339,7 @@
               <a href="https://docs.aurral.org/using/library/">
                 <svg class="icon" aria-hidden="true"><use href="#i-library" /></svg>
                 <h3>Library</h3>
-                <p>One index of everything in your music library.</p>
-              </a>
-            </li>
-            <li>
-              <a href="https://docs.aurral.org/using/library/#add-music-aurral-only-reads">
-                <svg class="icon" aria-hidden="true"><use href="#i-folder" /></svg>
-                <h3>Your folders</h3>
-                <p>Add music Aurral only reads, or import a folder.</p>
+                <p>Real audio checks, tags handled for you, and folders Aurral only reads.</p>
               </a>
             </li>
             <li>
@@ -1373,7 +1350,7 @@
               </a>
             </li>
             <li>
-              <a href="https://docs.aurral.org/using/activity/">
+              <a href="https://docs.aurral.org/using/activity/#wanted">
                 <svg class="icon" aria-hidden="true"><use href="#i-upgrade" /></svg>
                 <h3>Upgrades</h3>
                 <p>Wanted tracks and quality upgrades, searched for you.</p>
@@ -1383,7 +1360,7 @@
               <a href="https://docs.aurral.org/integrations/navidrome/#aurrals-subsonic-server">
                 <svg class="icon" aria-hidden="true"><use href="#i-server" /></svg>
                 <h3>Subsonic server</h3>
-                <p>Play your library in Feishin, Music Assistant, and other Subsonic apps.</p>
+                <p>Play your Library in Feishin, Music Assistant, and other Subsonic apps.</p>
               </a>
             </li>
             <li>
@@ -1413,13 +1390,13 @@
 
       <section class="chapter stack" aria-labelledby="stack-title">
         <div class="wrap">
-          <h2 id="stack-title">
-            Every integration is optional.
-            <span class="quiet"
-              >Already running Navidrome, Plex, or Jellyfin? Aurral plays nice with all of them.
-              Running none of them? Even better. One container is enough.</span
-            >
-          </h2>
+          <div class="lead">
+            <h2 id="stack-title">Every integration is optional.</h2>
+            <p class="body">
+              Already running Navidrome, Plex, or Jellyfin? Aurral plays nice with all of them.
+              Running none? One container is enough.
+            </p>
+          </div>
           <div class="groups">
             <div>
               <h3>Downloads</h3>
@@ -1512,8 +1489,9 @@
             <h2 id="install-title">Up in 60 seconds.</h2>
             <p class="body">
               One container, with a built-in fallback downloader ready out of the box and lossless
-              clients whenever you connect them. Run <code>docker compose up -d</code>, open port
-              3001, and stop babysitting a five-app music stack.
+              clients whenever you connect them. Run <code>docker compose up -d</code>, open
+              <code>http://localhost:3001</code> on the Docker host, and stop babysitting a
+              five&#8209;app music stack.
             </p>
             <div class="links">
               <a class="link" href="https://docs.aurral.org/getting-started/docker/"
@@ -1554,7 +1532,8 @@
           <img src="favicon.svg" alt="" width="65" height="48" />
           <h2 id="closing-title">Free and open source.</h2>
           <p class="lede">
-            MIT licensed, no paywalled pro tier, and funded by the people who run it.
+            MIT licensed and funded by the people who run it. Aurral Connect is an optional paid
+            add-on.
           </p>
           <div class="actions">
             <a class="button primary" href="https://docs.aurral.org/getting-started/docker/"
@@ -1581,6 +1560,7 @@
             <li><a href="https://docs.aurral.org/">Overview</a></li>
             <li><a href="https://docs.aurral.org/getting-started/docker/">Get started</a></li>
             <li><a href="https://docs.aurral.org/integrations/slskd/">Integrations</a></li>
+            <li><a href="https://docs.aurral.org/using/connect/">Aurral Connect</a></li>
             <li><a href="https://docs.aurral.org/api/overview/">API</a></li>
             <li><a href="https://docs.aurral.org/faq/">FAQ</a></li>
           </ul>
@@ -1589,6 +1569,7 @@
           <h2 id="footer-project">Project</h2>
           <ul>
             <li><a href="https://github.com/lklynet/aurral">GitHub</a></li>
+            <li><a href="https://discord.gg/cpPYfgVURJ">Discord</a></li>
             <li><a href="https://github.com/lklynet/aurral/releases">Releases</a></li>
             <li><a href="https://github.com/lklynet/aurral/issues">Issues</a></li>
             <li><a href="https://github.com/sponsors/lklynet/">Sponsor</a></li>
@@ -1596,208 +1577,700 @@
             <li><a href="/terms">Terms</a></li>
           </ul>
         </nav>
-        <nav aria-labelledby="footer-community">
-          <h2 id="footer-community">Community</h2>
-          <ul>
-            <li><a href="https://discord.gg/cpPYfgVURJ">Discord</a></li>
-          </ul>
-        </nav>
         <p class="meta">
-          MIT licensed. Powered by open music data from
+          Powered by open music data from
           <a href="https://metabrainz.org/">MetaBrainz</a>.
         </p>
       </div>
     </footer>
 
+    <div class="hell" aria-hidden="true" data-hell>
+      <div class="hell-scene">
+        <canvas></canvas>
+        <canvas></canvas>
+        <div class="hell-range"></div>
+        <div class="hell-range"></div>
+      </div>
+      <div class="hell-ceiling"></div>
+    </div>
+
     <script type="module">
       const hero = document.querySelector(".hero");
-      const atmosphere = document.querySelector(".hero-atmosphere");
-      const nav = document.querySelector("[data-nav]");
-      const lightNeck = atmosphere.querySelector("[data-light-neck]");
-      const lightBlob = atmosphere.querySelector("[data-light-blob]");
-      const warmth = atmosphere.querySelector("#hero-warmth");
-      const sourceWarmth = atmosphere.querySelector("[data-source-warmth]");
-      let fadeDistance = 1;
-      let lightPower = 1;
-      const interactiveLight = matchMedia(
-        "(hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference)",
-      );
-      let lightX = 0;
-      let lightY = 0;
-      let shoulderX = 0;
-      let shoulderY = 0;
-      let velocityX = 0;
-      let velocityY = 0;
-      let targetX = lightX;
-      let targetY = lightY;
-      let lightFrame = 0;
-      let lastLightTime = 0;
-      let cursorX = 0;
-      let cursorY = 0;
-      let hasLightPointer = false;
+      const sky = document.querySelector("[data-sky]");
+      const [base, live] = sky.querySelectorAll("canvas");
+      const ground = sky.querySelector(".sky-ground");
+      const motion = matchMedia("(prefers-reduced-motion: no-preference)");
 
-      const boundReach = (reach, x, y) => {
-        if (!hasLightPointer || !lightPower) return reach;
-        const edge = 1 / Math.hypot(x / 180, y / 155);
-        const available = Math.max(0, (cursorX * x + cursorY * y) / lightPower - edge * 0.65 + 4);
-        const limit = Math.max(available / (1.4 + 52 / 105), (available - 52) / 1.4);
-        return Math.min(reach, limit);
+      const hash = (x, y, seed) => {
+        let h =
+          (Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(seed, 982451653)) | 0;
+        h = Math.imul(h ^ (h >>> 13), 1274126177);
+        return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
       };
-      const paintLight = () => {
-        const reach = Math.hypot(lightX, lightY);
-        const x = reach ? lightX / reach : 1;
-        const y = reach ? lightY / reach : 0;
-        const shoulderReach = Math.hypot(shoulderX, shoulderY);
-        const baseX = shoulderReach ? shoulderX / shoulderReach : x;
-        const baseY = shoulderReach ? shoulderY / shoulderReach : y;
-        const edge = 1 / Math.hypot(x / 180, y / 155);
-        const baseEdge = 1 / Math.hypot(baseX / 180, baseY / 155);
-        const radius = 52 * Math.min(1, reach / 105);
-        const tipX = x * (edge * 0.65 + reach * 1.4);
-        const tipY = y * (edge * 0.65 + reach * 1.4);
-        const draw = Math.min(1, reach / 185);
-        const glowX = (tipX / 720) * 100;
-        const glowY = (tipY / 440) * 100;
-        atmosphere.style.setProperty("--pull-opacity", String(draw * 0.45));
-        atmosphere.style.setProperty("--source-energy", `${100 - draw * 60}%`);
-        atmosphere.style.setProperty("--source-x", `${glowX * draw * 0.22}%`);
-        atmosphere.style.setProperty("--source-y", `${-8 + (glowY + 8) * draw * 0.22}%`);
-        atmosphere.style.setProperty("--pulled-x", `${glowX}%`);
-        atmosphere.style.setProperty("--pulled-y", `${glowY}%`);
-        atmosphere.style.setProperty("--pulled-energy", String(draw * 0.24));
-        sourceWarmth.setAttribute("stop-opacity", String(1 - draw * 0.55));
-        warmth.setAttribute("x2", String(tipX));
-        warmth.setAttribute("y2", String(tipY));
-        const rootX = baseX * baseEdge * 0.72;
-        const rootY = baseY * baseEdge * 0.72;
-        const neckX = rootX * 0.45 + tipX * 0.55;
-        const neckY = rootY * 0.45 + tipY * 0.55;
-        const neckWidth = Math.max(10, 35 - reach * 0.13);
-        const joinX = tipX - x * radius * 0.35;
-        const joinY = tipY - y * radius * 0.35;
-        const point = (cx, cy, width) =>
-          `${(cx - y * width).toFixed(2)} ${(cy + x * width).toFixed(2)}`;
-        lightNeck.setAttribute(
-          "d",
-          [
-            `M${point(rootX, rootY, 75)}`,
-            `C${point(rootX + x * 40, rootY + y * 40, 75)} ${point(neckX - x * 40, neckY - y * 40, neckWidth)} ${point(neckX, neckY, neckWidth)}`,
-            `C${point(neckX + x * 35, neckY + y * 35, neckWidth)} ${point(joinX - x * radius * 0.6, joinY - y * radius * 0.6, radius * 0.85)} ${point(joinX, joinY, radius * 0.85)}`,
-            `L${point(joinX, joinY, -radius * 0.85)}`,
-            `C${point(joinX - x * radius * 0.6, joinY - y * radius * 0.6, -radius * 0.85)} ${point(neckX + x * 35, neckY + y * 35, -neckWidth)} ${point(neckX, neckY, -neckWidth)}`,
-            `C${point(neckX - x * 40, neckY - y * 40, -neckWidth)} ${point(rootX + x * 40, rootY + y * 40, -75)} ${point(rootX, rootY, -75)} Z`,
-          ].join(" "),
+      const noise = (x, y, seed) => {
+        const xi = Math.floor(x);
+        const yi = Math.floor(y);
+        const xf = x - xi;
+        const yf = y - yi;
+        const u = xf * xf * (3 - 2 * xf);
+        const v = yf * yf * (3 - 2 * yf);
+        const a = hash(xi, yi, seed);
+        const b = hash(xi + 1, yi, seed);
+        const c = hash(xi, yi + 1, seed);
+        const d = hash(xi + 1, yi + 1, seed);
+        return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+      };
+      const fbm = (x, y, seed, octaves) => {
+        let sum = 0;
+        let amp = 0.5;
+        let scale = 1;
+        let norm = 0;
+        for (let i = 0; i < octaves; i++) {
+          sum += amp * noise(x * scale, y * scale, seed + i * 17);
+          norm += amp;
+          amp *= 0.5;
+          scale *= 2.03;
+        }
+        return sum / norm;
+      };
+      const random = (seed) => () => {
+        seed = (seed + 0x6d2b79f5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const smooth = (from, to, x) => {
+        const t = Math.min(1, Math.max(0, (x - from) / (to - from)));
+        return t * t * (3 - 2 * t);
+      };
+      const starColors = [
+        [-0.3, [162, 184, 255]],
+        [0, [205, 218, 255]],
+        [0.3, [244, 246, 255]],
+        [0.6, [255, 244, 232]],
+        [0.9, [255, 228, 196]],
+        [1.4, [255, 206, 156]],
+        [2, [255, 184, 124]],
+      ];
+      const starColor = (bv) => {
+        for (let i = 1; i < starColors.length; i++) {
+          const [b1, c1] = starColors[i];
+          const [b0, c0] = starColors[i - 1];
+          if (bv > b1) continue;
+          const t = Math.max(0, (bv - b0) / (b1 - b0));
+          return c0.map((c, k) => Math.round(c + (c1[k] - c) * t));
+        }
+        return starColors.at(-1)[1];
+      };
+
+      const band = { x: -0.12, y: 1.31, dx: 0.74, dy: -1.49, width: 0.23 };
+      const bandLength = Math.hypot(band.dx, band.dy);
+      const galaxy = (x, y) => {
+        const ax = x - band.x;
+        const ay = y - band.y;
+        const along = (ax * band.dx + ay * band.dy) / bandLength;
+        const across = (ay * band.dx - ax * band.dy) / bandLength;
+        const warp = (fbm(along * 1.9, 1.3, 28, 3) - 0.5) * band.width * 0.9;
+        const d = (across - warp) / band.width;
+        const sx = x * 5.8;
+        const sy = y * 5.8;
+        const clouds = fbm(sx, sy, 23, 5);
+        const grain = fbm(sx * 4, sy * 4, 26, 3);
+        const core = Math.exp(-(x * x + (y - 1.02) ** 2) / 0.084);
+        const lanes =
+          smooth(0.5, 0.72, fbm(sx * 1.6 + 7, sy * 1.6, 32, 5)) * Math.exp(-((d + 0.12) ** 2) * 6);
+        const rift =
+          smooth(0.15, 0, Math.abs(d + 0.08 - (clouds - 0.5) * 0.5)) * 0.75 * (0.5 + core);
+        const dust = Math.min(0.92, lanes * 0.9 + rift);
+        const profile = Math.exp(-d * d * 1.4) * (0.55 + 0.9 * clouds) + core * 1.1;
+        return {
+          light: Math.max(0, profile * (0.75 + 0.5 * grain * grain) * 1.15 * (1 - dust)),
+          dust,
+          density: Math.exp(-d * d * 1.1) + core,
+          core,
+          d,
+        };
+      };
+
+      const starSprite = (flux, [r, g, b], dpr) => {
+        const core = Math.min(2.4, 0.7 + Math.sqrt(flux) * 0.35) * dpr;
+        const halo = core * (2.6 + Math.min(4, Math.log2(flux + 1)));
+        const sprite = document.createElement("canvas");
+        sprite.width = sprite.height = Math.ceil(halo * 2) + 2;
+        const middle = sprite.width / 2;
+        const context = sprite.getContext("2d");
+        const glow = context.createRadialGradient(middle, middle, 0, middle, middle, halo);
+        glow.addColorStop(0, "rgb(255 255 255)");
+        glow.addColorStop((core / halo) * 0.5, `rgb(${r} ${g} ${b} / 0.95)`);
+        glow.addColorStop(core / halo, `rgb(${r} ${g} ${b} / 0.35)`);
+        glow.addColorStop(Math.min(0.99, (core / halo) * 2.2), `rgb(${r} ${g} ${b} / 0.06)`);
+        glow.addColorStop(1, `rgb(${r} ${g} ${b} / 0)`);
+        context.fillStyle = glow;
+        context.fillRect(0, 0, sprite.width, sprite.height);
+        return sprite;
+      };
+
+      const paintSky = () => {
+        const width = sky.clientWidth;
+        const horizon = hero.getBoundingClientRect().bottom + scrollY - 40;
+        const height = Math.ceil(horizon + 100);
+        const dpr = Math.min(2, devicePixelRatio || 1);
+        sky.style.height = `${height}px`;
+        for (const canvas of [base, live]) {
+          canvas.width = Math.round(width * dpr);
+          canvas.height = Math.round(height * dpr);
+        }
+        const ridge = (x) => {
+          const c = x - width / 2;
+          return (
+            horizon - (fbm(c / 227 + 40, 0.5, 71, 6) - 0.45) * 123 - Math.sin(c / 303 + 0.6) * 28
+          );
+        };
+        const skyline = [];
+        for (let x = 0; x <= width + 4; x += 4) skyline.push(`${x} ${ridge(x).toFixed(1)}`);
+        ground.style.clipPath = `path("M${skyline.join(" L")} L${width + 4} ${height} L0 ${height} Z")`;
+        const text = [...hero.children].map((child) => child.getBoundingClientRect());
+        const nearText = (x, y) =>
+          text.some(
+            (rect) =>
+              x > rect.left - 16 &&
+              x < rect.right + 16 &&
+              y > rect.top + scrollY - 16 &&
+              y < rect.bottom + scrollY + 16,
+          );
+        const veilRadius = horizon * 0.65;
+        const visibility = (x, y) =>
+          (1 - 0.38 * Math.max(0, 1 - Math.hypot(x - width / 2, y - horizon * 0.5) / veilRadius)) *
+          (1 - Math.max(0, (y - horizon * 0.86) / (horizon * 0.33)));
+
+        const cell = 4;
+        const columns = Math.ceil(width / cell);
+        const rows = Math.ceil(height / cell);
+        const density = new Float32Array(columns * rows);
+        const nebula = document.createElement("canvas");
+        nebula.width = columns;
+        nebula.height = rows;
+        const nebulaContext = nebula.getContext("2d");
+        const pixels = nebulaContext.createImageData(columns, rows);
+        for (let row = 0; row < rows; row++) {
+          const y = (row * cell) / horizon;
+          const fall = 0.84 * y;
+          for (let column = 0; column < columns; column++) {
+            const x = (column * cell - width / 2) / horizon;
+            const field = galaxy(x, y);
+            const warm = Math.min(1, field.core * 1.6);
+            const light = field.light * 62;
+            const hydrogen =
+              smooth(0.62, 0.78, fbm(x * 3.2 + 3, y * 3.2, 54, 4)) *
+              Math.exp(-(field.d ** 2) * 2) *
+              9;
+            const low = smooth(0.35, 1, fall);
+            const air = fbm(x * 2, fall * 8, 64, 3);
+            const dome = Math.exp(-(((x + 0.59) * 1.42) ** 2) - ((1 - fall) * 4) ** 2);
+            const i = row * columns + column;
+            density[i] = Math.min(1, field.density * 0.8) * (1 - field.dust);
+            pixels.data[i * 4] =
+              3 + 2 * fall + light * (0.86 + 0.18 * warm) + hydrogen + low * 2.5 + dome * 16;
+            pixels.data[i * 4 + 1] =
+              4 + 2 * fall + light * (0.88 + 0.04 * warm) + low * (5 + 6 * air) + dome * 11;
+            pixels.data[i * 4 + 2] =
+              9 + 3 * fall + light * (1 - 0.22 * warm) + hydrogen * 0.35 + low * 1.5 + dome * 6;
+            pixels.data[i * 4 + 3] = 255;
+          }
+        }
+        nebulaContext.putImageData(pixels, 0, 0);
+        const context = base.getContext("2d");
+        context.drawImage(nebula, 0, 0, base.width, base.height);
+
+        const rand = random(23);
+        const densityAt = (x, y) =>
+          density[Math.floor(y / cell) * columns + Math.floor(x / cell)] ?? 0;
+        const animate = motion.matches;
+        const bright = [];
+        const specks = context.createImageData(base.width, base.height);
+        const speck = (x, y, [r, g, b], alpha, size) => {
+          const reach = Math.max(1, Math.round(size));
+          const light = (alpha * size * size) / (reach * reach);
+          const left = Math.floor(x * dpr - reach / 2);
+          const top = Math.floor(y * dpr - reach / 2);
+          for (let row = Math.max(0, top); row < Math.min(base.height, top + reach); row++) {
+            for (
+              let column = Math.max(0, left);
+              column < Math.min(base.width, left + reach);
+              column++
+            ) {
+              const i = (row * base.width + column) * 4;
+              specks.data[i] += r * light;
+              specks.data[i + 1] += g * light;
+              specks.data[i + 2] += b * light;
+              specks.data[i + 3] = 255;
+            }
+          }
+        };
+        context.globalCompositeOperation = "lighter";
+        const stars = Math.round(width * height * 0.0216);
+        for (let n = 0; n < stars; n++) {
+          const x = rand() * width;
+          const y = rand() * height;
+          if (rand() > 0.16 + 0.84 * densityAt(x, y) || y > ridge(x)) continue;
+          const magnitude = 11.5 + Math.log10(Math.max(1e-6, rand())) / 0.42;
+          const flux = 10 ** (-0.4 * (magnitude - 6.2));
+          const bv =
+            rand() < 0.04 ? -0.15 + rand() * 0.3 : 0.35 + (rand() + rand() + rand() - 1.5) * 0.7;
+          const [r, g, b] = starColor(bv);
+          if (flux < 0.9) {
+            const size = dpr * (0.55 + Math.min(0.55, flux * 0.6));
+            speck(x, y, [r, g, b], Math.min(1, 0.05 + Math.sqrt(flux) * 0.85), size);
+            continue;
+          }
+          if (nearText(x, y)) continue;
+          const sprite = starSprite(flux, [r, g, b], dpr);
+          const left = x * dpr - sprite.width / 2;
+          const top = y * dpr - sprite.height / 2;
+          if (animate) {
+            bright.push({
+              sprite,
+              left,
+              top,
+              alpha: visibility(x, y),
+              depth: (y / ridge(x)) ** 2,
+              seed: rand() * 1000,
+              rate: 3 + rand() * 4,
+            });
+          } else {
+            context.drawImage(sprite, left, top);
+          }
+        }
+        const dust = Math.round(width * height * 0.06);
+        for (let n = 0; n < dust; n++) {
+          const x = rand() * width;
+          const y = rand() * height;
+          if (rand() > densityAt(x, y) * 1.1) continue;
+          speck(x, y, starColor(0.5 + (rand() - 0.5) * 0.8), 0.05 + rand() ** 3 * 0.22, dpr * 0.8);
+        }
+        const speckLayer = document.createElement("canvas");
+        speckLayer.width = base.width;
+        speckLayer.height = base.height;
+        speckLayer.getContext("2d").putImageData(specks, 0, 0);
+        context.drawImage(speckLayer, 0, 0);
+        context.globalCompositeOperation = "source-over";
+        const veil = context.createRadialGradient(
+          (width / 2) * dpr,
+          horizon * 0.5 * dpr,
+          0,
+          (width / 2) * dpr,
+          horizon * 0.5 * dpr,
+          veilRadius * dpr,
         );
-        lightBlob.setAttribute("cx", String(tipX));
-        lightBlob.setAttribute("cy", String(tipY));
-        lightBlob.setAttribute("r", String(radius));
+        veil.addColorStop(0, "rgb(0 0 0 / 0.38)");
+        veil.addColorStop(1, "rgb(0 0 0 / 0)");
+        context.fillStyle = veil;
+        context.fillRect(0, 0, base.width, base.height);
+        const fade = context.createLinearGradient(0, horizon * 0.86 * dpr, 0, horizon * 1.19 * dpr);
+        fade.addColorStop(0, "rgb(0 0 0 / 0)");
+        fade.addColorStop(1, "rgb(0 0 0)");
+        context.fillStyle = fade;
+        context.fillRect(0, 0, base.width, base.height);
+        sky.classList.add("is-drawn");
+        const liveContext = live.getContext("2d");
+        return { width, horizon, dpr, bright, visibility, context: liveContext, rand: random(99) };
       };
-      const moveLight = (time) => {
-        lightFrame = 0;
-        const elapsed = lastLightTime ? Math.min(time - lastLightTime, 40) : 16;
-        lastLightTime = time;
-        const amount = 1 - Math.exp(-elapsed / 250);
-        shoulderX += (targetX - shoulderX) * amount;
-        shoulderY += (targetY - shoulderY) * amount;
-        const steps = Math.ceil(elapsed / 8);
-        const dt = elapsed / steps / 1000;
-        for (let step = 0; step < steps; step++) {
-          velocityX += ((targetX - lightX) * 25 - velocityX * 12) * dt;
-          velocityY += ((targetY - lightY) * 25 - velocityY * 12) * dt;
-          lightX += velocityX * dt;
-          lightY += velocityY * dt;
-        }
-        const settled =
-          Math.hypot(targetX - lightX, targetY - lightY) < 0.1 &&
-          Math.hypot(targetX - shoulderX, targetY - shoulderY) < 0.1 &&
-          Math.hypot(velocityX, velocityY) < 0.5;
-        if (settled) {
-          lightX = targetX;
-          lightY = targetY;
-          shoulderX = targetX;
-          shoulderY = targetY;
-          velocityX = 0;
-          velocityY = 0;
-          lastLightTime = 0;
-        } else {
-          lightFrame = requestAnimationFrame(moveLight);
-        }
-        paintLight();
+
+      let scene = null;
+      let meteor = null;
+      let nextMeteor = 0;
+      let lastTwinkle = 0;
+      let frame = 0;
+      let timer = 0;
+      let onScreen = true;
+
+      const launchMeteor = (now) => {
+        const { width, horizon, rand } = scene;
+        const angle = Math.PI * (0.6 + rand() * 0.14);
+        const dx = Math.cos(angle);
+        const dy = Math.sin(angle);
+        const speed = 750 + rand() * 450;
+        const fromTop = rand() < 0.7;
+        const x = fromTop ? width * (0.2 + rand() * 0.85) : width;
+        const y = fromTop ? 0 : horizon * (0.05 + rand() * 0.35);
+        meteor = {
+          x: x - dx * 8,
+          y: y - dy * 8,
+          dx,
+          dy,
+          speed,
+          tail: 120 + rand() * 70,
+          start: now,
+          life: (8 / speed + 0.45 + rand() * 0.4) * 1000,
+          peak: 0.6 + rand() * 0.35,
+        };
+        nextMeteor = now + 15000 + rand() * 20000;
       };
-      const stopLight = () => {
-        cancelAnimationFrame(lightFrame);
-        lightFrame = 0;
-        lastLightTime = 0;
-        lightX = 0;
-        lightY = 0;
-        shoulderX = 0;
-        shoulderY = 0;
-        velocityX = 0;
-        velocityY = 0;
-        targetX = 0;
-        targetY = 0;
-        hasLightPointer = false;
-        paintLight();
-      };
-      const releaseLight = () => {
-        hasLightPointer = false;
-        targetX = 0;
-        targetY = 0;
-        if (!lightFrame && (lightX || lightY || shoulderX || shoulderY)) {
-          lightFrame = requestAnimationFrame(moveLight);
-        }
-      };
-      document.addEventListener("pointermove", (event) => {
-        if (!interactiveLight.matches || event.pointerType === "touch" || !lightPower) return;
-        const bounds = atmosphere.getBoundingClientRect();
-        if (event.clientY > bounds.bottom) {
-          releaseLight();
+      const drawMeteor = (now) => {
+        const { context, dpr, visibility } = scene;
+        const t = (now - meteor.start) / meteor.life;
+        if (t >= 1) {
+          meteor = null;
           return;
         }
-        const x = ((event.clientX - bounds.left) / bounds.width) * 720 - 5;
-        const y = ((event.clientY - bounds.top) / bounds.height) * 440 + 10;
-        cursorX = x;
-        cursorY = y;
-        hasLightPointer = true;
-        const distance = Math.hypot(x, y);
-        const directionX = distance ? x / distance : 1;
-        const directionY = distance ? y / distance : 0;
-        const proximity = Math.hypot(x / (180 * lightPower), y / (155 * lightPower));
-        const influence = Math.min(1, Math.max(0, (3.4 - proximity) / 1.6));
-        const stretch = Math.min(1, Math.max(0, (proximity - 0.35) / 1.5));
-        const reach = boundReach(
-          185 * stretch ** 2 * (3 - 2 * stretch) * influence ** 2 * (3 - 2 * influence),
-          directionX,
-          directionY,
+        const travel = (meteor.speed * (now - meteor.start)) / 1000;
+        const x = meteor.x + meteor.dx * travel;
+        const y = meteor.y + meteor.dy * travel;
+        const light = meteor.peak * Math.min(1, (1 - t) / 0.4) * visibility(x, y);
+        const tail = context.createLinearGradient(
+          x * dpr,
+          y * dpr,
+          (x - meteor.dx * meteor.tail) * dpr,
+          (y - meteor.dy * meteor.tail) * dpr,
         );
-        targetX = directionX * reach;
-        targetY = directionY * reach;
-        if (!lightFrame && (reach || lightX || lightY || shoulderX || shoulderY)) {
-          lightFrame = requestAnimationFrame(moveLight);
+        tail.addColorStop(0, `rgb(240 255 245 / ${light})`);
+        tail.addColorStop(0.25, `rgb(200 225 255 / ${light * 0.45})`);
+        tail.addColorStop(1, "rgb(200 220 255 / 0)");
+        context.strokeStyle = tail;
+        context.lineWidth = 1.3 * dpr;
+        context.lineCap = "round";
+        context.beginPath();
+        context.moveTo((x - meteor.dx * meteor.tail) * dpr, (y - meteor.dy * meteor.tail) * dpr);
+        context.lineTo(x * dpr, y * dpr);
+        context.stroke();
+      };
+      const drawLive = (now) => {
+        const { context, bright } = scene;
+        context.clearRect(0, 0, live.width, live.height);
+        const seconds = lastTwinkle / 1000;
+        for (const star of bright) {
+          const flicker = noise(seconds * star.rate + star.seed, star.seed, 7) - 0.5;
+          const amount = 0.24 + 1.2 * star.depth;
+          context.globalAlpha = Math.max(0, Math.min(1, star.alpha * (1 + flicker * amount)));
+          context.drawImage(star.sprite, star.left, star.top);
         }
-      });
-      document.documentElement.addEventListener("pointerleave", releaseLight);
-      addEventListener("blur", releaseLight);
-      document.addEventListener("pointercancel", releaseLight);
-      interactiveLight.addEventListener("change", stopLight);
-      document.addEventListener("visibilitychange", () => {
-        if (document.hidden) stopLight();
-      });
+        context.globalAlpha = 1;
+        if (meteor) drawMeteor(now);
+      };
+      const tick = (now) => {
+        frame = 0;
+        if (!nextMeteor) nextMeteor = now + 3000 + scene.rand() * 3000;
+        if (!meteor && now >= nextMeteor) launchMeteor(now);
+        const twinkle = scene.bright.length > 0 && now - lastTwinkle >= 50;
+        if (twinkle) lastTwinkle = now;
+        if (twinkle || meteor) drawLive(now);
+        if (scene.bright.length || meteor) {
+          frame = requestAnimationFrame(tick);
+        } else {
+          timer = setTimeout(() => {
+            timer = 0;
+            play();
+          }, nextMeteor - now);
+        }
+      };
+      const pause = () => {
+        cancelAnimationFrame(frame);
+        clearTimeout(timer);
+        frame = 0;
+        timer = 0;
+      };
+      const play = () => {
+        if (frame || timer || !scene || !onScreen || document.hidden || !motion.matches) return;
+        frame = requestAnimationFrame(tick);
+      };
+      const redraw = () => {
+        pause();
+        meteor = null;
+        scene = paintSky();
+        play();
+      };
 
+      let size = "";
+      let pending = 0;
+      const resize = new ResizeObserver(() => {
+        const next = `${sky.clientWidth}:${hero.offsetHeight}`;
+        if (next === size) return;
+        size = next;
+        clearTimeout(pending);
+        pending = setTimeout(redraw, 120);
+      });
+      resize.observe(hero);
+      resize.observe(sky);
+      new IntersectionObserver(([entry]) => {
+        onScreen = entry.isIntersecting;
+        if (onScreen) play();
+        else pause();
+      }).observe(sky);
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) pause();
+        else play();
+      });
+      motion.addEventListener("change", redraw);
+
+      const hell = document.querySelector("[data-hell]");
+      const overhang = 32;
+      const [depths, sparks] = hell.querySelectorAll("canvas");
+      const ceiling = hell.querySelector(".hell-ceiling");
+      const ranges = hell.querySelectorAll(".hell-range");
+      const closing = document.querySelector(".closing");
+      const footer = document.querySelector(".footer");
+
+      const glow = [
+        [0, [0, 0, 0]],
+        [0.1, [13, 3, 2]],
+        [0.25, [46, 8, 3]],
+        [0.42, [112, 22, 5]],
+        [0.6, [196, 58, 10]],
+        [0.78, [248, 122, 32]],
+        [0.92, [255, 188, 92]],
+        [1.05, [255, 236, 190]],
+      ];
+      const heat = (t) => {
+        for (let i = 1; i < glow.length; i++) {
+          const [t1, c1] = glow[i];
+          if (t > t1) continue;
+          const [t0, c0] = glow[i - 1];
+          const k = Math.max(0, (t - t0) / (t1 - t0));
+          return c0.map((c, n) => c + (c1[n] - c) * k);
+        }
+        return glow.at(-1)[1];
+      };
+      const paintHell = () => {
+        const width = hell.clientWidth;
+        const height = hell.clientHeight;
+        const dpr = Math.min(2, devicePixelRatio || 1);
+        depths.width = Math.round(width * dpr);
+        depths.height = Math.round(height * dpr);
+        const meta = footer.querySelector(".meta").getBoundingClientRect();
+        const horizon = Math.min(height - 24, meta.bottom + 6 - hell.getBoundingClientRect().top);
+        const reach = overhang + 44;
+
+        const rand = random(41);
+        const profile = new Float32Array(width + 1);
+        for (let x = 0; x <= width; x++) {
+          profile[x] =
+            6 +
+            reach * 0.32 * smooth(0.3, 0.85, fbm(x / 190, 0.5, 81, 5)) +
+            7 * fbm(x / 22, 1.5, 83, 3);
+        }
+        const hang = (center, length, half) => {
+          const top = profile[Math.round(center)] - 2;
+          for (
+            let x = Math.max(0, Math.ceil(center - half));
+            x <= Math.min(width, center + half);
+            x++
+          ) {
+            const k = 1 - Math.abs(x - center) / half;
+            profile[x] = Math.max(profile[x], top + length * k ** 1.7);
+          }
+        };
+        for (let n = 0; n < width / 24; n++) {
+          const center = rand() * width;
+          const cluster = smooth(0.4, 0.7, fbm(center / 130, 2.5, 82, 3));
+          const length = reach * (0.12 + 0.88 * rand() ** 2) * (0.25 + 0.75 * cluster);
+          hang(center, length, Math.max(2, length * (0.1 + 0.12 * rand())));
+        }
+        for (let n = 0; n < width / 30; n++) {
+          hang(rand() * width, 3 + rand() ** 2 * 10, 1.5 + rand() * 2);
+        }
+        const edge = [];
+        for (let x = width; x >= 0; x -= 1) edge.push(`${x} ${profile[x].toFixed(1)}`);
+        ceiling.style.clipPath = `path("M0 0 L${width} 0 L${edge.join(" L")} Z")`;
+
+        const cell = 4;
+        const columns = Math.ceil(width / cell) + 1;
+        const rows = Math.ceil(height / cell) + 1;
+        const air = document.createElement("canvas");
+        air.width = columns;
+        air.height = rows;
+        const airContext = air.getContext("2d");
+        const airPixels = airContext.createImageData(columns, rows);
+        for (let row = 0; row < rows; row++) {
+          const y = row * cell;
+          const lift = Math.max(0, horizon - y);
+          for (let column = 0; column < columns; column++) {
+            const x = column * cell;
+            const drift = fbm(x / 420, y / 220, 51, 3) * 1.8;
+            const smoke = fbm(x / 260, y / 120 + drift, 52, 5);
+            const wisps = fbm(x / 80, y / 50 + drift, 53, 4);
+            const light = 0.15 + 0.1 * Math.exp(-lift / 200) + 0.34 * Math.exp(-lift / 70);
+            const thin = Math.exp(-lift / 120);
+            const t =
+              light *
+              (0.3 + 0.35 * thin + (1.4 - 0.6 * thin) * smooth(0.3, 0.78, smoke)) *
+              (0.85 + 0.3 * wisps);
+            const [r, g, b] = heat(t);
+            const gray = (r + g + b) / 3;
+            const i = (row * columns + column) * 4;
+            airPixels.data[i] = r * 0.8 + gray * 0.2;
+            airPixels.data[i + 1] = g * 0.8 + gray * 0.2;
+            airPixels.data[i + 2] = b * 0.8 + gray * 0.2;
+            airPixels.data[i + 3] = 255;
+          }
+        }
+        airContext.putImageData(airPixels, 0, 0);
+        const context = depths.getContext("2d");
+        context.imageSmoothingQuality = "high";
+        context.drawImage(air, 0, 0, columns * cell * dpr, rows * cell * dpr);
+
+        const range = (peak, seed) => {
+          const line = [];
+          for (let x = 0; x <= width + 3; x += 3) {
+            const mass = 0.35 + 0.65 * smooth(0.3, 0.75, fbm(x / 320, 7.5, seed, 3));
+            const crest = horizon - peak * (0.3 + mass * fbm(x / 130, 8.5, seed + 1, 4) ** 1.3);
+            line.push(`${x} ${crest.toFixed(1)}`);
+          }
+          return `path("M0 ${height + 2} L${line.join(" L")} L${width + 3} ${height + 2} Z")`;
+        };
+        ranges[0].style.clipPath = range(110, 71);
+        ranges[1].style.clipPath = range(46, 75);
+
+        hell.classList.add("is-drawn");
+        return { width, horizon, dpr };
+      };
+
+      const emberSprite = (t, dpr) => {
+        const [r, g, b] = heat(t).map(Math.round);
+        const sprite = document.createElement("canvas");
+        sprite.width = sprite.height = Math.ceil(7 * dpr);
+        const middle = sprite.width / 2;
+        const context = sprite.getContext("2d");
+        const light = context.createRadialGradient(middle, middle, 0, middle, middle, middle);
+        light.addColorStop(0, `rgb(${r} ${g} ${b})`);
+        light.addColorStop(0.18, `rgb(${r} ${g} ${b} / 0.85)`);
+        light.addColorStop(0.45, `rgb(${r} ${Math.round(g * 0.6)} ${Math.round(b * 0.5)} / 0.16)`);
+        light.addColorStop(1, `rgb(${r} 0 0 / 0)`);
+        context.fillStyle = light;
+        context.fillRect(0, 0, sprite.width, sprite.height);
+        return sprite;
+      };
+
+      let fire = null;
+      let embers = [];
+      let emberFrame = 0;
+      let emberLast = 0;
+      let hellVisible = false;
+
+      const kindle = (aged = false) => {
+        const { width, horizon, rand, sprites } = fire;
+        const rise = 9 + rand() * 16;
+        const life = 5 + rand() * 6;
+        const age = aged ? rand() * life : 0;
+        return {
+          x: rand() * width,
+          y: horizon - 10 - rand() * 30 - rise * age,
+          rise,
+          seed: rand() * 1000,
+          age,
+          life,
+          sprite: sprites[Math.floor(rand() * sprites.length)],
+          peak: 0.35 + rand() ** 2 * 0.65,
+        };
+      };
+      const drawEmbers = (now, step) => {
+        const { context, top, dpr } = fire;
+        context.clearRect(0, 0, sparks.width, sparks.height);
+        const seconds = now / 1000;
+        for (let i = 0; i < embers.length; i++) {
+          const ember = embers[i];
+          ember.age += step;
+          if (ember.age >= ember.life) {
+            embers[i] = kindle();
+            continue;
+          }
+          ember.y -= ember.rise * step;
+          ember.x += ((noise(seconds * 0.35 + ember.seed, ember.seed, 91) - 0.5) * 14 + 3) * step;
+          const k = ember.age / ember.life;
+          const flicker = 0.65 + 0.7 * noise(seconds * 5 + ember.seed, ember.seed, 92);
+          context.globalAlpha = Math.min(
+            1,
+            ember.peak * smooth(0, 0.12, k) * (1 - smooth(0.45, 1, k)) * flicker,
+          );
+          const half = ember.sprite.width / 2;
+          context.drawImage(ember.sprite, ember.x * dpr - half, (ember.y - top) * dpr - half);
+        }
+        context.globalAlpha = 1;
+      };
+      const burn = (now) => {
+        emberFrame = requestAnimationFrame(burn);
+        if (now - emberLast < 50) return;
+        const step = Math.min(0.1, (now - emberLast) / 1000);
+        emberLast = now;
+        drawEmbers(now, step);
+      };
+      const smother = () => {
+        cancelAnimationFrame(emberFrame);
+        emberFrame = 0;
+      };
+      const stoke = () => {
+        if (emberFrame || !fire || !hellVisible || document.hidden || !motion.matches) return;
+        emberLast = performance.now();
+        emberFrame = requestAnimationFrame(burn);
+      };
+
+      let hellSize = "";
+      let hellNear = false;
+      let hellPending = 0;
+      const repaintHell = () => {
+        const next = `${hell.clientWidth}:${hell.clientHeight}`;
+        if (!hellNear || !hell.clientHeight || next === hellSize) return;
+        hellSize = next;
+        smother();
+        const { width, horizon, dpr } = paintHell();
+        const top = Math.max(0, horizon - 320);
+        const band = horizon + 8 - top;
+        sparks.style.top = `${top}px`;
+        sparks.style.height = `${band}px`;
+        sparks.width = Math.round(width * dpr);
+        sparks.height = Math.round(band * dpr);
+        fire = {
+          width,
+          horizon,
+          top,
+          dpr,
+          rand: random(13),
+          context: sparks.getContext("2d"),
+          sprites: [0.62, 0.72, 0.82, 0.92].map((t) => emberSprite(t, dpr)),
+        };
+        embers = Array.from({ length: Math.round(width / 48) }, () => kindle(true));
+        stoke();
+      };
+      const sizeHell = new ResizeObserver(() => {
+        const logo = closing.querySelector("img").getBoundingClientRect().top;
+        hell.style.height = `${footer.getBoundingClientRect().bottom - logo + overhang}px`;
+        clearTimeout(hellPending);
+        hellPending = setTimeout(repaintHell, 120);
+      });
+      sizeHell.observe(closing);
+      sizeHell.observe(footer);
+      new IntersectionObserver(
+        ([entry]) => {
+          hellNear ||= entry.isIntersecting;
+          repaintHell();
+        },
+        { rootMargin: "0px 0px 100% 0px" },
+      ).observe(hell);
+      new IntersectionObserver(([entry]) => {
+        hellVisible = entry.isIntersecting;
+        if (hellVisible) stoke();
+        else smother();
+      }).observe(hell);
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) smother();
+        else stoke();
+      });
+      motion.addEventListener("change", () => {
+        smother();
+        fire?.context.clearRect(0, 0, sparks.width, sparks.height);
+        stoke();
+      });
+    </script>
+
+    <script type="module">
+      const hero = document.querySelector(".hero");
+      const nav = document.querySelector("[data-nav]");
+      let fadeDistance = 1;
       const onScroll = () => {
         nav.classList.toggle("is-scrolled", scrollY > 0);
-        const power = 1 - Math.min(1, Math.max(0, scrollY) / fadeDistance);
-        if (power === lightPower) return;
-        lightPower = power;
-        atmosphere.hidden = !power;
-        atmosphere.style.setProperty("--light-power", String(power));
-        nav.style.setProperty("--nav-opacity", String(0.8 * (1 - power)));
-        if (!power) stopLight();
-      };
-      const sizeAtmosphere = () => {
-        fadeDistance = hero.getBoundingClientRect().bottom + scrollY;
-        atmosphere.style.height = `${fadeDistance + 240}px`;
-        onScroll();
+        nav.style.setProperty(
+          "--nav-opacity",
+          String(0.8 * Math.min(1, Math.max(0, scrollY) / fadeDistance)),
+        );
       };
       const shotImages = document.querySelectorAll(".shot.layered img");
       const shotButtons = document.querySelectorAll(".shot-modes button");
@@ -1815,9 +2288,11 @@
         });
       }
 
-      new ResizeObserver(sizeAtmosphere).observe(hero);
+      new ResizeObserver(() => {
+        fadeDistance = hero.getBoundingClientRect().bottom + scrollY;
+        onScroll();
+      }).observe(hero);
       addEventListener("scroll", onScroll, { passive: true });
-      sizeAtmosphere();
 
       document.querySelector("[data-integration-count]").textContent = String(
         document.querySelectorAll("[data-integration]").length,
@@ -1850,7 +2325,8 @@
       json("https://api.github.com/repos/lklynet/aurral/releases/latest")
         .then((release) => {
           set("version", release.tag_name);
-          set("released", ago(release.published_at));
+          const released = ago(release.published_at);
+          if (released) set("released", `, ${released}`);
         })
         .catch(() => {});
 

@@ -1,15 +1,18 @@
 import path from "path";
 import * as v from "valibot";
 import fs from "fs/promises";
+import { createReadStream, createWriteStream } from "fs";
+import { pipeline } from "stream/promises";
 import type { ICommonTagsResult, IAudioMetadata } from "music-metadata";
-import { isVariousArtistsCredit } from "./trackMatching/titleText.ts";
 import { asAppError } from "../../lib/errors.ts";
 import { logger, safeLogDiagnostic } from "./logger.ts";
 import { AURRAL_IDENTITY_TAG, writeAudioTags } from "./audioTags.ts";
 import { getAlbumByMbid } from "./providers/metadataProvider.ts";
 import type { NormalizedAlbum } from "./providers/metadataMappers.ts";
 import { isNzbSource } from "./usenetClientCommon.ts";
-import { formatArtistCredit } from "../../lib/artistCredit.ts";
+import { formatArtistCredit, isVariousArtistsCredit } from "../../lib/artistCredit.ts";
+import { db } from "../config/db-sqlite.ts";
+import type { LibraryAlbumsRow } from "../db/rows.ts";
 
 const AURRAL_IDENTITY_PREFIX = `${AURRAL_IDENTITY_TAG}=`;
 
@@ -109,6 +112,22 @@ export function stringifyStringListJson(value: unknown) {
   return normalized.length > 0 ? JSON.stringify(normalized) : null;
 }
 
+const libraryReleaseStmt = db.prepare<[string], Pick<LibraryAlbumsRow, "release_group_mbid">>(
+  `SELECT release_group_mbid FROM library_albums WHERE mbid = ?
+   ORDER BY release_group_mbid IS NULL LIMIT 1`,
+);
+
+export function withJobRelease(fields: DownloadTrackFields): DownloadTrackFields {
+  const albumMbid = fields.albumMbid?.trim();
+  const album = albumMbid ? libraryReleaseStmt.get(albumMbid) : undefined;
+  if (!album) return fields;
+  return {
+    ...fields,
+    albumMbid: album.release_group_mbid,
+    releaseMbid: fields.releaseMbid || albumMbid,
+  };
+}
+
 export function buildAurralIdentity(metadata: DownloadTrackFields = {}) {
   const identity: AurralIdentity = {};
   for (const key of ["artistMbid", "albumMbid", "trackMbid"] as const) {
@@ -143,7 +162,7 @@ function readLegacyAurralIdentity(metadata: IdentitySource) {
     .map((tag) => tag.value);
   const found = [
     parseAurralIdentityComment(nativeComments),
-    parseAurralIdentityComment(metadata?.common?.comment),
+    parseAurralIdentityComment(metadata?.common?.comments),
     parseAurralIdentityComment(metadata?.common?.grouping),
   ].filter((identity) => identity !== null);
   return found.length ? found.reduce((merged, identity) => ({ ...merged, ...identity })) : null;
@@ -244,6 +263,15 @@ async function resolveAvailableTargetPath(targetPath: string) {
   return path.join(dir, `${base} (${Date.now()})${ext}`);
 }
 
+// Node's copyFile also copies the mode, so it fails on a share that refuses
+// chmod, like some NFS mounts, although the data was written.
+async function copyDownloadedFile(from: string, to: string) {
+  await fs.copyFile(from, to).catch(async (error: unknown) => {
+    if (asAppError(error)?.code !== "EPERM") throw error;
+    await pipeline(createReadStream(from), createWriteStream(to));
+  });
+}
+
 export async function commitDownloadedFile(
   sourcePath: string,
   targetPath: string,
@@ -260,7 +288,7 @@ export async function commitDownloadedFile(
       `.aurral-import-${process.pid}-${Date.now()}-${path.basename(resolvedTarget)}.tmp`,
     );
     try {
-      await fs.copyFile(sourcePath, tempTarget);
+      await copyDownloadedFile(sourcePath, tempTarget);
       const [sourceStat, tempStat] = await Promise.all([fs.stat(sourcePath), fs.stat(tempTarget)]);
       if (sourceStat.size !== tempStat.size) {
         throw new Error("Imported file copy did not match source size");
@@ -280,13 +308,16 @@ export async function commitDownloadedFile(
       path.dirname(resolvedTarget),
       `.aurral-import-${process.pid}-${Date.now()}-${path.basename(resolvedTarget)}.tmp`,
     );
-    await fs.copyFile(sourcePath, tempTarget);
-    const [sourceStat, tempStat] = await Promise.all([fs.stat(sourcePath), fs.stat(tempTarget)]);
-    if (sourceStat.size !== tempStat.size) {
+    try {
+      await copyDownloadedFile(sourcePath, tempTarget);
+      const [sourceStat, tempStat] = await Promise.all([fs.stat(sourcePath), fs.stat(tempTarget)]);
+      if (sourceStat.size !== tempStat.size) {
+        throw new Error("Imported file copy did not match source size");
+      }
+      await fs.rename(tempTarget, resolvedTarget);
+    } finally {
       await fs.rm(tempTarget, { force: true }).catch(() => {});
-      throw new Error("Imported file copy did not match source size");
     }
-    await fs.rename(tempTarget, resolvedTarget);
     // The copy is already in place. Failing here would retry the import and
     // add the same file again beside it, so a source Aurral may not delete,
     // as in a download client's folder owned by another user, stays behind.
@@ -347,7 +378,8 @@ function creditFromAlbum(
 
 // A compilation's tracks keep their own performer as the artist. The download
 // job knows which track it fetched, so its identity replaces the uploader's.
-export async function writeAudioMetadata(filePath: string, metadata: DownloadTrackFields = {}) {
+export async function writeAudioMetadata(filePath: string, fields: DownloadTrackFields = {}) {
+  const metadata = withJobRelease(fields);
   const album = await albumInfo(metadata.albumMbid, {
     withFallbackReleases: Boolean(metadata.releaseMbid && metadata.trackMbid),
   });
