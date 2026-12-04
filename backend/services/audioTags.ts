@@ -369,6 +369,9 @@ function unmappedLegacyTxxx(tags: IAudioMetadata["native"][string], patch: TagPa
   return native;
 }
 
+const isId3Container = (container: string) =>
+  container === "MPEG" || container === "WAVE" || container.startsWith("ADTS/");
+
 async function updateTags(
   filePath: string,
   metadata: IAudioMetadata,
@@ -376,9 +379,10 @@ async function updateTags(
   dryRun = false,
 ) {
   try {
-    const legacyId3 = !metadata.native["ID3v2.4"]
-      ? (metadata.native["ID3v2.3"] ?? metadata.native["ID3v2.2"])
-      : undefined;
+    const legacyId3 =
+      isId3Container(metadata.format.container || "") && !metadata.native["ID3v2.4"]
+        ? (metadata.native["ID3v2.3"] ?? metadata.native["ID3v2.2"])
+        : undefined;
     if (legacyId3) {
       // Actual replacement needs embedded artwork skipped during planning.
       const source = dryRun ? metadata : await parseFile(filePath);
@@ -439,11 +443,7 @@ export async function writeAudioTags(
     const isMp4 =
       !container.startsWith("ADTS/") &&
       (/MPEG-4|M4A|isom|mp4/i.test(container) || metadata.native.iTunes);
-    const prefix = isMp4
-      ? "----:com.apple.iTunes:"
-      : /MPEG|WAVE|ADTS/i.test(container)
-        ? "TXXX:"
-        : "";
+    const prefix = isMp4 ? "----:com.apple.iTunes:" : isId3Container(container) ? "TXXX:" : "";
     const native: Record<string, string | string[] | null> = {};
     const marker = (value: unknown) => text(value).startsWith(AURRAL_IDENTITY_PREFIX);
 
