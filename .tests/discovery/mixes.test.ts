@@ -88,6 +88,8 @@ beforeEach(() => {
 });
 
 test("listening mixes rank Library tracks by when and how often they were played", async () => {
+  // getBrowseCover rebuilds the mix at Date.now(); pin it to NOW, or the plays fall out of the 30-day window.
+  vi.spyOn(Date, "now").mockReturnValue(NOW);
   const boards = addArtist("Boards", 12);
   const caribou = addArtist("Caribou", 12);
   const daft = addArtist("Daft", 12);
