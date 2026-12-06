@@ -22,10 +22,16 @@ import { prowlarrClient } from "./prowlarrClient.ts";
 import { orderAdvertisedQualityCandidates } from "./qualityProfileModel.ts";
 import { getQualityProfile } from "./qualityProfile.ts";
 import { qbittorrentClient } from "./qbittorrentClient.ts";
+import {
+  isLifecycleEnabled,
+  LIFECYCLE_SOURCE_REJECTED,
+  lifecycleTorrent,
+} from "./lifecycleAdmission.ts";
 
 const releaseData = v.object({
   downloadUrl: v.nullish(v.string()),
   magnetUrl: v.nullish(v.string()),
+  size: v.nullish(v.number()),
 });
 
 const BUSY_STATES = new Set(["checkingUP", "checkingDL", "checkingResumeData", "moving", "metaDL"]);
@@ -153,14 +159,24 @@ export const qbittorrentSource = {
         id: raw.release.guid || String(raw.downloadUrl),
         title: String(resolvedAlbumName),
         artist: album.artist || raw.release.title,
-        data: { downloadUrl: raw.release.downloadUrl, magnetUrl: raw.release.magnetUrl },
+        data: {
+          downloadUrl: raw.release.downloadUrl,
+          magnetUrl: raw.release.magnetUrl,
+          size: raw.release.size,
+        },
       }));
     },
     async download({ result }) {
       const tag = `aurral-${randomUUID()}`;
-      const added = await qbittorrentClient.addTorrent(
-        await fetchTorrent(v.parse(releaseData, result.data)),
-        tag,
+      const data = v.parse(releaseData, result.data);
+      // minipc fork: the lifecycle admits a torrent by its advertised size; a
+      // release without one fails over to the next source instead.
+      const size = data.size ?? 0;
+      if (isLifecycleEnabled() && !(Number.isSafeInteger(size) && size > 0))
+        throw new DownloadSourceError(`${LIFECYCLE_SOURCE_REJECTED}: the release has no size`);
+      const torrent = await fetchTorrent(data);
+      const added = await lifecycleTorrent(size, tag, () =>
+        qbittorrentClient.addTorrent(torrent, tag),
       );
       if (!added) throw new DownloadSourceError("qBittorrent didn't add the torrent");
       return { pending: tag };

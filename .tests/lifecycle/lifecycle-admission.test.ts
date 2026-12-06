@@ -289,3 +289,138 @@ test("a released identical request is never replayed or held forever", async () 
     ledger.close();
   }
 });
+
+test("qbittorrent may also search and download while admission is on", () => {
+  process.env.AURRAL_LIFECYCLE_ENABLED = "true";
+  assert.equal(admission.isLifecycleSourceAllowed("qbittorrent", "search"), true);
+  assert.equal(admission.isLifecycleSourceAllowed("qbittorrent", "download"), true);
+  assert.equal(admission.isLifecycleSourceAllowed("usenet", "download"), false);
+});
+
+const underOwner = <T>(jobId: string, run: () => Promise<T>) =>
+  admission.withLifecycleJob({ jobId, phase: "poll" }, { albumMbid: "album" }, run) as Promise<T>;
+const reservations = (ledger: Database.Database) =>
+  ledger
+    .prepare<[], { bytes: number; phase: string; external_ids: string }>(
+      "SELECT bytes,phase,external_ids FROM reservations",
+    )
+    .all();
+const torrentConfig = { ...config, transfer_reservation_factor: 1.5 };
+
+test("a torrent reserves its size under its owner and is active once added", async () => {
+  process.env.AURRAL_LIFECYCLE_ENABLED = "true";
+  const ledger = lifecycleState();
+  const added = await underOwner("t1", () =>
+    admission.admitTorrent(
+      ledger,
+      torrentConfig,
+      () => observed,
+      1001,
+      "aurral-x",
+      async () => {
+        assert.equal(reservations(ledger)[0]?.phase, "dispatching");
+        return true;
+      },
+    ),
+  );
+  assert.equal(added, true);
+  const [row] = reservations(ledger);
+  assert.equal(row?.bytes, 1502);
+  assert.equal(row?.phase, "active");
+  const { request } = JSON.parse(String(row?.external_ids));
+  assert.deepEqual(request, {
+    source: "qbittorrent",
+    size: 1001,
+    tag: "aurral-x",
+    owner: { jobId: "t1", jobIds: ["t1"], attempt: 0, albumGroupId: "album" },
+  });
+  assert.equal("username" in request || "files" in request, false);
+});
+
+test("a refused torrent add releases its reservation", async () => {
+  process.env.AURRAL_LIFECYCLE_ENABLED = "true";
+  const ledger = lifecycleState();
+  const added = await underOwner("t2", () =>
+    admission.admitTorrent(
+      ledger,
+      config,
+      () => observed,
+      10,
+      "aurral-y",
+      async () => false,
+    ),
+  );
+  assert.equal(added, false);
+  assert.equal(reservations(ledger)[0]?.phase, "released");
+});
+
+test("a full budget holds a torrent and an unconfirmed add is never repeated", async () => {
+  process.env.AURRAL_LIFECYCLE_ENABLED = "true";
+  const ledger = lifecycleState();
+  let adds = 0;
+  const submit = async () => {
+    adds += 1;
+    return true;
+  };
+  await assert.rejects(
+    underOwner("t3", () =>
+      admission.admitTorrent(ledger, config, () => observed, 20_000, "aurral-z", submit),
+    ),
+    (error) => admission.isLifecycleHold(error),
+  );
+  assert.equal(adds, 0);
+  assert.deepEqual(reservations(ledger), []);
+
+  await assert.rejects(
+    underOwner("t3", () =>
+      admission.admitTorrent(
+        ledger,
+        config,
+        () => observed,
+        10,
+        "aurral-a",
+        async () => {
+          throw new Error("socket hang up");
+        },
+      ),
+    ),
+    (error) => admission.isLifecycleHold(error),
+  );
+  assert.equal(reservations(ledger)[0]?.phase, "dispatching");
+  await assert.rejects(
+    underOwner("t3", () =>
+      admission.admitTorrent(ledger, config, () => observed, 10, "aurral-b", submit),
+    ),
+    /unconfirmed/,
+  );
+  assert.equal(adds, 0);
+  assert.equal(reservations(ledger).length, 1);
+});
+
+test("a torrent without a size fails over; admission off adds as before", async () => {
+  const { qbittorrentSource } = await import("../../backend/services/qbittorrentSource.ts");
+  const { qbittorrentClient } = await import("../../backend/services/qbittorrentClient.ts");
+  const { DownloadSourceError } = await import("../../backend/services/download/downloadSource.ts");
+  const added: string[] = [];
+  const original = qbittorrentClient.addTorrent;
+  qbittorrentClient.addTorrent = async (_torrent, tag) => {
+    added.push(tag);
+    return true;
+  };
+  const download = (size?: number) =>
+    qbittorrentSource.albums.download({
+      result: { id: "r", title: "T", artist: "A", data: { magnetUrl: "magnet:?xt=1", size } },
+    } as never);
+  try {
+    process.env.AURRAL_LIFECYCLE_ENABLED = "true";
+    for (const size of [undefined, 0, 1.5])
+      await assert.rejects(download(size), (error) => error instanceof DownloadSourceError);
+    assert.deepEqual(added, []);
+    delete process.env.AURRAL_LIFECYCLE_ENABLED;
+    const started = await download();
+    assert.equal(added.length, 1);
+    assert.deepEqual(started, { pending: added[0] });
+  } finally {
+    qbittorrentClient.addTorrent = original;
+  }
+});

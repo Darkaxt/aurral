@@ -11,14 +11,17 @@ import { resolveDownloadRoot } from "./downloadPaths.ts";
 // step is admitted against the lifecycle's state database: a fresh SSD/queue
 // observation, a bounded byte and slot budget, and the retirement list. Any
 // state that cannot be read holds the step instead of downloading (fail closed).
-// Only slskd has a bounded-size dispatch contract; every other source fails
-// over like any other source failure.
+// slskd and qBittorrent have a bounded-size dispatch contract; every other
+// source fails over like any other source failure.
 
 type Db = Database.Database;
 type Row = Record<string, unknown>;
 type Owner = { jobId: string; jobIds: string[]; attempt: unknown; albumGroupId: string | null };
 type TransferFile = { filename: string; size: number };
 type TransferRequest = { username: string; files: TransferFile[]; owner: Owner };
+// The lifecycle releases a reservation without username/files once every owned
+// job is terminal, so a torrent request carries only its owner and identity.
+type TorrentRequest = { source: "qbittorrent"; size: number; tag: string; owner: Owner };
 type Transfer = Row & { id?: unknown; filename?: unknown; size?: unknown; username?: unknown };
 type TransferResponse = { username: string; transfers: Transfer[]; transferId?: unknown };
 type Saved = { request?: TransferRequest; response?: TransferResponse | null };
@@ -139,7 +142,7 @@ export function reserveBatch(
   bytes: number,
   observed: Metrics,
   config: Config,
-  request: TransferRequest,
+  request: TransferRequest | TorrentRequest,
 ) {
   return db
     .transaction(() => {
@@ -234,7 +237,8 @@ export function isLifecycleSourceAllowed(source: unknown, phase: unknown) {
     isLifecycleEnabled() &&
     ADMITTED_PHASES.includes(String(phase)) &&
     source &&
-    source !== "slskd"
+    source !== "slskd" &&
+    source !== "qbittorrent"
   );
 }
 
@@ -316,8 +320,7 @@ export async function lifecycleBatch<T>(
     const context = owner.getStore();
     if (!context) throw new LifecycleHold("Transfer requires its original Aurral job identity");
     const request: TransferRequest = { username, files, owner: context };
-    const key =
-      "aurral:" + crypto.createHash("sha256").update(JSON.stringify(request)).digest("hex");
+    const key = reservationKey(request);
     const prior = db
       .prepare("SELECT phase,external_ids FROM reservations WHERE identity=?")
       .get(key) as Row | undefined;
@@ -364,6 +367,8 @@ export async function lifecycleBatch<T>(
     for (const row of open) {
       const saved = parse<Saved>(row.external_ids, {});
       const old = saved.request;
+      // minipc fork: a torrent reservation has no slskd transfer to reconcile.
+      if (!Array.isArray(old?.files)) continue;
       if (!old?.owner || !(old.owner.jobIds || [old.owner.jobId]).some((id) => ids.has(id)))
         continue;
       if (row.phase === "dispatching") {
@@ -438,6 +443,78 @@ export async function lifecycleBatch<T>(
     }
   } catch (error) {
     if (isLifecycleHold(error) || isDefiniteReject(error)) throw error;
+    throw new LifecycleHold("Lifecycle state unavailable; preserve the queued operation");
+  } finally {
+    db?.close();
+  }
+}
+
+function reservationKey(request: TransferRequest | TorrentRequest) {
+  return "aurral:" + crypto.createHash("sha256").update(JSON.stringify(request)).digest("hex");
+}
+
+// minipc fork: reserves a qBittorrent release's advertised size before it is
+// added. Every add uses a fresh tag, so an unconfirmed add keeps its
+// 'dispatching' reservation and holds the job's later adds until the
+// lifecycle's stale-dispatch rule releases it; it is never replayed here.
+export async function admitTorrent(
+  db: Db,
+  config: Config,
+  observe: () => Metrics,
+  size: number,
+  tag: string,
+  submit: () => Promise<boolean>,
+): Promise<boolean> {
+  const context = owner.getStore();
+  if (!context) throw new LifecycleHold("Torrent requires its original Aurral job identity");
+  const ids = new Set(context.jobIds || [context.jobId]);
+  const open = db
+    .prepare("SELECT external_ids FROM reservations WHERE phase='dispatching'")
+    .all() as Row[];
+  for (const row of open) {
+    const old = parse<{ request?: Partial<TorrentRequest> }>(row.external_ids, {}).request;
+    if (
+      old?.source === "qbittorrent" &&
+      (old.owner?.jobIds || [old.owner?.jobId]).some((id) => ids.has(String(id)))
+    )
+      throw new LifecycleHold("An earlier torrent add is unconfirmed; no duplicate add");
+  }
+  const request: TorrentRequest = { source: "qbittorrent", size, tag, owner: context };
+  const key = reservationKey(request);
+  const bytes = Math.ceil(size * config.transfer_reservation_factor);
+  if (!reserveBatch(db, key, bytes, observe(), config, request))
+    throw new LifecycleHold("SSD reservation or concurrency budget is occupied");
+  let added: boolean;
+  try {
+    added = await submit();
+  } catch {
+    throw new LifecycleHold(
+      "Torrent add was not confirmed; retain its original reservation and inspect qBittorrent",
+    );
+  }
+  db.prepare("UPDATE reservations SET phase=? WHERE identity=?").run(
+    added ? "active" : "released",
+    key,
+  );
+  return added;
+}
+
+export async function lifecycleTorrent(
+  size: number,
+  tag: string,
+  submit: () => Promise<boolean>,
+): Promise<boolean> {
+  if (!isLifecycleEnabled()) return submit();
+  let db: Db | undefined;
+  try {
+    const opened = openState();
+    const state = opened.db;
+    db = state;
+    const config = opened.config;
+    await releaseCompletedLifecycleReservations();
+    return await admitTorrent(state, config, () => metrics(state, config), size, tag, submit);
+  } catch (error) {
+    if (isLifecycleHold(error)) throw error;
     throw new LifecycleHold("Lifecycle state unavailable; preserve the queued operation");
   } finally {
     db?.close();
