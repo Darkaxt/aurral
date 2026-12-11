@@ -74,8 +74,9 @@ const DECODE_CHECK_TIMEOUT_MS = 60_000;
 // minipc fork: tags and the stream header can be intact while the audio after
 // them is garbage (a FLAC whose frames no decoder can read imported as a
 // 3:30 track and never played). Decode the first 10 seconds; only a run that
-// finished and produced no samples at all counts as "does not decode".
-// Without ffmpeg, or on a timeout, the answer is "decodes" (unknown).
+// exited cleanly and produced no samples at all counts as "does not decode"
+// (ffmpeg exits 0 on such a file). A failed run (an unreadable or slow mount),
+// a missing ffmpeg or a timeout answers "decodes" (unknown).
 export function ffmpegDecodesAudio(filePath: string): Promise<boolean> {
   return new Promise((resolve) => {
     let bytes = 0;
@@ -103,9 +104,9 @@ export function ffmpegDecodesAudio(filePath: string): Promise<boolean> {
       clearTimeout(timer);
       resolve(true);
     });
-    child.once("close", () => {
+    child.once("close", (code) => {
       clearTimeout(timer);
-      resolve(bytes > 0);
+      resolve(code !== 0 || bytes > 0);
     });
   });
 }
