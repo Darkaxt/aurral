@@ -1112,10 +1112,15 @@ export class SlskdClient {
           // minipc fork: so is slskd's 500 "User X appears to be offline", which
           // it throws before creating any transfer record. Holding that as
           // ambiguous kept the reservation dispatching forever and filled every
-          // lifecycle slot (2026-12-11).
+          // lifecycle slot (2026-12-11). The same holds for "Failed to connect to
+          // user X: Failed to establish a direct or indirect message connection":
+          // slskd 0.26.2 EnqueueAsync primes the peer connection and rethrows
+          // before it opens the database, so no transfer record exists.
           const lifecycleDefiniteReject =
             (response.status >= 400 && response.status < 500) ||
-            /appears to be offline/i.test(detail);
+            /appears to be offline|Failed to connect to user|Failed to establish a direct or indirect message connection/i.test(
+              detail,
+            );
           if (/must be connected and logged in/i.test(detail))
             throw Object.assign(soulseekLoggedOutError(`enqueue refused (${detail})`), {
               lifecycleDefiniteReject,

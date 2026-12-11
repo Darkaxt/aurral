@@ -519,6 +519,12 @@ test("enqueueBatch treats an offline peer as a definite refusal, other server er
       assert.equal(error.lifecycleDefiniteReject, true);
       return true;
     });
+    reply =
+      "Soulseek.SoulseekClientException: Failed to connect to user peer: Failed to establish a direct or indirect message connection to peer (192.0.2.1:2234)";
+    await assert.rejects(enqueue, (error: { lifecycleDefiniteReject?: boolean }) => {
+      assert.equal(error.lifecycleDefiniteReject, true);
+      return true;
+    });
     reply = "An unexpected error occurred";
     await assert.rejects(enqueue, (error: { lifecycleDefiniteReject?: boolean }) => {
       assert.equal(error.lifecycleDefiniteReject, false);
