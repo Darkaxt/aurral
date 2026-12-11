@@ -301,6 +301,38 @@ export async function releaseGoneTorrentReservations(present: (tag: string) => P
   }
 }
 
+// minipc fork: the slskd counterpart. A job that gives up on an slskd candidate
+// (slskd cancelled it and Aurral's cleanup removed the transfer) and moves on to
+// another source kept that reservation's slot until the whole job ended
+// (2026-12-11). An active reservation is released once slskd lists none of the
+// transfer ids it was confirmed with. An observation error releases nothing.
+export async function releaseGoneTransfersInDatabase(db: Db, observe: () => Promise<unknown>) {
+  const rows = db
+    .prepare("SELECT identity,external_ids FROM reservations WHERE phase='active'")
+    .all() as Row[];
+  let listed: Set<unknown> | null = null;
+  for (const row of rows) {
+    const saved = parse<Saved>(row.external_ids, {});
+    if (!Array.isArray(saved.request?.files)) continue;
+    const ids = (saved.response?.transfers || []).map((item) => item.id).filter(Boolean);
+    if (!ids.length) continue;
+    listed ??= new Set(transferRows(await observe()).map((item) => item.id));
+    if (ids.some((id) => listed?.has(id))) continue;
+    db.prepare("UPDATE reservations SET phase='released' WHERE identity=? AND phase='active'").run(
+      row.identity,
+    );
+  }
+}
+export async function releaseGoneTransferReservations(observe: () => Promise<unknown>) {
+  if (!isLifecycleEnabled() || !process.env.AURRAL_LIFECYCLE_STATE) return;
+  const { db } = openState();
+  try {
+    await releaseGoneTransfersInDatabase(db, observe);
+  } finally {
+    db.close();
+  }
+}
+
 function transferRows(value: unknown): Transfer[] {
   const rows: Transfer[] = [];
   function visit(item: unknown, user: unknown = null) {

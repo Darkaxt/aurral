@@ -400,6 +400,38 @@ test("a torrent reservation is released once the client no longer has the torren
   assert.deepEqual(phases(), ["released", "active", "active"]);
 });
 
+test("an slskd reservation is released once slskd lists none of its transfers", async () => {
+  process.env.AURRAL_LIFECYCLE_ENABLED = "true";
+  const ledger = lifecycleState();
+  const insert = (key: string, saved: unknown, phase = "active") =>
+    ledger
+      .prepare("INSERT INTO reservations VALUES(?,10,?,?,0)")
+      .run(key, phase, JSON.stringify(saved));
+  const receipt = (id: string) => ({ username: "peer", transfers: [{ id, filename: "a.flac" }] });
+  insert("gone", { request: request("s1"), response: receipt("t-gone") });
+  insert("live", { request: request("s2"), response: receipt("t-live") });
+  insert("dispatching", { request: request("s3") }, "dispatching");
+  insert("torrent", { request: { source: "qbittorrent", size: 10, tag: "x", owner: {} } });
+  const phases = () =>
+    ledger
+      .prepare<[], { phase: string }>("SELECT phase FROM reservations ORDER BY rowid")
+      .all()
+      .map((row) => row.phase);
+
+  // An observation error releases nothing.
+  await assert.rejects(
+    admission.releaseGoneTransfersInDatabase(ledger, async () => {
+      throw new Error("connection refused");
+    }),
+  );
+  assert.deepEqual(phases(), ["active", "active", "dispatching", "active"]);
+
+  await admission.releaseGoneTransfersInDatabase(ledger, async () => [
+    { username: "peer", directories: [{ files: [{ id: "t-live", filename: "a.flac" }] }] },
+  ]);
+  assert.deepEqual(phases(), ["released", "active", "dispatching", "active"]);
+});
+
 test("a full budget holds a torrent and an unconfirmed add is never repeated", async () => {
   process.env.AURRAL_LIFECYCLE_ENABLED = "true";
   const ledger = lifecycleState();

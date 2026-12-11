@@ -1,5 +1,5 @@
 import * as v from "valibot";
-import { lifecycleBatch } from "./lifecycleAdmission.ts";
+import { lifecycleBatch, releaseGoneTransferReservations } from "./lifecycleAdmission.ts";
 import { createHttpClient, type HttpOptions } from "../../lib/http.ts";
 import { randomUUID } from "crypto";
 import { dbOps } from "../db/helpers/index.ts";
@@ -1232,6 +1232,17 @@ export class SlskdClient {
       if (!signal?.aborted) throw error;
     }
     return false;
+  }
+
+  // minipc fork: frees lifecycle slots whose slskd transfers are gone.
+  async releaseGoneLifecycleReservations() {
+    if (!this.isConfigured()) return;
+    const client = buildClient(this._config);
+    await releaseGoneTransferReservations(async () => {
+      const result = await client.get("/api/v0/transfers/downloads");
+      if (result.status !== 200) throw new Error("Cannot observe slskd transfers");
+      return result.data;
+    });
   }
 
   async removeCompletedDownloads() {

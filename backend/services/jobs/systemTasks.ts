@@ -197,6 +197,16 @@ const SYSTEM_TASKS = {
       await removeSeededTorrents();
     },
   },
+  "slskd-reservation-cleanup": {
+    queue: "maintenance",
+    label: "Soulseek reservation cleanup",
+    description: "Frees the space reserved for Soulseek downloads that slskd no longer lists.",
+    schedule: { everyMs: 15 * MINUTE },
+    async run() {
+      const { slskdClient } = await import("../slskdClient.ts");
+      await slskdClient.releaseGoneLifecycleReservations();
+    },
+  },
   "flow-reuse-repair": {
     queue: "system",
     label: "Playlist file reuse repair",
