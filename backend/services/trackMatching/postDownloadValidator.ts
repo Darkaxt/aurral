@@ -19,6 +19,7 @@
 // existing review routing keeps working unchanged.
 
 import path from "node:path";
+import { spawn } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { parseFile, type IAudioMetadata } from "music-metadata";
 import { buildTrackRequest, recordingRequest } from "./trackIdentity.ts";
@@ -57,6 +58,9 @@ type ValidationRequest = NonNullable<Parameters<typeof buildTrackRequest>[0]> & 
 
 type ValidationOptions = {
   parseFile?: typeof parseFile;
+  // Whether the file's audio actually decodes; false only when it certainly
+  // does not. Defaults to an ffmpeg check when the real parser is used.
+  decodesAudio?: (filePath: string) => Promise<boolean>;
   strict?: boolean;
   manualSelection?: boolean;
   albumImport?: boolean;
@@ -64,6 +68,47 @@ type ValidationOptions = {
 };
 
 type ParsedFile = { filePath: string; parsed: IAudioMetadata };
+
+const DECODE_CHECK_TIMEOUT_MS = 60_000;
+
+// minipc fork: tags and the stream header can be intact while the audio after
+// them is garbage (a FLAC whose frames no decoder can read imported as a
+// 3:30 track and never played). Decode the first 10 seconds; only a run that
+// finished and produced no samples at all counts as "does not decode".
+// Without ffmpeg, or on a timeout, the answer is "decodes" (unknown).
+export function ffmpegDecodesAudio(filePath: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    let bytes = 0;
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(
+        "ffmpeg",
+        ["-nostdin", "-v", "quiet", "-i", filePath, "-map", "0:a:0", "-t", "10", "-ac", "1"].concat(
+          ["-ar", "8000", "-f", "s16le", "-"],
+        ),
+        { stdio: ["ignore", "pipe", "ignore"] },
+      );
+    } catch {
+      resolve(true);
+      return;
+    }
+    const timer = setTimeout(() => {
+      bytes = Math.max(bytes, 1);
+      child.kill("SIGKILL");
+    }, DECODE_CHECK_TIMEOUT_MS);
+    child.stdout?.on("data", (chunk: Buffer) => {
+      bytes += chunk.length;
+    });
+    child.once("error", () => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+    child.once("close", () => {
+      clearTimeout(timer);
+      resolve(bytes > 0);
+    });
+  });
+}
 type VerificationResult = ReturnType<typeof verifyDownloadedRecording>;
 
 const MANUAL_RELEASE_FILE_TITLE_THRESHOLD = 70;
@@ -289,6 +334,20 @@ export async function validateDownloadedTrackFile({
 
   const actual = buildActualFileCandidate(parsed, filePath, source, candidate);
   const actualDurationMs = actual.durationMs;
+
+  const decodes = options.decodesAudio || (options.parseFile ? null : ffmpegDecodesAudio);
+  if (decodes && !(await decodes(filePath))) {
+    return {
+      decision: POST_DOWNLOAD_DECISIONS.FAILED,
+      valid: false,
+      blocked: false,
+      reason: "downloaded file's audio does not decode",
+      filePath,
+      actual: { tags: actual, durationMs: actualDurationMs },
+      actualDurationMs,
+      parsedTags: actual,
+    };
+  }
 
   const kbps = implausibleBitrateKbps({
     path: filePath,

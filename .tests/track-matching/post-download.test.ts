@@ -7,7 +7,7 @@ import { audioMetadata } from "../download/fixtures.ts";
 import { test, afterAll } from "vite-plus/test";
 import assert from "node:assert/strict";
 import { execFileSync } from "child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -971,6 +971,49 @@ test(
     assert.equal(pregap.decision, POST_DOWNLOAD_DECISIONS.VERIFIED);
   },
 );
+
+test(
+  "a FLAC whose header is intact but whose audio does not decode fails",
+  { skip: !hasFfmpeg },
+  async () => {
+    const request = { ...GET_LUCKY, durationMs: 30000 };
+    const tags = { title: "Get Lucky", artist: "Daft Punk", durationSec: 30 };
+    const good = generateTaggedAudio("decodes.flac", { ...tags, signal: "sine=f=440" });
+    const broken = generateTaggedAudio("broken.flac", { ...tags, signal: "sine=f=440" });
+    // Keep fLaC and every metadata block; zero the audio frames after them.
+    const bytes = readFileSync(broken);
+    let offset = 4;
+    for (let last = false; !last;) {
+      last = (bytes[offset]! & 0x80) !== 0;
+      offset += 4 + bytes.readUIntBE(offset + 1, 3);
+    }
+    bytes.fill(0, offset);
+    writeFileSync(broken, bytes);
+
+    const fine = await validateDownloadedTrackFile({ request, filePath: good, source: "soulseek" });
+    assert.equal(fine.decision, POST_DOWNLOAD_DECISIONS.VERIFIED);
+    const outcome = await validateDownloadedTrackFile({
+      request,
+      filePath: broken,
+      source: "soulseek",
+    });
+    assert.equal(outcome.decision, POST_DOWNLOAD_DECISIONS.FAILED);
+    assert.match(String(outcome.reason), /does not decode/);
+  },
+);
+
+test("an injected decode check rejects; an injected parser alone skips it", async () => {
+  const parseFile = stubParseFile(stubParsed({ title: "Get Lucky", artist: "Daft Punk" }));
+  const input = { request: GET_LUCKY, filePath: "/nonexistent.flac", source: "soulseek" };
+  const rejected = await validateDownloadedTrackFile({
+    ...input,
+    options: { parseFile, decodesAudio: async () => false },
+  });
+  assert.equal(rejected.decision, POST_DOWNLOAD_DECISIONS.FAILED);
+  assert.match(String(rejected.reason), /does not decode/);
+  const stubbed = await validateDownloadedTrackFile({ ...input, options: { parseFile } });
+  assert.notEqual(stubbed.reason, "downloaded file's audio does not decode");
+});
 
 test(
   "real audio without tags falls back to secondary evidence and stays conflicted",
