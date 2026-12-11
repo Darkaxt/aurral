@@ -1109,7 +1109,13 @@ export class SlskdClient {
           }
           const detail = `HTTP ${response.status} ${String(response.data || "")}`;
           // A 4xx answer is a definite refusal: the transfer was never queued.
-          const lifecycleDefiniteReject = response.status >= 400 && response.status < 500;
+          // minipc fork: so is slskd's 500 "User X appears to be offline", which
+          // it throws before creating any transfer record. Holding that as
+          // ambiguous kept the reservation dispatching forever and filled every
+          // lifecycle slot (2026-12-11).
+          const lifecycleDefiniteReject =
+            (response.status >= 400 && response.status < 500) ||
+            /appears to be offline/i.test(detail);
           if (/must be connected and logged in/i.test(detail))
             throw Object.assign(soulseekLoggedOutError(`enqueue refused (${detail})`), {
               lifecycleDefiniteReject,

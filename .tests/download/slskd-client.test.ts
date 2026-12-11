@@ -494,6 +494,42 @@ test("enqueueBatch rejects slskd all-failed enqueue responses", async () => {
   }
 });
 
+test("enqueueBatch treats an offline peer as a definite refusal, other server errors as unknown", async () => {
+  const originalSettings = dbOps.getSettings();
+  let reply = "User peer appears to be offline";
+  const mock = await createMockHttpServer(async (request, response) => {
+    request.resume();
+    response.writeHead(500, { "content-type": "text/plain" });
+    response.end(reply);
+  });
+  dbOps.updateSettings({
+    ...originalSettings,
+    integrations: {
+      ...(originalSettings.integrations || {}),
+      slskd: { url: mock.url, apiKey: "test-key" },
+    },
+  });
+  const enqueue = () =>
+    slskdClient.enqueueBatch({
+      username: "peer",
+      files: [{ filename: "Artist/Album/Song.flac", size: 123 }],
+    });
+  try {
+    await assert.rejects(enqueue, (error: { lifecycleDefiniteReject?: boolean }) => {
+      assert.equal(error.lifecycleDefiniteReject, true);
+      return true;
+    });
+    reply = "An unexpected error occurred";
+    await assert.rejects(enqueue, (error: { lifecycleDefiniteReject?: boolean }) => {
+      assert.equal(error.lifecycleDefiniteReject, false);
+      return true;
+    });
+  } finally {
+    dbOps.updateSettings(originalSettings);
+    await mock.close();
+  }
+});
+
 test("enqueueBatch uses current slskd download endpoint", async () => {
   const originalSettings = dbOps.getSettings();
   const transferId = "00000000-0000-4000-8000-000000000002";
