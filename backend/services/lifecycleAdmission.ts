@@ -270,6 +270,37 @@ export async function releaseCompletedLifecycleReservations(
   }
 }
 
+// minipc fork: a torrent reservation lasts as long as its torrent. When the
+// client no longer has the tagged torrent (Aurral discarded it, or the client
+// dropped a stalled one), the job's later candidates must not wait behind it
+// until the whole job ends. Only a definite "not there" releases; a client
+// error propagates and releases nothing.
+export async function releaseGoneTorrentsInDatabase(
+  db: Db,
+  present: (tag: string) => Promise<boolean>,
+) {
+  const rows = db
+    .prepare("SELECT identity,external_ids FROM reservations WHERE phase='active'")
+    .all() as Row[];
+  for (const row of rows) {
+    const request = parse<{ request?: Partial<TorrentRequest> }>(row.external_ids, {}).request;
+    if (request?.source !== "qbittorrent" || !request.tag) continue;
+    if (await present(request.tag)) continue;
+    db.prepare("UPDATE reservations SET phase='released' WHERE identity=? AND phase='active'").run(
+      row.identity,
+    );
+  }
+}
+export async function releaseGoneTorrentReservations(present: (tag: string) => Promise<boolean>) {
+  if (!isLifecycleEnabled() || !process.env.AURRAL_LIFECYCLE_STATE) return;
+  const { db } = openState();
+  try {
+    await releaseGoneTorrentsInDatabase(db, present);
+  } finally {
+    db.close();
+  }
+}
+
 function transferRows(value: unknown): Transfer[] {
   const rows: Transfer[] = [];
   function visit(item: unknown, user: unknown = null) {

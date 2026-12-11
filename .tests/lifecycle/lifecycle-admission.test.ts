@@ -354,6 +354,52 @@ test("a refused torrent add releases its reservation", async () => {
   assert.equal(reservations(ledger)[0]?.phase, "released");
 });
 
+test("a torrent reservation is released once the client no longer has the torrent", async () => {
+  process.env.AURRAL_LIFECYCLE_ENABLED = "true";
+  const ledger = lifecycleState();
+  for (const [job, tag] of [
+    ["g1", "aurral-gone"],
+    ["g2", "aurral-live"],
+  ] as const)
+    await underOwner(job, () =>
+      admission.admitTorrent(
+        ledger,
+        config,
+        () => observed,
+        10,
+        tag,
+        async () => true,
+      ),
+    );
+  const slskd = request("g3");
+  ledger
+    .prepare("INSERT INTO reservations VALUES('slskd-key',10,'active',?,0)")
+    .run(JSON.stringify({ request: slskd }));
+  const phases = () =>
+    ledger
+      .prepare<[], { phase: string; external_ids: string }>(
+        "SELECT phase,external_ids FROM reservations ORDER BY rowid",
+      )
+      .all()
+      .map((row) => row.phase);
+
+  // A client error releases nothing.
+  await assert.rejects(
+    admission.releaseGoneTorrentsInDatabase(ledger, async () => {
+      throw new Error("connection refused");
+    }),
+  );
+  assert.deepEqual(phases(), ["active", "active", "active"]);
+
+  const asked: string[] = [];
+  await admission.releaseGoneTorrentsInDatabase(ledger, async (tag) => {
+    asked.push(tag);
+    return tag === "aurral-live";
+  });
+  assert.deepEqual(asked, ["aurral-gone", "aurral-live"]);
+  assert.deepEqual(phases(), ["released", "active", "active"]);
+});
+
 test("a full budget holds a torrent and an unconfirmed add is never repeated", async () => {
   process.env.AURRAL_LIFECYCLE_ENABLED = "true";
   const ledger = lifecycleState();

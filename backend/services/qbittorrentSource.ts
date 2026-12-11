@@ -26,6 +26,7 @@ import {
   isLifecycleEnabled,
   LIFECYCLE_SOURCE_REJECTED,
   lifecycleTorrent,
+  releaseGoneTorrentReservations,
 } from "./lifecycleAdmission.ts";
 
 const releaseData = v.object({
@@ -234,4 +235,7 @@ export async function removeSeededTorrents() {
     for (const torrent of await qbittorrentClient.torrentsTagged(tag))
       if (torrent.progress >= 1 && STOPPED_STATES.has(torrent.state)) hashes.add(torrent.hash);
   await qbittorrentClient.deleteTorrents([...hashes]);
+  await releaseGoneTorrentReservations(
+    async (tag) => (await qbittorrentClient.torrentsTagged(tag)).length > 0,
+  );
 }

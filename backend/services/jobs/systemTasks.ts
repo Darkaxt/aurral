@@ -189,7 +189,8 @@ const SYSTEM_TASKS = {
   "qbittorrent-cleanup": {
     queue: "maintenance",
     label: "qBittorrent cleanup",
-    description: "Removes imported torrents once qBittorrent stops seeding them.",
+    description:
+      "Removes imported torrents once qBittorrent stops seeding them, and frees the space reserved for torrents qBittorrent no longer has.",
     schedule: { everyMs: HOUR },
     async run() {
       const { removeSeededTorrents } = await import("../qbittorrentSource.ts");
