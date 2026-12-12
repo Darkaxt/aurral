@@ -1121,9 +1121,14 @@ export class SlskdClient {
             /appears to be offline|Failed to connect to user|Failed to establish a direct or indirect message connection/i.test(
               detail,
             );
+          // minipc fork: "The server connection must be connected and logged in
+          // to fetch user endpoint" is slskd's own login state, not the peer:
+          // EnqueueAsync throws it before creating any transfer record. The
+          // request was not dispatched, so its reservation is dropped and the
+          // same candidate is retried once slskd is logged in again (2026-12-12).
           if (/must be connected and logged in/i.test(detail))
             throw Object.assign(soulseekLoggedOutError(`enqueue refused (${detail})`), {
-              lifecycleDefiniteReject,
+              lifecycleNotDispatched: true,
             });
           throw Object.assign(new Error(`slskd enqueue failed: ${detail}`), {
             lifecycleDefiniteReject,

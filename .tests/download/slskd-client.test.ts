@@ -11,7 +11,7 @@ import { requireFixture } from "../playlists/fixtures.ts";
 
 const [
   isolatedState,
-  { isSearchComplete, isSearchInProgress, slskdClient },
+  { isSearchComplete, isSearchInProgress, isSoulseekLoggedOutError, slskdClient },
   { recordSlskdTransferOutcome, getSlskdCleanupTargets },
   { dbOps },
   { db },
@@ -530,6 +530,18 @@ test("enqueueBatch treats an offline peer as a definite refusal, other server er
       assert.equal(error.lifecycleDefiniteReject, false);
       return true;
     });
+    // slskd's own logged-out state: not dispatched, so the candidate waits for login.
+    reply =
+      "The server connection must be connected and logged in to fetch user endpoint (currently: Disconnected)";
+    await assert.rejects(
+      enqueue,
+      (error: { lifecycleDefiniteReject?: boolean; lifecycleNotDispatched?: boolean }) => {
+        assert.equal(isSoulseekLoggedOutError(error), true);
+        assert.equal(error.lifecycleNotDispatched, true);
+        assert.notEqual(error.lifecycleDefiniteReject, true);
+        return true;
+      },
+    );
   } finally {
     dbOps.updateSettings(originalSettings);
     await mock.close();

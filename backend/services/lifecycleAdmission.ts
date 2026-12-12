@@ -55,6 +55,13 @@ export function isLifecycleHold(error: unknown) {
 }
 const isDefiniteReject = (error: unknown) =>
   (error as { lifecycleDefiniteReject?: unknown } | null)?.lifecycleDefiniteReject === true;
+// minipc fork: slskd refused the request before creating any transfer record
+// for a reason of its own (logged out of the Soulseek server), not the peer's.
+// The reservation is dropped so the identical request can be POSTed again.
+const isNotDispatched = (error: unknown) =>
+  (error as { lifecycleNotDispatched?: unknown } | null)?.lifecycleNotDispatched === true;
+// A dispatch that was never confirmed is resolved by observation after this long.
+export const STALE_DISPATCH_SECONDS = 15 * 60;
 export const isLifecycleEnabled = () => process.env.AURRAL_LIFECYCLE_ENABLED === "true";
 
 const parse = <T>(raw: unknown, fallback: T): T =>
@@ -306,17 +313,54 @@ export async function releaseGoneTorrentReservations(present: (tag: string) => P
 // another source kept that reservation's slot until the whole job ended
 // (2026-12-11). An active reservation is released once slskd lists none of the
 // transfer ids it was confirmed with. An observation error releases nothing.
-export async function releaseGoneTransfersInDatabase(db: Db, observe: () => Promise<unknown>) {
+//
+// A dispatch whose outcome stayed ambiguous (a refusal text Aurral did not
+// recognise, a lost answer) is resolved the same way once it is
+// STALE_DISPATCH_SECONDS old: if slskd lists every file it becomes active with
+// that receipt; if slskd lists none of its files for that peer it is released
+// (2026-12-12: a logged-out refusal held one forever). A partial listing keeps it.
+export async function releaseGoneTransfersInDatabase(
+  db: Db,
+  observe: () => Promise<unknown>,
+  now = Date.now() / 1000,
+) {
   const rows = db
-    .prepare("SELECT identity,external_ids FROM reservations WHERE phase='active'")
+    .prepare(
+      "SELECT identity,phase,external_ids,created FROM reservations WHERE phase IN ('active','dispatching')",
+    )
     .all() as Row[];
+  let observed: Transfer[] | null = null;
   let listed: Set<unknown> | null = null;
   for (const row of rows) {
     const saved = parse<Saved>(row.external_ids, {});
-    if (!Array.isArray(saved.request?.files)) continue;
+    const request = saved.request;
+    if (!Array.isArray(request?.files)) continue;
+    if (row.phase === "dispatching") {
+      if (!(now - Number(row.created) >= STALE_DISPATCH_SECONDS)) continue;
+      observed ??= transferRows(await observe());
+      const response = observedResponse(request, observed);
+      if (response) {
+        db.prepare(
+          "UPDATE reservations SET phase='active',external_ids=? WHERE identity=? AND phase='dispatching'",
+        ).run(JSON.stringify({ request, response }), row.identity);
+        continue;
+      }
+      const names = new Set(request.files.map((file) => file.filename));
+      if (
+        observed.some(
+          (item) => item.username === request.username && names.has(String(item.filename)),
+        )
+      )
+        continue;
+      db.prepare(
+        "UPDATE reservations SET phase='released' WHERE identity=? AND phase='dispatching'",
+      ).run(row.identity);
+      continue;
+    }
     const ids = (saved.response?.transfers || []).map((item) => item.id).filter(Boolean);
     if (!ids.length) continue;
-    listed ??= new Set(transferRows(await observe()).map((item) => item.id));
+    observed ??= transferRows(await observe());
+    listed ??= new Set(observed.map((item) => item.id));
     if (ids.some((id) => listed?.has(id))) continue;
     db.prepare("UPDATE reservations SET phase='released' WHERE identity=? AND phase='active'").run(
       row.identity,
@@ -496,6 +540,10 @@ export async function lifecycleBatch<T>(
       );
       return response;
     } catch (error) {
+      if (isNotDispatched(error)) {
+        db.prepare("DELETE FROM reservations WHERE identity=? AND phase='dispatching'").run(key);
+        throw error;
+      }
       if (isDefiniteReject(error)) {
         db.prepare("UPDATE reservations SET phase='released' WHERE identity=?").run(key);
         throw error;
@@ -505,7 +553,7 @@ export async function lifecycleBatch<T>(
       );
     }
   } catch (error) {
-    if (isLifecycleHold(error) || isDefiniteReject(error)) throw error;
+    if (isLifecycleHold(error) || isDefiniteReject(error) || isNotDispatched(error)) throw error;
     throw new LifecycleHold("Lifecycle state unavailable; preserve the queued operation");
   } finally {
     db?.close();

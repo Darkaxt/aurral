@@ -432,6 +432,63 @@ test("an slskd reservation is released once slskd lists none of its transfers", 
   assert.deepEqual(phases(), ["released", "active", "dispatching", "active"]);
 });
 
+test("a stale ambiguous slskd dispatch is resolved by observing slskd", async () => {
+  const ledger = lifecycleState();
+  const now = 10_000;
+  const stale = now - admission.STALE_DISPATCH_SECONDS;
+  const two = (jobId: string) => ({
+    ...request(jobId),
+    files: [
+      { filename: "a.flac", size: 10 },
+      { filename: "b.flac", size: 20 },
+    ],
+  });
+  const insert = (key: string, saved: unknown, created: number) =>
+    ledger
+      .prepare("INSERT INTO reservations VALUES(?,10,'dispatching',?,?)")
+      .run(key, JSON.stringify(saved), created);
+  insert("fresh", { request: request("d1") }, now - 60);
+  insert("refused", { request: request("d2") }, stale);
+  insert("listed", { request: { ...request("d3"), username: "other" } }, stale);
+  insert("partial", { request: { ...two("d4"), username: "third" } }, stale);
+  const rows = () =>
+    ledger
+      .prepare<[], { identity: string; phase: string; external_ids: string }>(
+        "SELECT identity,phase,external_ids FROM reservations ORDER BY rowid",
+      )
+      .all();
+  const listing = async () => [
+    { username: "other", directories: [{ files: [{ id: "t-o", filename: "a.flac", size: 10 }] }] },
+    { username: "third", directories: [{ files: [{ id: "t-p", filename: "b.flac", size: 20 }] }] },
+  ];
+
+  // An observation error releases nothing.
+  await assert.rejects(
+    admission.releaseGoneTransfersInDatabase(
+      ledger,
+      async () => {
+        throw new Error("connection refused");
+      },
+      now,
+    ),
+  );
+  assert.deepEqual(
+    rows().map((row) => row.phase),
+    ["dispatching", "dispatching", "dispatching", "dispatching"],
+  );
+
+  await admission.releaseGoneTransfersInDatabase(ledger, listing, now);
+  const after = rows();
+  // Too young to judge; nothing listed for that peer; fully listed; partly listed.
+  assert.deepEqual(
+    after.map((row) => row.phase),
+    ["dispatching", "released", "active", "dispatching"],
+  );
+  const receipt = JSON.parse(after[2]!.external_ids).response;
+  assert.equal(receipt.transferId, "t-o");
+  ledger.close();
+});
+
 test("a full budget holds a torrent and an unconfirmed add is never repeated", async () => {
   process.env.AURRAL_LIFECYCLE_ENABLED = "true";
   const ledger = lifecycleState();
