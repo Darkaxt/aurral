@@ -508,9 +508,14 @@ test("reuseTrackForPlaylist path-shares flow files until refresh relocates them"
   assert.equal(downloadTracker.getJob(result.jobId)?.finalPath, sourcePath);
   assert.equal(await fs.readFile(sourcePath, "utf8"), "audio");
 
+  const requestPlaylistSync = vi
+    .spyOn(playlistManager, "requestPlaylistSync")
+    .mockImplementation(() => {});
   const relocated = await relocateSharedFilesBeforePlaylistRemoval(flow.id, {
     downloadRoot,
   });
+  assert.deepEqual(requestPlaylistSync.mock.calls, [[[keepers.id]]]);
+  requestPlaylistSync.mockRestore();
   const expectedPath = path.join(
     downloadRoot,
     "_flows",

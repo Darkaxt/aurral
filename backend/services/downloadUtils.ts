@@ -349,6 +349,8 @@ export async function writeImportedFileMetadata(
       jobId,
       filePath,
       reason: safeLogDiagnostic(error),
+      // fork: the tag writer's own message names only the file; the cause has the errno.
+      cause: error instanceof Error && error.cause ? safeLogDiagnostic(error.cause) : undefined,
     });
   }
 }

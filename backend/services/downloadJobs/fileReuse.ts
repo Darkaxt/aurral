@@ -372,14 +372,20 @@ export async function relocateSharedFilesBeforePlaylistRemoval(
   }
 
   let relocated = 0;
+  const movedPlaylistTypes = new Set<string>();
   for (const [oldPath, jobs] of byPath) {
     const [survivor] = sortReusableJobs(jobs);
     if (!survivor) continue;
     const nextPath = await adoptFileIntoPlaylist(oldPath, survivor.playlistType, downloadRoot, {
       track: survivor,
     });
-    if (nextPath) relocated += 1;
+    if (!nextPath) continue;
+    relocated += 1;
+    for (const job of jobs) movedPlaylistTypes.add(String(job.playlistType || ""));
   }
+  // fork: the other playlists' files still list the old path. Nothing else
+  // rewrites them until their own next refresh, so their tracks go missing.
+  if (movedPlaylistTypes.size > 0) playlistManager.requestPlaylistSync([...movedPlaylistTypes]);
   return { relocated };
 }
 
