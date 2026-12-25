@@ -432,8 +432,15 @@ export async function writeAudioTags(
   const patch: TagPatch = {};
   for (const field of changed) {
     const value = changes[field];
-    if (field === "trackNumber" || field === "discNumber") patch[FIELDS[field]] = positive(value);
-    else if (field === "year") patch.date = String(value);
+    if (field === "trackNumber" || field === "discNumber") {
+      patch[FIELDS[field]] = positive(value);
+      // Without a total, the library reuses the one in the raw ID3 frame. When that frame ends in NUL (Picard and
+      // other mutagen-based taggers write it so), the whole write fails. Hand it the parsed total instead.
+      if (isId3Container(metadata.format.container || "")) {
+        const total = field === "trackNumber" ? "trackTotal" : "discTotal";
+        patch[total] = positive(metadata.common[total]) || null;
+      }
+    } else if (field === "year") patch.date = String(value);
     else if (field === "artists" || field === "artistMbid" || field === "genres")
       patch[FIELDS[field]] = texts(value);
     else patch[FIELDS[field]] = value === null ? null : text(value);

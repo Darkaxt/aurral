@@ -399,6 +399,30 @@ test("tagging a fragmented M4A leaves the file as it was instead of breaking its
   assert.deepEqual(await readFile(filePath), bytes);
 });
 
+test("tagging an MP3 whose old track and disc numbers end in NUL keeps the track total", async () => {
+  const filePath = makeAudio("nul-numbers.mp3", ["-c:a", "libmp3lame", "-id3v2_version", "0"]);
+  const audio = await readFile(filePath);
+  const frame = (id: string, text: string) => {
+    const body = Buffer.concat([Buffer.from([3]), Buffer.from(text, "utf8")]);
+    const header = Buffer.alloc(10);
+    header.write(id);
+    header[7] = body.length;
+    return Buffer.concat([header, body]);
+  };
+  const body = Buffer.concat([frame("TRCK", "8/48\0"), frame("TPOS", "3\0")]);
+  const header = Buffer.from([73, 68, 51, 4, 0, 0, 0, 0, 0, body.length]);
+  await writeFile(filePath, Buffer.concat([header, body, audio]));
+
+  await writeAudioMetadata(filePath, { ...job, discNumber: 1 });
+
+  const { common } = await parseFile(filePath);
+  assert.equal(common.title, job.trackName);
+  assert.deepEqual(
+    [common.trackNumber, common.trackTotal, common.discNumber, common.discTotal ?? null],
+    [1, 48, 1, null],
+  );
+});
+
 test("tagging a FLAC file with a leading ID3v2.3 header writes Vorbis tags instead of failing with replaceId3", async () => {
   const filePath = makeAudio("id3-prefixed.flac", ["-c:a", "flac"]);
   const flacBytes = await readFile(filePath);
