@@ -54,6 +54,10 @@ import { restoreDownloadJobCancellations } from "./downloadJobs/downloadCancella
 import { removeEmptiedFolder, removeSidecars } from "./libraryFiles/fileTransfer.ts";
 import { resolveDownloadRoot } from "./downloadPaths.ts";
 import { libraryFolderOwner, readOnlyFolderPaths } from "./libraryFolders.ts";
+import {
+  flowPlaylistConfig,
+  invalidateFlowPlaylistConfigCache,
+} from "./playlists/flowPlaylistConfig.ts";
 import { removePlaylistTracksWithoutDownloads } from "./playlists/trackRemoval.ts";
 import { chooseRequestedRelease } from "./releaseResolver.ts";
 import {
@@ -502,7 +506,10 @@ const trackAlbumOwnerNames = (library: LibraryCollection, track: LibraryTrackRec
 async function removeLibraryDownloadJobs(
   library: LibraryCollection,
   tracks: LibraryTrackRecord[],
-  { albumMbids = [] }: { albumMbids?: (string | null)[] } = {},
+  {
+    albumMbids = [],
+    keepPlaylistJobs = false,
+  }: { albumMbids?: (string | null)[]; keepPlaylistJobs?: boolean } = {},
 ) {
   const normalize = (value: unknown) =>
     String(value || "")
@@ -535,6 +542,15 @@ async function removeLibraryDownloadJobs(
     const matchesAlbum = albumKey && albumKeys.has(normalize(job.albumMbid));
     if (matchesTrack || matchesAlbum) {
       removedJobIds.add(job.id);
+    }
+  }
+  // minipc fork: when the files stay, so do the jobs saved playlists play them through.
+  if (keepPlaylistJobs) {
+    invalidateFlowPlaylistConfigCache();
+    const playlistJobIds = flowPlaylistConfig.getJobIdsInStaticPlaylists();
+    for (const job of jobs) {
+      if (playlistJobIds.has(job.id) || playlistJobIds.has(job.upgradeForJobId ?? ""))
+        removedJobIds.delete(job.id);
     }
   }
   return dropDownloadJobs(removedJobIds);
@@ -2007,6 +2023,7 @@ export class LibraryManager {
     try {
       committedPaths = await removeLibraryDownloadJobs(library, tracks, {
         albumMbids: albumJobKeys(album),
+        keepPlaylistJobs: !deleteFiles,
       });
     } catch (error) {
       const failure = asAppError(error);

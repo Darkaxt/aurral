@@ -283,6 +283,7 @@ export async function getDeezerPlaylist(value: unknown, { catalogueIds = false }
   const tracks: DeezerTrack[] = [];
   const continuations = new Set<string>();
   let index = 0;
+  let unreadable = 0;
   let total: number | undefined;
   while (true) {
     const page = await deezerList(deezerTrackSchema, `/playlist/${id}/tracks`, {
@@ -302,16 +303,20 @@ export async function getDeezerPlaylist(value: unknown, { catalogueIds = false }
       );
     }
     for (const track of page.items) tracks.push(track);
+    unreadable += page.received - page.items.length;
     if (!page.next) break;
     continuations.add(page.next);
   }
   const ids = catalogueIds
     ? await loadCatalogueIds(tracks.flatMap(deezerIdKeys))
     : NO_CATALOGUE_IDS;
+  const normalized = normalizeTracks(tracks, ids);
+  normalized.stats.sourceItems += unreadable;
+  normalized.stats.unavailable += unreadable;
   return {
     ...summary,
     artworkUrl: playlist.picture_xl || summary.artworkUrl,
-    ...normalizeTracks(tracks, ids),
+    ...normalized,
   };
 }
 

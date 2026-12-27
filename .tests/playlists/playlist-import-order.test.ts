@@ -1364,15 +1364,16 @@ test("Spotify sync logs replacement tracks and excluded entries separately from 
 
     assert.equal(result.trackCount, 2);
     assert.equal(result.tracksQueued, 2);
-    assert.equal(requireFixture(flowPlaylistConfig.getStaticPlaylist(playlist.id)).trackCount, 2);
+    // minipc fork: the unreadable entry may be "Removed", so that one stays.
+    assert.equal(requireFixture(flowPlaylistConfig.getStaticPlaylist(playlist.id)).trackCount, 3);
     const completed = info.mock.calls.find((call) => call[1] === "Playlist import sync completed");
     assert.partialDeepStrictEqual(completed?.[2], {
       previousTrackCount: 2,
       sourceEntryCount: 3,
       acceptedTrackCount: 2,
-      playlistTrackCount: 2,
+      playlistTrackCount: 3,
       tracksAdded: 1,
-      tracksRemoved: 1,
+      tracksRemoved: 0,
       acceptedNotStoredCount: 0,
       sourceSkipped: { unavailable: 1 },
     });
@@ -1679,5 +1680,60 @@ test("Spotify status asks the owner to reconnect only when synced imports lost t
   } finally {
     spotifyConnectionStore.clearConnection(41);
     flowPlaylistConfig.deleteStaticPlaylist(playlist.id);
+  }
+});
+
+test("a synced playlist drops missing tracks only when every source entry could be read", async () => {
+  vi.spyOn(downloadWorker, "start").mockImplementation(async () => {});
+  const source = (trackName: string) => ({
+    track: { type: "track", name: trackName, artists: [{ name: "Artist" }] },
+  });
+  const listed = vi.spyOn(spotifyClient, "listPlaylistTracks");
+  vi.spyOn(spotifyClient, "getPlaylistArtworkUrl").mockResolvedValue(null);
+  try {
+    const tracks = linkTracks(
+      ["Listed", "Hidden"].map((trackName) => ({ artistName: "Artist", trackName })),
+      "partly-readable",
+    );
+    const playlist = flowPlaylistConfig.createStaticPlaylist({
+      id: "partly-readable",
+      name: "Partly Readable",
+      ownerUserId: 7,
+      tracks,
+      importSource: {
+        provider: "spotify-playlist",
+        externalId: "partly-readable-id",
+        syncEnabled: true,
+        syncIntervalHours: 24,
+        keepRemovedTracks: false,
+      },
+    });
+    await fs.mkdir(downloadRoot, { recursive: true });
+    const hiddenPath = path.join(downloadRoot, "hidden-entry.flac");
+    await fs.writeFile(hiddenPath, "audio");
+    downloadTracker.setDone(tracks[1]!.canonicalJobId, hiddenPath, null);
+    const sync = async (items: unknown[]) => {
+      listed.mockResolvedValue(
+        items as Awaited<ReturnType<typeof spotifyClient.listPlaylistTracks>>,
+      );
+      await syncStaticPlaylistImport({ playlistId: playlist.id, user: { id: 7 }, force: true });
+      return requireFixture(flowPlaylistConfig.getStaticPlaylist(playlist.id)).tracks.map(
+        (track) => track.trackName,
+      );
+    };
+
+    assert.deepEqual(await sync([source("New"), { track: null }, source("Listed")]), [
+      "New",
+      "Listed",
+      "Hidden",
+    ]);
+    await fs.access(hiddenPath);
+    assert.deepEqual(await sync([source("Listed"), source("")]), ["Listed", "New", "Hidden"]);
+    await fs.access(hiddenPath);
+
+    assert.deepEqual(await sync([source("Listed")]), ["Listed"]);
+    await assert.rejects(fs.access(hiddenPath));
+  } finally {
+    downloadWorker.stop();
   }
 });

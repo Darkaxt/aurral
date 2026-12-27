@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "crypto";
 import * as v from "valibot";
+import { db } from "../../config/db-sqlite.ts";
 import { dbOps } from "../../db/helpers/index.ts";
 import { getDiscoverPlaylistPreset } from "../../config/discoverPlaylistPresets.ts";
 import { isImportProvider } from "../../../lib/importProviders.ts";
@@ -396,6 +397,20 @@ const setStaticPlaylists = (playlists: StaticPlaylist[]) => {
   }
 };
 
+// minipc fork: the web process and the workers save whole lists to the same rows, so a
+// change starts from what is stored now, inside the write transaction, never from the cache.
+const editStored = <T>(edit: () => T): T => {
+  try {
+    return db.transaction(() => {
+      invalidateFlowPlaylistConfigCache();
+      return edit();
+    })();
+  } catch (error) {
+    invalidateFlowPlaylistConfigCache();
+    throw error;
+  }
+};
+
 const canUserAccessOwnerScopedEntity = (user: AccessUser, ownerUserId: number | null) => {
   if (user?.role === "admin") return true;
   if (!user || ownerUserId == null) return false;
@@ -408,7 +423,7 @@ const addedBy = (playlist: StaticPlaylist, actorUserId: number | null | undefine
 const isOwnedByUser = (entity: OwnedEntity | null | undefined, userId: number | null) =>
   Number(entity?.ownerUserId) === Number(userId);
 
-export const flowPlaylistConfig = {
+const storedPlaylistConfig = {
   canUserAccessFlow<T extends OwnedEntity>(user: AccessUser, flow: T | null | undefined) {
     return canUserAccessOwnerScopedEntity(user, flow?.ownerUserId ?? null);
   },
@@ -640,6 +655,14 @@ export const flowPlaylistConfig = {
       .map((playlist) => playlist.id);
   },
 
+  getJobIdsInStaticPlaylists() {
+    return new Set(
+      getStoredStaticPlaylists().flatMap((playlist) =>
+        playlist.tracks.flatMap((track) => track.canonicalJobId || []),
+      ),
+    );
+  },
+
   getStaticPlaylistsForUser(user: AccessUser) {
     return getStoredStaticPlaylists().filter((playlist) =>
       this.canUserAccessStaticPlaylist(user, playlist),
@@ -790,4 +813,32 @@ export const flowPlaylistConfig = {
     deletePlaylistArtworkState(playlistId);
     return true;
   },
+};
+
+const stored = storedPlaylistConfig;
+
+export const flowPlaylistConfig = {
+  ...stored,
+  ensureLidarrFeedToken: (...args: Parameters<typeof stored.ensureLidarrFeedToken>) =>
+    editStored(() => stored.ensureLidarrFeedToken(...args)),
+  createFlow: (...args: Parameters<typeof stored.createFlow>) =>
+    editStored(() => stored.createFlow(...args)),
+  updateFlow: (...args: Parameters<typeof stored.updateFlow>) =>
+    editStored(() => stored.updateFlow(...args)),
+  deleteFlow: (...args: Parameters<typeof stored.deleteFlow>) =>
+    editStored(() => stored.deleteFlow(...args)),
+  setEnabled: (...args: Parameters<typeof stored.setEnabled>) =>
+    editStored(() => stored.setEnabled(...args)),
+  markLastRunAt: (...args: Parameters<typeof stored.markLastRunAt>) =>
+    editStored(() => stored.markLastRunAt(...args)),
+  scheduleNextRun: (...args: Parameters<typeof stored.scheduleNextRun>) =>
+    editStored(() => stored.scheduleNextRun(...args)),
+  createStaticPlaylist: (...args: Parameters<typeof stored.createStaticPlaylist>) =>
+    editStored(() => stored.createStaticPlaylist(...args)),
+  appendStaticPlaylistTracks: (...args: Parameters<typeof stored.appendStaticPlaylistTracks>) =>
+    editStored(() => stored.appendStaticPlaylistTracks(...args)),
+  updateStaticPlaylist: (...args: Parameters<typeof stored.updateStaticPlaylist>) =>
+    editStored(() => stored.updateStaticPlaylist(...args)),
+  deleteStaticPlaylist: (...args: Parameters<typeof stored.deleteStaticPlaylist>) =>
+    editStored(() => stored.deleteStaticPlaylist(...args)),
 };

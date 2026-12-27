@@ -156,3 +156,18 @@ test("Deezer import follows all pages past 2,000 tracks", async () => {
   assert.equal(playlist.tracks.length, total);
   assert.equal(playlist.tracks.at(-1)?.trackName, "Track 2001");
 });
+
+test("Deezer reports playlist entries it could not read", async () => {
+  vi.spyOn(http, "get").mockImplementation(async (url) => ({
+    status: 200,
+    statusText: "OK",
+    headers: {},
+    data: url.endsWith("/tracks")
+      ? { data: [{ id: 1, title: "Track", artist: { name: "Band" } }, null], total: 2 }
+      : { id: 42, title: "Partly Readable", nb_tracks: 2 },
+  }));
+  const playlist = await getDeezerPlaylist("42");
+  assert.equal(playlist.tracks.length, 1);
+  assert.equal(playlist.stats.unavailable, 1);
+  assert.equal(playlist.stats.sourceItems, 2);
+});

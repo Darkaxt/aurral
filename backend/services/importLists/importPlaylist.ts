@@ -62,10 +62,13 @@ type ImportReference = {
 // Sync skips a source that needs an account the owner has disconnected.
 // A rotating source fills slots that empty and refill, so while a slot is
 // empty its synced playlist keeps the tracks it has.
+// minipc fork: a generated source is remade as a whole, so an entry Aurral can't
+// read there says nothing about the tracks of the previous edition.
 export type ImportList = {
   label: string;
   sync: boolean;
   rotating?: boolean;
+  generated?: boolean;
   isConnected?: (userId: number) => boolean;
   fetch: (reference: ImportReference) => Promise<ImportedPlaylist>;
 };
@@ -103,6 +106,7 @@ const nativeImportLists = {
     }),
   },
   "listenbrainz-createdfor": {
+    generated: true,
     isConnected: listenbrainzConnected,
     fetch: async ({ userId, externalId }) => ({
       ...(await listenbrainzPlaylistClient.getGeneratedPlaylistTracks(userId, externalId)),
@@ -110,6 +114,7 @@ const nativeImportLists = {
     }),
   },
   "lastfm-station": {
+    generated: true,
     fetch: async ({ externalId, externalUsername }) => {
       const { user, ...station } = await lastfmStationClient.getStationTracks(
         externalId,
@@ -130,10 +135,12 @@ const nativeImportLists = {
   },
   "aurral-discovery": {
     rotating: true,
+    generated: true,
     fetch: ({ userId, externalId }) => importAurralPlaylist("discovery", userId, externalId),
   },
   "aurral-mix": {
     rotating: true,
+    generated: true,
     fetch: ({ userId, externalId }) => importAurralPlaylist("mix", userId, externalId),
   },
   "aurral-community": {

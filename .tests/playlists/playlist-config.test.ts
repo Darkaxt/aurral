@@ -716,3 +716,49 @@ test("tracksShareMembership matches artist and song across album differences", (
     true,
   );
 });
+
+test("a change keeps what another process saved to other flows and playlists since the last read", () => {
+  // Stands for the other process: it changes the stored list behind this process's cache.
+  const saveElsewhere = (key: string, id: string, name: string) =>
+    db
+      .prepare(
+        `UPDATE settings SET value = (
+          SELECT json_group_array(json(iif(value ->> 'id' = ?, json_set(value, '$.name', ?), value)))
+          FROM json_each(settings.value)
+        ) WHERE key = ?`,
+      )
+      .run(id, name, key);
+  const flow = flowPlaylistConfig.createFlow({ name: "Worker Flow" });
+  const otherFlow = flowPlaylistConfig.createFlow({ name: "Before" });
+  const playlist = flowPlaylistConfig.createStaticPlaylist({ name: "Worker Playlist" });
+  const otherPlaylist = flowPlaylistConfig.createStaticPlaylist({ name: "Before" });
+  const changes = [
+    () => flowPlaylistConfig.markLastRunAt(flow.id, 1234),
+    () => flowPlaylistConfig.scheduleNextRun(flow.id),
+    () => flowPlaylistConfig.setEnabled(flow.id, true),
+    () => flowPlaylistConfig.updateFlow(flow.id, { size: 12 }),
+    () => flowPlaylistConfig.ensureLidarrFeedToken(flow.id),
+    () => flowPlaylistConfig.createFlow({ name: "New Flow" }),
+    () => flowPlaylistConfig.updateStaticPlaylist(playlist.id, { description: "Changed" }),
+    () =>
+      flowPlaylistConfig.appendStaticPlaylistTracks(playlist.id, [
+        { artistName: "Artist", trackName: "Track" },
+      ]),
+    () => flowPlaylistConfig.createStaticPlaylist({ name: "New Playlist" }),
+    () => flowPlaylistConfig.deleteFlow(flow.id),
+    () => flowPlaylistConfig.deleteStaticPlaylist(playlist.id),
+  ];
+  for (const [index, change] of changes.entries()) {
+    flowPlaylistConfig.getFlows();
+    flowPlaylistConfig.getStaticPlaylists();
+    saveElsewhere("flows", otherFlow.id, `Flow edit ${index}`);
+    saveElsewhere("staticPlaylists", otherPlaylist.id, `Playlist edit ${index}`);
+    assert.ok(change());
+    invalidateFlowPlaylistConfigCache();
+    assert.equal(flowPlaylistConfig.getFlow(otherFlow.id)?.name, `Flow edit ${index}`);
+    assert.equal(
+      flowPlaylistConfig.getStaticPlaylist(otherPlaylist.id)?.name,
+      `Playlist edit ${index}`,
+    );
+  }
+});

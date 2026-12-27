@@ -607,6 +607,7 @@ async function updateStaticPlaylistLocked({
   hasImportSourceUpdate = false,
   importSource = null,
   mergeImportSource = false,
+  keepMissingTracks = false,
 }: OperationPayload = {}) {
   const safePlaylistId = String(playlistId || "").trim();
   const currentPlaylist = flowPlaylistConfig.getStaticPlaylist(safePlaylistId);
@@ -675,6 +676,17 @@ async function updateStaticPlaylistLocked({
         canonicalJobId: current.canonicalJobId,
       };
     });
+    if (keepMissingTracks) {
+      const matched = new Set(assigned.values());
+      const kept = filterBlockedPlaylistTracks(
+        currentPlaylist.ownerUserId,
+        lockedPlaylist.tracks.filter(
+          (track) =>
+            !matched.has(track) && !nextTracks.some((next) => tracksShareMembership(next, track)),
+        ),
+      );
+      nextTracks.push(...kept);
+    }
     const keptJobIds = new Set(nextTracks.map((track) => track.canonicalJobId));
     return {
       playlist: linked.commit(() =>

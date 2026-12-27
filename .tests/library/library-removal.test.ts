@@ -22,6 +22,7 @@ const [
   { db },
   { libraryManager },
   { resolveDownloadRoot },
+  { flowPlaylistConfig },
 ] = await setupIsolatedBackend(
   "aurral-library-removal",
   () => import("../../backend/services/downloadJobs/downloadTracker.ts"),
@@ -33,6 +34,7 @@ const [
   () => import("../../backend/config/db-sqlite.ts"),
   () => import("../../backend/services/libraryManager.ts"),
   () => import("../../backend/services/downloadPaths.ts"),
+  () => import("../../backend/services/playlists/flowPlaylistConfig.ts"),
 );
 
 const app = signedInAs({ id: 1, username: "test", role: "admin", permissions: {} }).route("/", api);
@@ -514,3 +516,69 @@ function getJob(id: Parameters<typeof downloadTracker.getJob>[0]) {
 }
 
 type RouteBody = { code: string; excluded: boolean };
+
+const savePlaylistOf = (
+  artistName: string,
+  tracks: { trackName: string; canonicalJobId: string | null }[],
+) =>
+  flowPlaylistConfig.createStaticPlaylist({
+    name: "Saved",
+    ownerUserId: 2,
+    tracks: tracks.map((track) => ({ ...track, artistName })),
+  });
+const savedJobIds = (playlistId: string) =>
+  requireFixture(flowPlaylistConfig.getStaticPlaylist(playlistId)).tracks.map(
+    (track) => track.canonicalJobId,
+  );
+
+test("removing an album without files keeps its tracks in saved playlists", async () => {
+  const { artist, album, tracks, jobFor } = await createAlbum({ trackCount: 4, filesFor: [0, 1] });
+  const [saved, unsaved, savedPending, unsavedPending] = [0, 1, 2, 3].map((index) =>
+    requireFixture(jobFor(index)),
+  );
+  for (const [index, jobId] of [saved, unsaved].entries())
+    downloadTracker.setDone(jobId!, requireFixture(tracks[index]).filePath!, album.title);
+  const playlist = savePlaylistOf(artist.name, [
+    { trackName: requireFixture(tracks[2]).title, canonicalJobId: savedPending! },
+    { trackName: requireFixture(tracks[0]).title, canonicalJobId: saved! },
+  ]);
+
+  const response = await removeAlbum(album, false);
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(albumRow(album.id), undefined);
+  assert.deepEqual(savedJobIds(playlist.id), [savedPending, saved]);
+  assert.equal(downloadTracker.getJob(saved!)?.finalPath, requireFixture(tracks[0]).filePath);
+  assert.equal(downloadTracker.getJob(savedPending!)?.status, "pending");
+  assert.equal(downloadTracker.getJob(unsaved!), null);
+  assert.equal(downloadTracker.getJob(unsavedPending!), null);
+});
+
+test("removing an artist without files keeps saved playlists; removing the files empties them", async () => {
+  for (const deleteFiles of [false, true]) {
+    const { artist, album, tracks, jobFor } = await createAlbum({ trackCount: 1, filesFor: [0] });
+    const jobId = requireFixture(jobFor(0));
+    downloadTracker.setDone(jobId, requireFixture(tracks[0]).filePath!, album.title);
+    const playlist = savePlaylistOf(artist.name, [
+      { trackName: requireFixture(tracks[0]).title, canonicalJobId: jobId },
+    ]);
+    assert.equal((await removeArtist(artist, deleteFiles)).statusCode, 200);
+    assert.deepEqual(savedJobIds(playlist.id), deleteFiles ? [] : [jobId]);
+  }
+});
+
+test("clearing completed downloads keeps the ones saved playlists play", async () => {
+  const { artist, album, tracks, jobFor } = await createAlbum();
+  const jobIds = [0, 1].map((index) => requireFixture(jobFor(index)));
+  for (const [index, jobId] of jobIds.entries())
+    downloadTracker.setDone(jobId, requireFixture(tracks[index]).filePath!, album.title);
+  savePlaylistOf(artist.name, [
+    { trackName: requireFixture(tracks[0]).title, canonicalJobId: jobIds[0]! },
+  ]);
+
+  const response = await app.request("/playlists/jobs/completed", { method: "DELETE" });
+
+  assert.deepEqual(await response.json(), { success: true, cleared: 1 });
+  assert.ok(downloadTracker.getJob(jobIds[0]));
+  assert.equal(downloadTracker.getJob(jobIds[1]), null);
+});

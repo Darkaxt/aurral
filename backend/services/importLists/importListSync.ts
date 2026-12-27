@@ -119,9 +119,13 @@ export async function syncStaticPlaylistImportHere({
       lastSyncError: null,
       lastSyncTrackCount: tracks.length,
     };
+    // minipc fork: an entry the source still lists but Aurral can't read may be any of the
+    // tracks that seem to be gone, so those stay until the whole list can be read again.
+    const unreadableCount = Number(stats.unavailable || 0) + Number(stats.incomplete || 0);
     const result = await updateStaticPlaylist({
       playlistId: playlist.id,
       tracks,
+      keepMissingTracks: !list.generated && unreadableCount > 0,
       hasTracksUpdate: true,
       hasImportSourceUpdate: true,
       importSource: syncImportSource,

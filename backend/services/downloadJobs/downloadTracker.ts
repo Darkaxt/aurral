@@ -2317,9 +2317,10 @@ export class DownloadTracker {
     return toDelete.length;
   }
 
-  clearCompleted() {
+  clearCompleted(keptJobIds: ReadonlySet<string> = new Set()) {
     return this._deleteJobsWhere(
       (job) =>
+        !keptJobIds.has(job.id) &&
         (job.status === "done" || job.status === "failed") &&
         !(job.status === "done" && this.findActiveUpgradeJob(job)),
     );
