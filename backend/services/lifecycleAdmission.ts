@@ -315,38 +315,51 @@ export async function releaseGoneTorrentReservations(present: (tag: string) => P
 
 // minipc fork: a job that failed or was cancelled while the client did not
 // answer leaves its torrent there, which keeps a slot although nothing waits
-// for it. Returns the tags of those torrents.
-function endedTorrents(db: Db, phase: string, statusOf: (id: string) => string | undefined) {
+// for it. That includes an add whose answer was lost, once the client shows it.
+function endedTorrents(db: Db, isWanted: (request: Partial<TorrentRequest>) => boolean) {
   const rows = db
-    .prepare("SELECT identity,external_ids FROM reservations WHERE phase=?")
-    .all(phase) as Row[];
-  return rows.flatMap((row) => {
-    const request = parse<{ request?: Partial<TorrentRequest> }>(row.external_ids, {}).request;
-    if (request?.source !== "qbittorrent" || !request.tag) return [];
-    const ids = request.owner?.jobIds || (request.owner?.jobId ? [request.owner.jobId] : []);
-    const ended = ids.every((id) => ["failed", "cancelled", undefined].includes(statusOf(id)));
-    return ids.length && ended ? [{ identity: row.identity, tag: request.tag }] : [];
+    .prepare(
+      "SELECT identity,phase,external_ids FROM reservations WHERE phase IN ('active','dispatching')",
+    )
+    .all() as Row[];
+  return rows.flatMap(({ identity, phase, external_ids }) => {
+    const request = parse<{ request?: Partial<TorrentRequest> }>(external_ids, {}).request;
+    if (request?.source !== "qbittorrent" || !request.tag || isWanted(request)) return [];
+    return [{ identity, lost: phase === "dispatching", tag: request.tag }];
   });
 }
-// An add whose answer was lost stays 'dispatching'. Once its job has ended and
-// the client shows its tag, it did arrive and counts like any other. While the
-// job still waits it stays as it is, which keeps the job from adding another.
-export async function abandonedTorrentsInDatabase(
+// Discards those torrents. A lost add stays 'dispatching' until the client
+// confirms that its torrent is gone: that phase is what keeps a retried job
+// from adding a second one. One that never showed up may still arrive and stays.
+export async function discardAbandonedTorrentsInDatabase(
   db: Db,
   statusOf: (id: string) => string | undefined,
+  isUsed: (tag: string) => boolean,
   present: (tag: string) => Promise<boolean>,
+  discard: (tag: string) => Promise<void>,
 ) {
-  const lost = () => endedTorrents(db, "dispatching", statusOf);
-  for (const { identity, tag } of lost())
-    // Asked again after the wait: a retry may have put the job back in the queue meanwhile.
-    if ((await present(tag)) && lost().some((row) => row.identity === identity))
+  const abandoned = () =>
+    endedTorrents(db, ({ tag, owner: owned }) => {
+      const ids = owned?.jobIds || (owned?.jobId ? [owned.jobId] : []);
+      const ended = ids.every((id) => ["failed", "cancelled", undefined].includes(statusOf(id)));
+      return !ids.length || !ended || isUsed(String(tag));
+    });
+  for (const { identity, lost, tag } of abandoned()) {
+    if (lost && !(await present(tag))) continue;
+    // A job may have been retried since the list was made, and keeps its torrent then.
+    if (!abandoned().some((row) => row.identity === identity)) continue;
+    await discard(tag);
+    if (lost && !(await present(tag)))
       db.prepare(
-        "UPDATE reservations SET phase='active' WHERE identity=? AND phase='dispatching'",
+        "UPDATE reservations SET phase='released' WHERE identity=? AND phase='dispatching'",
       ).run(identity);
-  return endedTorrents(db, "active", statusOf).map(({ tag }) => tag);
+  }
 }
-export async function abandonedLifecycleTorrents(present: (tag: string) => Promise<boolean>) {
-  if (!isLifecycleEnabled() || !process.env.AURRAL_LIFECYCLE_STATE) return [];
+export async function discardAbandonedLifecycleTorrents(
+  present: (tag: string) => Promise<boolean>,
+  discard: (tag: string) => Promise<void>,
+) {
+  if (!isLifecycleEnabled() || !process.env.AURRAL_LIFECYCLE_STATE) return;
   const { db } = openState();
   try {
     const { db: native } = await import("../config/db-sqlite.ts");
@@ -356,8 +369,13 @@ export async function abandonedLifecycleTorrents(present: (tag: string) => Promi
     const used = native.prepare<[string], { id: string }>(
       "SELECT id FROM download_jobs WHERE download_client_id=? AND status IN ('pending','downloading','blocked')",
     );
-    const tags = await abandonedTorrentsInDatabase(db, (id) => status.get(id)?.status, present);
-    return tags.filter((tag) => !used.get(tag));
+    await discardAbandonedTorrentsInDatabase(
+      db,
+      (id) => status.get(id)?.status,
+      (tag) => Boolean(used.get(tag)),
+      present,
+      discard,
+    );
   } finally {
     db.close();
   }

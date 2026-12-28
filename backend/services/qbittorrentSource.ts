@@ -30,7 +30,7 @@ import {
   isLifecycleEnabled,
   LIFECYCLE_SOURCE_REJECTED,
   lifecycleTorrent,
-  abandonedLifecycleTorrents,
+  discardAbandonedLifecycleTorrents,
   releaseGoneTorrentReservations,
 } from "./lifecycleAdmission.ts";
 
@@ -432,7 +432,7 @@ export async function removeSeededTorrents() {
     await qbittorrentClient.deleteTorrents([...hashes], tag);
   }
   const present = async (tag: string) => (await qbittorrentClient.carriedTags()).has(tag);
-  for (const tag of await abandonedLifecycleTorrents(present)) await qbittorrentSource.discard(tag);
+  await discardAbandonedLifecycleTorrents(present, (tag) => qbittorrentSource.discard(tag));
   await releaseGoneTorrentReservations(present);
   await deleteDownloadTags([...trackedTags]);
   await removeOrphanedDownloadTags();

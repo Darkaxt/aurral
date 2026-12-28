@@ -478,33 +478,162 @@ test("a torrent counts as abandoned only when every job that wanted it ended wit
   ledger
     .prepare("INSERT INTO reservations VALUES('slskd-key',10,'active',?,0)")
     .run(JSON.stringify({ request: request("failed") }));
-  const abandoned = (present: (tag: string) => Promise<boolean>) =>
-    admission.abandonedTorrentsInDatabase(ledger, (id) => statuses[id], present);
-  const ended = ["aurral-failed", "aurral-cancelled", "aurral-deleted"];
-  assert.deepEqual(await abandoned(async () => false), ended);
+  const discarded: string[] = [];
+  const cleanUp = (present: (tag: string) => Promise<boolean>, isUsed = (_tag: string) => false) =>
+    admission.discardAbandonedTorrentsInDatabase(
+      ledger,
+      (id) => statuses[id],
+      isUsed,
+      present,
+      async (tag) => void discarded.push(tag),
+    );
+  await cleanUp(async () => true);
+  assert.deepEqual(discarded, ["aurral-failed", "aurral-cancelled", "aurral-deleted"]);
+  await cleanUp(
+    async () => true,
+    (tag) => tag !== "aurral-deleted",
+  );
+  assert.deepEqual(discarded.slice(3), ["aurral-deleted"]);
+  // An active one is released by releaseGoneTorrentsInDatabase().
+  assert.equal(
+    reservations(ledger).every((row) => row.phase === "active"),
+    true,
+  );
+});
 
-  // An add whose answer was lost counts once its job has ended and the client shows its tag.
-  ledger.exec("UPDATE reservations SET phase='dispatching'");
-  const waiting = () =>
-    ledger.prepare("SELECT count(*) FROM reservations WHERE phase='dispatching'").pluck().get();
-  const all = waiting();
+test("a lost torrent add keeps its job from adding another until the client confirms that it is gone", async () => {
+  process.env.AURRAL_LIFECYCLE_ENABLED = "true";
+  const ledger = lifecycleState();
+  const statuses: Record<string, string> = { a: "cancelled", b: "failed", never: "failed" };
+  const roomy = { ...config, max_inflight_acquisitions: 9 };
+  const client = new Set(["aurral-a", "aurral-b"]);
+  for (const job of Object.keys(statuses))
+    await assert.rejects(
+      underOwner(job, () =>
+        admission.admitTorrent(
+          ledger,
+          roomy,
+          () => observed,
+          10,
+          `aurral-${job}`,
+          async () => {
+            throw new Error("socket hang up");
+          },
+        ),
+      ),
+      /not confirmed/,
+    );
+  const addAgain = async (tag: string) => {
+    let submitted = false;
+    const added = underOwner("a", () =>
+      admission.admitTorrent(
+        ledger,
+        roomy,
+        () => observed,
+        10,
+        tag,
+        async () => (submitted = true),
+      ),
+    );
+    return added.then(
+      () => submitted,
+      (error: Error) => {
+        assert.match(error.message, /no duplicate add/);
+        return submitted;
+      },
+    );
+  };
+  const cleanUp = (
+    present: (tag: string) => Promise<boolean>,
+    discard = async (tag: string) => void client.delete(tag),
+  ) =>
+    admission.discardAbandonedTorrentsInDatabase(
+      ledger,
+      (id) => statuses[id],
+      () => false,
+      present,
+      discard,
+    );
+  const phases = () => reservations(ledger).map((row) => row.phase);
+  const waiting = ["dispatching", "dispatching", "dispatching"];
+
+  // The client does not answer, or refuses the deletion.
   await assert.rejects(
-    abandoned(async () => {
+    cleanUp(async () => {
       throw new Error("connection refused");
     }),
   );
-  assert.deepEqual(await abandoned(async () => false), []);
-  assert.equal(waiting(), all);
-  // Retry puts a job back in the queue while the client is asked.
-  const retried = async (tag: string) => {
-    if (tag === "aurral-failed") statuses.failed = "pending";
-    return tag === "aurral-failed";
-  };
-  assert.deepEqual(await abandoned(retried), []);
-  assert.equal(waiting(), all);
-  statuses.failed = "failed";
-  assert.deepEqual(await abandoned(async (tag) => tag !== "aurral-deleted"), ended.slice(0, 2));
-  assert.equal(waiting(), Number(all) - 2);
+  await assert.rejects(
+    cleanUp(
+      async (tag) => client.has(tag),
+      async () => {
+        throw new Error("connection refused");
+      },
+    ),
+  );
+  assert.deepEqual(phases(), waiting);
+  assert.equal(await addAgain("aurral-a2"), false);
+
+  // The deletion was answered, but the torrent is still there.
+  await cleanUp(
+    async (tag) => client.has(tag),
+    async () => {},
+  );
+  assert.deepEqual(phases(), waiting);
+
+  // A is retried while the client is asked about it: it keeps its torrent and its guard.
+  await cleanUp(async (tag) => {
+    if (tag === "aurral-a") statuses.a = "pending";
+    return client.has(tag);
+  });
+  assert.deepEqual([...client], ["aurral-a"]);
+  assert.deepEqual(phases(), ["dispatching", "released", "dispatching"]);
+  assert.equal(await addAgain("aurral-a2"), false);
+
+  // Ended for good, it goes and the next add gets through; the one never seen may still arrive.
+  statuses.a = "cancelled";
+  await cleanUp(async (tag) => client.has(tag));
+  assert.equal(client.size, 0);
+  assert.deepEqual(phases(), ["released", "released", "dispatching"]);
+  assert.equal(await addAgain("aurral-a2"), true);
+});
+
+test("a job retried while another lost add is looked up keeps its torrent and its guard", async () => {
+  process.env.AURRAL_LIFECYCLE_ENABLED = "true";
+  const ledger = lifecycleState();
+  const statuses: Record<string, string> = { a: "cancelled", b: "failed" };
+  const insert = ledger.prepare("INSERT INTO reservations VALUES(?,10,'dispatching',?,0)");
+  for (const jobId of ["b", "a"])
+    insert.run(
+      jobId,
+      JSON.stringify({
+        request: { source: "qbittorrent", size: 10, tag: `aurral-${jobId}`, owner: { jobId } },
+      }),
+    );
+  const discarded: string[] = [];
+  await admission.discardAbandonedTorrentsInDatabase(
+    ledger,
+    (id) => statuses[id],
+    () => false,
+    async (tag) => {
+      if (tag === "aurral-b") statuses.a = "pending";
+      return !discarded.includes(tag);
+    },
+    async (tag) => void discarded.push(tag),
+  );
+  assert.deepEqual(discarded, ["aurral-b"]);
+  assert.deepEqual(
+    reservations(ledger).map((row) => row.phase),
+    ["released", "dispatching"],
+  );
+  const submit = vi.fn(async () => true);
+  await assert.rejects(
+    underOwner("a", () =>
+      admission.admitTorrent(ledger, config, () => observed, 10, "aurral-a2", submit),
+    ),
+    /no duplicate add/,
+  );
+  assert.equal(submit.mock.calls.length, 0);
 });
 
 test("an slskd answer that is no transfer list releases nothing", async () => {
