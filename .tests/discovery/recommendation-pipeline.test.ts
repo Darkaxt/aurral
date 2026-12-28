@@ -123,6 +123,35 @@ test("recommendation candidates aggregate across multiple seeds", () => {
   assert.ok(recommendation.reasonCodes.length > 0);
 });
 
+test("two seed artists of one name both count, in the score and after a merge", () => {
+  const first = "11111111-1111-1111-1111-111111111111";
+  const second = "22222222-2222-2222-2222-222222222222";
+  const suggested = (...mbids: (string | null)[]) => {
+    const accumulator = new Map();
+    for (const mbid of mbids)
+      addRecommendationCandidate(accumulator, {
+        candidate: {
+          mbid: "33333333-3333-3333-3333-333333333333",
+          name: "Candidate Artist",
+          match: 0.8,
+        },
+        seed: { mbid, artistName: "Nirvana", source: "library", weight: 1 },
+      });
+    return requireFixture(finalizeRecommendationAccumulator(accumulator, 10)[0]);
+  };
+  const both = suggested(first, second);
+  assert.equal(both.seedCount, 2);
+  assert.ok(both.confidence > suggested(first, first).confidence);
+  assert.deepEqual(both.sourceArtists, ["Nirvana"]);
+  assert.equal(both.sourceArtist, "Nirvana");
+  assert.equal(suggested(first, null).seedCount, 1);
+
+  const merged = requireFixture(
+    mergeResolvedRecommendations([suggested(first), suggested(second), suggested(null)])[0],
+  );
+  assert.deepEqual(merged.supportingSeeds?.map((seed) => seed.mbid).sort(), [first, second]);
+});
+
 test("mergeResolvedRecommendations collapses name and mbid variants of the same artist, but not a namesake with another MBID", () => {
   const merged = mergeResolvedRecommendations([
     {

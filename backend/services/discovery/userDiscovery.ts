@@ -254,7 +254,7 @@ export async function exploreRelatedArtists(
           match: similarScoreToMatch(related.score),
           discoveryDepth: 2,
         },
-        seed: { artistName: artist.name, source: "similar", weight: 0.6 },
+        seed: { mbid: artist.id, artistName: artist.name, source: "similar", weight: 0.6 },
         sourceTags: related.genres ?? [],
         profileTagWeights,
       });

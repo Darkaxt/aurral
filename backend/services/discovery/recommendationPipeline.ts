@@ -31,6 +31,7 @@ export interface DiscoverySeed {
 }
 
 export interface RecommendationSeed {
+  mbid?: string | null;
   artistName: string;
   source?: string;
   weight?: number;
@@ -52,6 +53,7 @@ export interface RecommendationCandidate {
 }
 
 export type SupportingSeed = {
+  mbid?: string | null;
   artistName: string;
   source: string;
   weight: number;
@@ -98,7 +100,13 @@ export const discoveryRecommendationSchema = v.looseObject({
   matchedTags: strings,
   supportingSeeds: lenient(
     listOf(
-      v.looseObject({ artistName: text, source: text, weight: count, profileBucket: nullableText }),
+      v.looseObject({
+        mbid: nullableText,
+        artistName: text,
+        source: text,
+        weight: count,
+        profileBucket: nullableText,
+      }),
     ),
   ),
   seedCount: count,
@@ -605,7 +613,28 @@ const scoreCandidateContribution = (
 
 type CandidateContribution = ReturnType<typeof scoreCandidateContribution>;
 
+// minipc fork: two artists of one name are two seeds; the name counts only without an MBID.
+const seedKey = (seed: Partial<SupportingSeed>) =>
+  normalizeMbid(seed.mbid) || normalizeText(seed.artistName);
+
+const uniqueSupportingSeeds = <Seed extends Partial<SupportingSeed>>(seeds: Iterable<Seed>) => {
+  const named = [...seeds].filter((seed) => seed.artistName);
+  const identified = new Set(
+    named.filter((seed) => normalizeMbid(seed.mbid)).map((seed) => normalizeText(seed.artistName)),
+  );
+  return [
+    ...new Map(
+      named
+        .filter(
+          (seed) => normalizeMbid(seed.mbid) || !identified.has(normalizeText(seed.artistName)),
+        )
+        .map((seed) => [seedKey(seed), seed]),
+    ).values(),
+  ];
+};
+
 const buildSupportingSeed = (seed: RecommendationSeed, seedWeight: number): SupportingSeed => ({
+  mbid: normalizeMbid(seed.mbid),
   artistName: seed.artistName,
   source: seed.source || "library",
   weight: seedWeight,
@@ -627,7 +656,7 @@ const mergeCandidateIntoExisting = (
   existing.bestMatch = Math.max(existing.bestMatch, scored.matchScore);
   existing.tagOverlapCount += scored.matchedTags.length;
   existing.seedWeights.push(scored.seedWeight);
-  existing.supportingSeeds.set(seed.artistName, buildSupportingSeed(seed, scored.seedWeight));
+  existing.supportingSeeds.set(seedKey(seed), buildSupportingSeed(seed, scored.seedWeight));
   existing.sourceTypes.add(seedSource);
   for (const tag of scored.matchedTags) {
     existing.matchedTagWeights.set(
@@ -676,7 +705,7 @@ const createCandidateAccumulatorEntry = (
     matchedTagWeights,
     discoveryDepth: scored.discoveryDepth,
     sourceTypes: new Set([seed.source || "library"]),
-    supportingSeeds: new Map([[seed.artistName, buildSupportingSeed(seed, scored.seedWeight)]]),
+    supportingSeeds: new Map([[seedKey(seed), buildSupportingSeed(seed, scored.seedWeight)]]),
   };
 };
 
@@ -735,7 +764,9 @@ const finalizeRecommendationEntry = (
   entry: RecommendationAccumulatorEntry,
   discoveryMode = "balanced",
 ) => {
-  const supportCount = entry.supportingSeeds.size;
+  const supportingSeeds = uniqueSupportingSeeds(entry.supportingSeeds.values());
+  const supportCount = supportingSeeds.length;
+  const sourceArtists = [...new Set(supportingSeeds.map((seed) => seed.artistName))];
   const matchedTags = topKeysFromMap(entry.matchedTagWeights, 4);
   const averageSeedWeight =
     entry.seedWeights.length > 0
@@ -791,9 +822,7 @@ const finalizeRecommendationEntry = (
     image: entry.image || null,
     tags: [...entry.tags],
     matchedTags,
-    supportingSeeds: [...entry.supportingSeeds.values()]
-      .sort((left, right) => right.weight - left.weight)
-      .slice(0, 4),
+    supportingSeeds: supportingSeeds.sort((left, right) => right.weight - left.weight).slice(0, 4),
     seedCount: supportCount,
     score: Math.round(baseTotal),
     scoreTotal: Math.round(baseTotal),
@@ -803,8 +832,8 @@ const finalizeRecommendationEntry = (
     scoreNovelty: Math.round(scoreNovelty),
     scoreDiversityPenalty,
     scorePopularityPenalty: Math.round(scorePopularityPenalty),
-    sourceArtist: summarizeSourceArtists(entry.supportingSeeds.keys()),
-    sourceArtists: [...entry.supportingSeeds.keys()],
+    sourceArtist: summarizeSourceArtists(sourceArtists),
+    sourceArtists,
     sourceType: entry.sourceTypes.size === 1 ? [...entry.sourceTypes][0] : "blended",
     sourceTypes: [...entry.sourceTypes],
     sourceMix: [...entry.sourceTypes],
@@ -995,11 +1024,7 @@ const buildRerankPool = (
         ? computeRerankBaseScore(entry, DISCOVERY_MODE_MULTIPLIERS.deeper) - baseScore
         : 0,
       tags: [...new Set(normalizeTagList(entry.matchedTags))],
-      seeds: [
-        ...new Set(
-          entry.supportingSeeds.map((seed) => normalizeText(seed.artistName)).filter(Boolean),
-        ),
-      ],
+      seeds: [...new Set(entry.supportingSeeds.map(seedKey).filter(Boolean))],
     });
   }
   return pool.sort((left, right) => compareByStoredScore(left.entry, right.entry));
@@ -1380,13 +1405,10 @@ const mergeListFields = (
     existing.matchedTags,
     copyArray(recommendation.matchedTags),
   );
-  existing.supportingSeeds = [
-    ...new Map(
-      [...existing.supportingSeeds, ...copyArray(recommendation.supportingSeeds)]
-        .filter((seed) => seed.artistName)
-        .map((seed) => [normalizeText(seed.artistName), seed]),
-    ).values(),
-  ];
+  existing.supportingSeeds = uniqueSupportingSeeds([
+    ...existing.supportingSeeds,
+    ...copyArray(recommendation.supportingSeeds),
+  ]);
 };
 
 const mergeIntoExistingRecommendation = (
