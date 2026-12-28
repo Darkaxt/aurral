@@ -78,6 +78,7 @@ async function startFake() {
     duplicateStatus: null as 200 | 409 | null,
     started: [] as string[],
     deleted: [] as string[],
+    deletedUnder: [] as (string | null)[],
     tagList: [] as string[],
     offeredTags: [] as string[],
     deletedTags: [] as string[],
@@ -181,8 +182,10 @@ async function startFake() {
         return response.end();
       }
       if (url.pathname === "/api/v2/torrents/delete") {
-        const hashes = String(new URLSearchParams(payload.toString()).get("hashes"));
+        const form = new URLSearchParams(payload.toString());
+        const hashes = String(form.get("hashes"));
         fake.deleted.push(hashes);
+        fake.deletedUnder.push(form.get("tag"));
         const removed = new Set(hashes.split("|"));
         fake.torrents = fake.torrents.filter((torrent) => !removed.has(torrent.hash));
         return response.end();
@@ -760,7 +763,20 @@ test("a torrent that could not be deleted keeps its tag, so it can be found agai
 
   await qbittorrentSource.discard("aurral-partial");
   assert.deepEqual(fake.deleted, ["partial"]);
+  assert.deepEqual(fake.deletedUnder, ["aurral-partial"]);
   assert.deepEqual(fake.deletedTags, ["aurral-partial"]);
+});
+
+test("an incomplete torrent list takes no tag away", async () => {
+  fake.tagList = ["aurral-hidden"];
+  fake.torrents = [{ hash: null, tags: null } as unknown as Torrent];
+  await assert.rejects(qbittorrentSource.discard("aurral-hidden"), /incomplete/);
+  await removeSeededTorrents();
+  assert.deepEqual(fake.deletedTags, []);
+
+  fake.torrents = [];
+  await removeSeededTorrents();
+  assert.deepEqual(fake.deletedTags, ["aurral-hidden"]);
 });
 
 test("cleanup removes the torrent a cancelled job left behind and frees its lifecycle slot", async () => {
@@ -771,13 +787,15 @@ test("cleanup removes the torrent a cancelled job left behind and frees its life
   ledger.exec(`CREATE TABLE reservations(identity TEXT PRIMARY KEY, bytes INTEGER, phase TEXT, external_ids TEXT, created REAL);
     CREATE TABLE policy_state(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE evictions(mbid TEXT PRIMARY KEY);`);
   const torrent = { name: "", save_path: "", files: [], progress: 0.2, state: "downloading" };
-  const jobs = ["Left behind", "Still wanted"].map((trackName) =>
+  const jobs = ["Left behind", "Still wanted", "Answer lost"].map((trackName) =>
     createTrackedJob(downloadTracker, { artistName: "Artist", trackName }, "library"),
   );
   downloadTracker.setCancelled(jobs[0]!);
+  downloadTracker.setCancelled(jobs[2]!);
   fake.torrents = jobs.map((id, index) => {
-    ledger.prepare("INSERT INTO reservations VALUES(?,10,'active',?,0)").run(
+    ledger.prepare("INSERT INTO reservations VALUES(?,10,?,?,0)").run(
       id,
+      index === 2 ? "dispatching" : "active",
       JSON.stringify({
         request: { source: "qbittorrent", size: 10, tag: `aurral-${index}`, owner: { jobId: id } },
       }),
@@ -789,10 +807,11 @@ test("cleanup removes the torrent a cancelled job left behind and frees its life
   vi.stubEnv("AURRAL_LIFECYCLE_STATE", ledgerFile);
   try {
     await removeSeededTorrents();
-    assert.deepEqual(fake.deleted, ["hash-0"]);
+    assert.deepEqual(fake.deleted, ["hash-0", "hash-2"]);
+    assert.deepEqual(fake.deletedUnder, ["aurral-0", "aurral-2"]);
     assert.deepEqual(
       ledger.prepare("SELECT phase FROM reservations ORDER BY rowid").pluck().all(),
-      ["released", "active"],
+      ["released", "active", "released"],
     );
   } finally {
     vi.unstubAllEnvs();
@@ -814,7 +833,8 @@ test("cleanup removes imported and rejected torrents once qBittorrent stops seed
 
   await removeSeededTorrents();
 
-  assert.deepEqual(fake.deleted, ["stopped|paused|rejected"]);
+  assert.deepEqual(fake.deleted, ["stopped|paused", "rejected"]);
+  assert.deepEqual(fake.deletedUnder, ["aurral-imported", "aurral-rejected"]);
   assert.deepEqual(fake.deletedTags, ["aurral-1", "aurral-2", "aurral-5"]);
 });
 

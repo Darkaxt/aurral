@@ -316,19 +316,34 @@ export async function releaseGoneTorrentReservations(present: (tag: string) => P
 // minipc fork: a job that failed or was cancelled while the client did not
 // answer leaves its torrent there, which keeps a slot although nothing waits
 // for it. Returns the tags of those torrents.
-export function abandonedTorrentsInDatabase(db: Db, statusOf: (id: string) => string | undefined) {
+function endedTorrents(db: Db, phase: string, statusOf: (id: string) => string | undefined) {
   const rows = db
-    .prepare("SELECT external_ids FROM reservations WHERE phase='active'")
-    .all() as Row[];
+    .prepare("SELECT identity,external_ids FROM reservations WHERE phase=?")
+    .all(phase) as Row[];
   return rows.flatMap((row) => {
     const request = parse<{ request?: Partial<TorrentRequest> }>(row.external_ids, {}).request;
     if (request?.source !== "qbittorrent" || !request.tag) return [];
     const ids = request.owner?.jobIds || (request.owner?.jobId ? [request.owner.jobId] : []);
     const ended = ids.every((id) => ["failed", "cancelled", undefined].includes(statusOf(id)));
-    return ids.length && ended ? [request.tag] : [];
+    return ids.length && ended ? [{ identity: row.identity, tag: request.tag }] : [];
   });
 }
-export async function abandonedLifecycleTorrents() {
+// An add whose answer was lost stays 'dispatching'. Once its job has ended and
+// the client shows its tag, it did arrive and counts like any other. While the
+// job still waits it stays as it is, which keeps the job from adding another.
+export async function abandonedTorrentsInDatabase(
+  db: Db,
+  statusOf: (id: string) => string | undefined,
+  present: (tag: string) => Promise<boolean>,
+) {
+  for (const { identity, tag } of endedTorrents(db, "dispatching", statusOf))
+    if (await present(tag))
+      db.prepare(
+        "UPDATE reservations SET phase='active' WHERE identity=? AND phase='dispatching'",
+      ).run(identity);
+  return endedTorrents(db, "active", statusOf).map(({ tag }) => tag);
+}
+export async function abandonedLifecycleTorrents(present: (tag: string) => Promise<boolean>) {
   if (!isLifecycleEnabled() || !process.env.AURRAL_LIFECYCLE_STATE) return [];
   const { db } = openState();
   try {
@@ -339,9 +354,8 @@ export async function abandonedLifecycleTorrents() {
     const used = native.prepare<[string], { id: string }>(
       "SELECT id FROM download_jobs WHERE download_client_id=? AND status IN ('pending','downloading','blocked')",
     );
-    return abandonedTorrentsInDatabase(db, (id) => status.get(id)?.status).filter(
-      (tag) => !used.get(tag),
-    );
+    const tags = await abandonedTorrentsInDatabase(db, (id) => status.get(id)?.status, present);
+    return tags.filter((tag) => !used.get(tag));
   } finally {
     db.close();
   }
@@ -421,16 +435,25 @@ function transferRows(value: unknown): Transfer[] {
   // whose transfers still run.
   if (!Array.isArray(value)) throw new LifecycleHold("slskd did not answer with a transfer list");
   const rows: Transfer[] = [];
+  // The same goes for a list with a member that cannot be told: it may be the one asked for.
+  const incomplete = () => new LifecycleHold("slskd's transfer list is incomplete");
   function visit(item: unknown, user: unknown = null) {
     if (Array.isArray(item)) {
       for (const child of item) visit(child, user);
       return;
     }
-    if (!item || typeof item !== "object") return;
+    if (!item || typeof item !== "object") throw incomplete();
     const record = item as Transfer;
     user = record.username || user;
-    if (record.id && record.filename) rows.push({ ...record, username: user });
-    for (const child of Object.values(record)) if (typeof child === "object") visit(child, user);
+    if ("id" in record || "filename" in record || "state" in record) {
+      if (!record.id || !record.filename || !user) throw incomplete();
+      rows.push({ ...record, username: user });
+      return;
+    }
+    // slskd lists users with their directories, and those with their files.
+    const lists = Object.values(record).filter(Array.isArray);
+    if (!lists.length) throw incomplete();
+    for (const list of lists) visit(list, user);
   }
   visit(value);
   return rows;

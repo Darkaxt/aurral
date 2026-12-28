@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import path from "node:path";
-import { writeFile } from "node:fs/promises";
+import fs from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import Database from "better-sqlite3";
-import { afterAll, afterEach, beforeEach, test } from "vite-plus/test";
+import { afterAll, afterEach, beforeEach, test, vi } from "vite-plus/test";
 import {
   cleanupIsolatedState,
   createMockHttpServer,
@@ -11,15 +12,23 @@ import {
 } from "../helpers/backendTestHarness.ts";
 import { createTrackedJob } from "../download/fixtures.ts";
 
-const [state, { db }, admission, { SlskdClient }, { downloadTracker }, pipeline] =
-  await setupIsolatedBackend(
-    "lifecycle-admission",
-    () => import("../../backend/config/db-sqlite.ts"),
-    () => import("../../backend/services/lifecycleAdmission.ts"),
-    () => import("../../backend/services/slskdClient.ts"),
-    () => import("../../backend/services/downloadJobs/downloadTracker.ts"),
-    () => import("../../backend/services/downloadPipeline.ts"),
-  );
+const [
+  state,
+  { db },
+  admission,
+  { SlskdClient },
+  { downloadTracker },
+  pipeline,
+  { resolveDownloadRoot },
+] = await setupIsolatedBackend(
+  "lifecycle-admission",
+  () => import("../../backend/config/db-sqlite.ts"),
+  () => import("../../backend/services/lifecycleAdmission.ts"),
+  () => import("../../backend/services/slskdClient.ts"),
+  () => import("../../backend/services/downloadJobs/downloadTracker.ts"),
+  () => import("../../backend/services/downloadPipeline.ts"),
+  () => import("../../backend/services/downloadPaths.ts"),
+);
 
 const LIFECYCLE_ENV = [
   "AURRAL_LIFECYCLE_ENABLED",
@@ -337,6 +346,51 @@ test("a torrent reserves its size under its owner and is active once added", asy
   assert.equal("username" in request || "files" in request, false);
 });
 
+test("a Soulseek batch reserves whole bytes, as the lifecycle takes no others", async () => {
+  const ledger = await enableWithStateFile();
+  await writeFile(process.env.AURRAL_LIFECYCLE_CONFIG!, JSON.stringify(torrentConfig));
+  const root = resolveDownloadRoot();
+  await mkdir(root, { recursive: true });
+  const observedAt = Date.now() / 1000;
+  const save = ledger.prepare("INSERT INTO policy_state VALUES(?,?)");
+  const health = {
+    uuid: "uuid",
+    smart_passed: true,
+    boot_id: "boot",
+    device: fs.statSync(root).dev,
+  };
+  save.run("health", JSON.stringify({ ...health, checked_at: observedAt }));
+  save.run(
+    "external_work",
+    JSON.stringify({ checked_at: observedAt, complete: true, bytes_remaining: 0 }),
+  );
+  const read = fs.readFileSync;
+  vi.spyOn(fs, "readFileSync").mockImplementation(((file: string, ...rest: [never]) => {
+    if (file === "/proc/sys/kernel/random/boot_id") return "boot\n";
+    if (file === "/proc/self/mountinfo") return `1 1 8:1 / ${root} rw - ext4 disk rw`;
+    return read(file, ...rest);
+  }) as typeof fs.readFileSync);
+  vi.spyOn(fs, "statfsSync").mockReturnValue({ type: 0xef53, bavail: 1e6, bsize: 1 } as never);
+  try {
+    const enqueued = { transfers: [{ id: "t1", filename: "a.flac" }] };
+    await underOwner("odd", () =>
+      admission.lifecycleBatch(
+        "peer",
+        [{ filename: "a.flac", size: 1001 }],
+        async () => enqueued,
+        async () => [],
+      ),
+    );
+    assert.deepEqual(
+      reservations(ledger).map(({ bytes, phase }) => [bytes, phase]),
+      [[1502, "active"]],
+    );
+  } finally {
+    vi.restoreAllMocks();
+    ledger.close();
+  }
+});
+
 test("a refused torrent add releases its reservation", async () => {
   process.env.AURRAL_LIFECYCLE_ENABLED = "true";
   const ledger = lifecycleState();
@@ -424,10 +478,25 @@ test("a torrent counts as abandoned only when every job that wanted it ended wit
   ledger
     .prepare("INSERT INTO reservations VALUES('slskd-key',10,'active',?,0)")
     .run(JSON.stringify({ request: request("failed") }));
-  assert.deepEqual(
-    admission.abandonedTorrentsInDatabase(ledger, (id) => statuses[id]),
-    ["aurral-failed", "aurral-cancelled", "aurral-deleted"],
+  const abandoned = (present: (tag: string) => Promise<boolean>) =>
+    admission.abandonedTorrentsInDatabase(ledger, (id) => statuses[id], present);
+  const ended = ["aurral-failed", "aurral-cancelled", "aurral-deleted"];
+  assert.deepEqual(await abandoned(async () => false), ended);
+
+  // An add whose answer was lost counts once its job has ended and the client shows its tag.
+  ledger.exec("UPDATE reservations SET phase='dispatching'");
+  const waiting = () =>
+    ledger.prepare("SELECT count(*) FROM reservations WHERE phase='dispatching'").pluck().get();
+  const all = waiting();
+  await assert.rejects(
+    abandoned(async () => {
+      throw new Error("connection refused");
+    }),
   );
+  assert.deepEqual(await abandoned(async () => false), []);
+  assert.equal(waiting(), all);
+  assert.deepEqual(await abandoned(async (tag) => tag !== "aurral-deleted"), ended.slice(0, 2));
+  assert.equal(waiting(), Number(all) - 2);
 });
 
 test("an slskd answer that is no transfer list releases nothing", async () => {
@@ -446,6 +515,45 @@ test("an slskd answer that is no transfer list releases nothing", async () => {
       /transfer list/,
     );
   assert.equal(reservations(ledger)[0]?.phase, "active");
+});
+
+test("an incomplete slskd list releases nothing, not even a stale dispatch, and an empty one does", async () => {
+  process.env.AURRAL_LIFECYCLE_ENABLED = "true";
+  const ledger = lifecycleState();
+  const insert = ledger.prepare("INSERT INTO reservations VALUES(?,10,?,?,0)");
+  insert.run(
+    "live",
+    "active",
+    JSON.stringify({
+      request: request("s1"),
+      response: { username: "peer", transfers: [{ id: "t1", filename: "a.flac" }] },
+    }),
+  );
+  insert.run("lost", "dispatching", JSON.stringify({ request: request("s2") }));
+  const whole = { id: "t9", filename: "z.flac", state: "InProgress" };
+  const peer = (...files: unknown[]) => [{ username: "peer", directories: [{ files }] }];
+  for (const answer of [
+    peer({ id: "t1", state: "InProgress" }),
+    peer(whole, { filename: "a.flac", state: "InProgress" }),
+    peer(whole, null),
+    peer(whole, {}),
+    [{ username: "peer" }],
+    [{ directories: [{ files: [whole] }] }],
+  ]) {
+    await assert.rejects(
+      admission.releaseGoneTransfersInDatabase(ledger, async () => answer),
+      /incomplete/,
+    );
+    assert.deepEqual(
+      reservations(ledger).map((row) => row.phase),
+      ["active", "dispatching"],
+    );
+  }
+  await admission.releaseGoneTransfersInDatabase(ledger, async () => []);
+  assert.deepEqual(
+    reservations(ledger).map((row) => row.phase),
+    ["released", "released"],
+  );
 });
 
 test("an slskd reservation is released once slskd lists none of its transfers", async () => {

@@ -26,6 +26,8 @@ function getSettings(config: QbittorrentConfig) {
 
 type Settings = ReturnType<typeof getSettings>;
 
+const carriedTagsSchema = v.array(v.looseObject({ tags: v.string() }));
+
 const torrentSchema = v.looseObject({
   hash: v.string(),
   name: v.optional(v.string(), ""),
@@ -309,6 +311,15 @@ export class QbittorrentClient {
     );
   }
 
+  // minipc fork: the tags in use, to tell that a torrent is gone. torrents() skips an entry it
+  // can't read, which would look the same.
+  async carriedTags() {
+    const response = await this._request("/api/v2/torrents/info");
+    const list = v.safeParse(carriedTagsSchema, response.data);
+    if (!list.success) throw new Error("qBittorrent's torrent list is incomplete");
+    return new Set(list.output.flatMap(({ tags }) => tags.split(",").map((tag) => tag.trim())));
+  }
+
   async tags() {
     const endpoint = "/api/v2/torrents/tags";
     const response = await this._request(endpoint);
@@ -360,11 +371,13 @@ export class QbittorrentClient {
     });
   }
 
-  async deleteTorrents(hashes: string[]) {
+  // minipc fork: another process may have added the same torrent again since it was listed.
+  // torbox-qb deletes only what still carries `tag`; qBittorrent ignores the field.
+  async deleteTorrents(hashes: string[], tag: string) {
     if (hashes.length === 0) return;
     await this._request("/api/v2/torrents/delete", {
       method: "POST",
-      body: new URLSearchParams({ hashes: hashes.join("|"), deleteFiles: "true" }),
+      body: new URLSearchParams({ hashes: hashes.join("|"), deleteFiles: "true", tag }),
     });
   }
 }

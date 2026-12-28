@@ -374,6 +374,8 @@ export const qbittorrentSource = {
   async discard(id) {
     try {
       const torrents = await qbittorrentClient.torrentsTagged(id);
+      // minipc fork: throws unless "none" is certain, as the tag goes below.
+      if (torrents.length === 0) await qbittorrentClient.carriedTags();
       for (const torrent of torrents.filter(keepOnDiscard)) {
         await qbittorrentClient.addTag(torrent.hash, REJECTED_TAG);
         if (torrent.progress < 1) {
@@ -387,6 +389,7 @@ export const qbittorrentSource = {
       }
       await qbittorrentClient.deleteTorrents(
         torrents.filter((torrent) => !keepOnDiscard(torrent)).map((torrent) => torrent.hash),
+        id,
       );
       // minipc fork: only now. Without its tag nothing finds a torrent that
       // could not be deleted again.
@@ -406,8 +409,7 @@ async function removeOrphanedDownloadTags() {
     // Read the tags first: a download added during the cleanup appears in the
     // torrent list and keeps its tag until the next run at worst.
     const tags = await qbittorrentClient.tags();
-    const torrents = await qbittorrentClient.torrents();
-    const carried = new Set(torrents.flatMap((torrent) => tagList(torrent.tags)));
+    const carried = await qbittorrentClient.carriedTags();
     await deleteDownloadTags(tags.filter((tag) => isDownloadTag(tag) && !carried.has(tag)));
   } catch (error) {
     logger.warn("qbittorrent", "Could not clean up qBittorrent download tags", {
@@ -418,19 +420,19 @@ async function removeOrphanedDownloadTags() {
 
 export async function removeSeededTorrents() {
   if (!qbittorrentClient.isConfigured()) return;
-  const hashes = new Set<string>();
   const trackedTags = new Set<string>();
-  for (const tag of [IMPORTED_TAG, REJECTED_TAG])
+  for (const tag of [IMPORTED_TAG, REJECTED_TAG]) {
+    const hashes = new Set<string>();
     for (const torrent of await qbittorrentClient.torrentsTagged(tag))
       if (torrent.progress >= 1 && STOPPED_STATES.has(torrent.state)) {
         hashes.add(torrent.hash);
         for (const downloadTag of downloadTags(torrent.tags)) trackedTags.add(downloadTag);
       }
-  await qbittorrentClient.deleteTorrents([...hashes]);
-  for (const tag of await abandonedLifecycleTorrents()) await qbittorrentSource.discard(tag);
-  await releaseGoneTorrentReservations(
-    async (tag) => (await qbittorrentClient.torrentsTagged(tag)).length > 0,
-  );
+    await qbittorrentClient.deleteTorrents([...hashes], tag);
+  }
+  const present = async (tag: string) => (await qbittorrentClient.carriedTags()).has(tag);
+  for (const tag of await abandonedLifecycleTorrents(present)) await qbittorrentSource.discard(tag);
+  await releaseGoneTorrentReservations(present);
   await deleteDownloadTags([...trackedTags]);
   await removeOrphanedDownloadTags();
 }
