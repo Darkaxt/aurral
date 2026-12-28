@@ -625,8 +625,8 @@
   },
   "subsonic edit playlist": {
     "queries": {
-      "cold": 55,
-      "warm": 57
+      "cold": 63,
+      "warm": 70
     },
     "bytes": 23007,
     "scans": []
@@ -733,7 +733,7 @@
   },
   "native playlists": {
     "queries": {
-      "cold": 7,
+      "cold": 9,
       "warm": 7
     },
     "bytes": 2451,
