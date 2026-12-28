@@ -30,6 +30,7 @@ import {
   isLifecycleEnabled,
   LIFECYCLE_SOURCE_REJECTED,
   lifecycleTorrent,
+  abandonedLifecycleTorrents,
   releaseGoneTorrentReservations,
 } from "./lifecycleAdmission.ts";
 
@@ -387,9 +388,11 @@ export const qbittorrentSource = {
       await qbittorrentClient.deleteTorrents(
         torrents.filter((torrent) => !keepOnDiscard(torrent)).map((torrent) => torrent.hash),
       );
+      // minipc fork: only now. Without its tag nothing finds a torrent that
+      // could not be deleted again.
+      await deleteDownloadTags([id]);
     } finally {
       dropKeptFiles(id);
-      await deleteDownloadTags([id]);
     }
   },
 } satisfies DownloadSource;
@@ -424,6 +427,7 @@ export async function removeSeededTorrents() {
         for (const downloadTag of downloadTags(torrent.tags)) trackedTags.add(downloadTag);
       }
   await qbittorrentClient.deleteTorrents([...hashes]);
+  for (const tag of await abandonedLifecycleTorrents()) await qbittorrentSource.discard(tag);
   await releaseGoneTorrentReservations(
     async (tag) => (await qbittorrentClient.torrentsTagged(tag)).length > 0,
   );

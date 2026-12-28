@@ -181,6 +181,10 @@ export function reserveBatch(
     .immediate();
 }
 
+// The one hold that only a person can end. The others end by themselves and
+// affect every download alike, so only this one gives up its search slot.
+export const RETIRED_ALBUM_HOLD = "Album was deliberately retired; explicit restore is required";
+
 const holdPayload = <P>(payload: P, reason: string) => ({
   ...payload,
   delaySeconds: HOLD_SECONDS,
@@ -210,7 +214,7 @@ export async function withLifecycleJob<P extends LifecyclePayload, R>(
     db = opened.db;
     for (const mbid of [job?.albumMbid, job?.releaseMbid, payload.releaseMbid].filter(Boolean))
       if (db.prepare("SELECT 1 FROM evictions WHERE mbid=?").get(mbid))
-        throw new LifecycleHold("Album was deliberately retired; explicit restore is required");
+        throw new LifecycleHold(RETIRED_ALBUM_HOLD);
     if (payload.phase === "search") {
       const observed = metrics(db, opened.config);
       const reserved = reservedUsage(db).bytes;
@@ -309,6 +313,40 @@ export async function releaseGoneTorrentReservations(present: (tag: string) => P
   }
 }
 
+// minipc fork: a job that failed or was cancelled while the client did not
+// answer leaves its torrent there, which keeps a slot although nothing waits
+// for it. Returns the tags of those torrents.
+export function abandonedTorrentsInDatabase(db: Db, statusOf: (id: string) => string | undefined) {
+  const rows = db
+    .prepare("SELECT external_ids FROM reservations WHERE phase='active'")
+    .all() as Row[];
+  return rows.flatMap((row) => {
+    const request = parse<{ request?: Partial<TorrentRequest> }>(row.external_ids, {}).request;
+    if (request?.source !== "qbittorrent" || !request.tag) return [];
+    const ids = request.owner?.jobIds || (request.owner?.jobId ? [request.owner.jobId] : []);
+    const ended = ids.every((id) => ["failed", "cancelled", undefined].includes(statusOf(id)));
+    return ids.length && ended ? [request.tag] : [];
+  });
+}
+export async function abandonedLifecycleTorrents() {
+  if (!isLifecycleEnabled() || !process.env.AURRAL_LIFECYCLE_STATE) return [];
+  const { db } = openState();
+  try {
+    const { db: native } = await import("../config/db-sqlite.ts");
+    const status = native.prepare<[string], { status?: string }>(
+      "SELECT status FROM download_jobs WHERE id=?",
+    );
+    const used = native.prepare<[string], { id: string }>(
+      "SELECT id FROM download_jobs WHERE download_client_id=? AND status IN ('pending','downloading','blocked')",
+    );
+    return abandonedTorrentsInDatabase(db, (id) => status.get(id)?.status).filter(
+      (tag) => !used.get(tag),
+    );
+  } finally {
+    db.close();
+  }
+}
+
 // minipc fork: the slskd counterpart. A job that gives up on an slskd candidate
 // (slskd cancelled it and Aurral's cleanup removed the transfer) and moves on to
 // another source kept that reservation's slot until the whole job ended
@@ -379,6 +417,9 @@ export async function releaseGoneTransferReservations(observe: () => Promise<unk
 }
 
 function transferRows(value: unknown): Transfer[] {
+  // Anything but a list is no observation; read as empty, it would free slots
+  // whose transfers still run.
+  if (!Array.isArray(value)) throw new LifecycleHold("slskd did not answer with a transfer list");
   const rows: Transfer[] = [];
   function visit(item: unknown, user: unknown = null) {
     if (Array.isArray(item)) {
@@ -520,8 +561,9 @@ export async function lifecycleBatch<T>(
     )
       throw new LifecycleHold("Unknown transfer size; hold for metadata");
     await releaseCompletedLifecycleReservations();
-    const bytes =
-      files.reduce((total, file) => total + file.size, 0) * config.transfer_reservation_factor;
+    const bytes = Math.ceil(
+      files.reduce((total, file) => total + file.size, 0) * config.transfer_reservation_factor,
+    );
     if (!reserveBatch(db, key, bytes, metrics(db, config), config, request))
       throw new LifecycleHold("SSD reservation or concurrency budget is occupied");
     try {

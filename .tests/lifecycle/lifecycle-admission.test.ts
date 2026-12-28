@@ -400,6 +400,54 @@ test("a torrent reservation is released once the client no longer has the torren
   assert.deepEqual(phases(), ["released", "active", "active"]);
 });
 
+test("a torrent counts as abandoned only when every job that wanted it ended without it", async () => {
+  process.env.AURRAL_LIFECYCLE_ENABLED = "true";
+  const ledger = lifecycleState();
+  const statuses: Record<string, string> = {
+    failed: "failed",
+    cancelled: "cancelled",
+    running: "downloading",
+    review: "blocked",
+    done: "done",
+  };
+  for (const job of [...Object.keys(statuses), "deleted"])
+    await underOwner(job, () =>
+      admission.admitTorrent(
+        ledger,
+        { ...config, max_inflight_acquisitions: 9 },
+        () => observed,
+        10,
+        `aurral-${job}`,
+        async () => true,
+      ),
+    );
+  ledger
+    .prepare("INSERT INTO reservations VALUES('slskd-key',10,'active',?,0)")
+    .run(JSON.stringify({ request: request("failed") }));
+  assert.deepEqual(
+    admission.abandonedTorrentsInDatabase(ledger, (id) => statuses[id]),
+    ["aurral-failed", "aurral-cancelled", "aurral-deleted"],
+  );
+});
+
+test("an slskd answer that is no transfer list releases nothing", async () => {
+  process.env.AURRAL_LIFECYCLE_ENABLED = "true";
+  const ledger = lifecycleState();
+  const saved = {
+    request: request("s1"),
+    response: { username: "peer", transfers: [{ id: "t1", filename: "a.flac" }] },
+  };
+  ledger
+    .prepare("INSERT INTO reservations VALUES('live',10,'active',?,0)")
+    .run(JSON.stringify(saved));
+  for (const answer of [null, "", { message: "starting" }])
+    await assert.rejects(
+      admission.releaseGoneTransfersInDatabase(ledger, async () => answer),
+      /transfer list/,
+    );
+  assert.equal(reservations(ledger)[0]?.phase, "active");
+});
+
 test("an slskd reservation is released once slskd lists none of its transfers", async () => {
   process.env.AURRAL_LIFECYCLE_ENABLED = "true";
   const ledger = lifecycleState();

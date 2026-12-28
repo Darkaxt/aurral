@@ -4,6 +4,7 @@ import { buffer } from "node:stream/consumers";
 import fs, { access, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { afterAll, afterEach, beforeEach, test, vi, type TestContext } from "vite-plus/test";
 import { brainzmashGroup, serveGroups } from "../helpers/releaseFixture.ts";
 import {
@@ -736,6 +737,67 @@ test("a tag deletion failure doesn't fail a discard", async () => {
   await qbittorrentSource.discard("aurral-done");
 
   assert.equal(fake.torrents[0]?.tags, "aurral-done, aurral-rejected");
+});
+
+test("a torrent that could not be deleted keeps its tag, so it can be found again", async () => {
+  fake.torrents = [
+    {
+      hash: "partial",
+      name: "",
+      state: "downloading",
+      progress: 0.2,
+      tags: "aurral-partial",
+      save_path: "",
+      files: [],
+    },
+  ];
+  const deletion = vi
+    .spyOn(qbittorrentClient, "deleteTorrents")
+    .mockRejectedValueOnce(new Error("connection refused"));
+  await assert.rejects(qbittorrentSource.discard("aurral-partial"), /connection refused/);
+  deletion.mockRestore();
+  assert.deepEqual(fake.deletedTags, []);
+
+  await qbittorrentSource.discard("aurral-partial");
+  assert.deepEqual(fake.deleted, ["partial"]);
+  assert.deepEqual(fake.deletedTags, ["aurral-partial"]);
+});
+
+test("cleanup removes the torrent a cancelled job left behind and frees its lifecycle slot", async () => {
+  const config = path.join(state.baseDir, "lifecycle-config.json");
+  const ledgerFile = path.join(state.baseDir, "lifecycle.db");
+  await writeFile(config, "{}");
+  const ledger = new Database(ledgerFile);
+  ledger.exec(`CREATE TABLE reservations(identity TEXT PRIMARY KEY, bytes INTEGER, phase TEXT, external_ids TEXT, created REAL);
+    CREATE TABLE policy_state(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE evictions(mbid TEXT PRIMARY KEY);`);
+  const torrent = { name: "", save_path: "", files: [], progress: 0.2, state: "downloading" };
+  const jobs = ["Left behind", "Still wanted"].map((trackName) =>
+    createTrackedJob(downloadTracker, { artistName: "Artist", trackName }, "library"),
+  );
+  downloadTracker.setCancelled(jobs[0]!);
+  fake.torrents = jobs.map((id, index) => {
+    ledger.prepare("INSERT INTO reservations VALUES(?,10,'active',?,0)").run(
+      id,
+      JSON.stringify({
+        request: { source: "qbittorrent", size: 10, tag: `aurral-${index}`, owner: { jobId: id } },
+      }),
+    );
+    return { ...torrent, hash: `hash-${index}`, tags: `aurral-${index}` };
+  });
+  vi.stubEnv("AURRAL_LIFECYCLE_ENABLED", "true");
+  vi.stubEnv("AURRAL_LIFECYCLE_CONFIG", config);
+  vi.stubEnv("AURRAL_LIFECYCLE_STATE", ledgerFile);
+  try {
+    await removeSeededTorrents();
+    assert.deepEqual(fake.deleted, ["hash-0"]);
+    assert.deepEqual(
+      ledger.prepare("SELECT phase FROM reservations ORDER BY rowid").pluck().all(),
+      ["released", "active"],
+    );
+  } finally {
+    vi.unstubAllEnvs();
+    ledger.close();
+  }
 });
 
 test("cleanup removes imported and rejected torrents once qBittorrent stops seeding them", async () => {

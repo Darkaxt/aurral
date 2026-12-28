@@ -1283,6 +1283,35 @@ test("a worker starts no more searches than its concurrency allows", async () =>
   }
 });
 
+test("a search held for a retired album leaves its slot to other tracks", async () => {
+  const { RETIRED_ALBUM_HOLD } = await import("../../backend/services/lifecycleAdmission.ts");
+  const worker = new DownloadWorker(isolatedState.baseDir);
+  await worker.updateWorkerSettings({ concurrency: 1 });
+  const dispatched = vi.spyOn(worker, "processJob").mockImplementation(async () => {});
+  vi.spyOn(worker, "scheduleReuseLinkRepair").mockImplementation(() => {});
+  db.prepare("DELETE FROM jobs WHERE queue = 'download-pipeline'").run();
+  const held = { phase: "search", source: "slskd", jobId: "held" };
+  insertJob(db, "download-pipeline", { ...held, lifecycleHold: RETIRED_ALBUM_HOLD });
+  const jobId = createTrackedJob(
+    trackerModule.downloadTracker,
+    { artistName: "Artist", trackName: "Waiting Song" },
+    "library",
+  );
+  await worker.start();
+  try {
+    assert.deepEqual(
+      dispatched.mock.calls.map((call) => call[0].id),
+      [jobId],
+    );
+    dispatched.mockClear();
+    insertJob(db, "download-pipeline", { ...held, lifecycleHold: "SSD is full" });
+    worker.processLoop?.();
+    assert.equal(dispatched.mock.calls.length, 0);
+  } finally {
+    worker.stop();
+  }
+});
+
 test("persists enriched album context for slskd matching", () => {
   const tracker = new DownloadTracker();
   const jobId = createTrackedJob(

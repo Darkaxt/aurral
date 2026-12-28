@@ -1,3 +1,4 @@
+import { RETIRED_ALBUM_HOLD } from "../lifecycleAdmission.ts";
 import { removeTreeKeepingProtected } from "../lifecycleProtection.ts";
 import path from "path";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
@@ -71,18 +72,22 @@ const REUSE_REPAIR_INTERVAL_MS = 30 * 60 * 1000;
 const WORKER_STOPPED_CODE = "WORKER_STOPPED";
 const PLAYLIST_MUTATION_CODE = "PLAYLIST_MUTATION_IN_PROGRESS";
 const RELEASE_WAIT_REASON = "Waiting for metadata to read the album release";
-const countSearchingPipelineJobsStmt = db.prepare<[string], { count: number }>(`
+const countSearchingPipelineJobsStmt = db.prepare<[string, string], { count: number }>(`
   SELECT COUNT(*) AS count FROM jobs
   WHERE queue = ?
     AND state IN ('pending', 'running')
     AND json_extract(payload, '$.phase') = 'search'
+    AND json_extract(payload, '$.lifecycleHold') IS NOT ?
 `);
 
 // The worker hands a job to the pipeline only while fewer jobs than its
 // concurrency are searching, so a large playlist does not start every
-// provider search at once.
+// provider search at once. minipc fork: one held for a retired album searches
+// nothing until a person restores the album.
 function countSearchingPipelineJobs() {
-  return countSearchingPipelineJobsStmt.get(downloadPipelineQueue.name)?.count ?? 0;
+  return (
+    countSearchingPipelineJobsStmt.get(downloadPipelineQueue.name, RETIRED_ALBUM_HOLD)?.count ?? 0
+  );
 }
 
 type WorkerSettings = ReturnType<DownloadWorker["getWorkerSettings"]>;
