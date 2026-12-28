@@ -55,11 +55,8 @@ import {
   usableEvaluationEntries,
   validateDownloadedTrackFile,
 } from "../trackMatching/index.ts";
-import {
-  normalizeMatchText,
-  parseListingTitle,
-  titleMatchText,
-} from "../trackMatching/nativeMatcher.ts";
+import { normalizeMatchText, titleMatchText } from "../trackMatching/nativeMatcher.ts";
+import { parseListingTitle } from "../trackMatching/listingName.ts";
 import { coreAlbumTitle, inOtherScript } from "../trackMatching/titleText.ts";
 import {
   DownloadFailedError,

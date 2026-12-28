@@ -10,7 +10,6 @@ import {
 } from "./semanticPolicy.ts";
 import { foldDiacritics, hasNonAscii, symbolText } from "../providers/metadataRanking.ts";
 import {
-  discFolderNumber,
   dualScriptRenditions,
   hasNonLatinLetter,
   isMixedScript,
@@ -125,116 +124,6 @@ export function normalizeMatchText(value: string | null | undefined) {
 
 export function titleMatchText(title: string | null | undefined) {
   return normalizeMatchText(title) || symbolText(title);
-}
-
-function listingDisc(segments: string[], encoded: number | null, album: string | null | undefined) {
-  const disc = encoded ?? discFolderNumber(segments.at(-2), { album });
-  return typeof disc === "number" && Number.isInteger(disc) && disc > 0 ? { discNumber: disc } : {};
-}
-
-const LISTING_TITLE_PATTERNS = [
-  /^(\d{1,2})-(\d{1,3})(?:\s*[-.]\s*|\s+)(.+)$/u,
-  /^.+?\s+-\s+CD(\d{1,2})\s+-\s+(\d{1,3})\s+(.+)$/iu,
-  /^\[(\d{1,2})\.(\d{1,3})\]\s*(.+)$/u,
-  /^.+?\s+-\s+(\d{1,3})\s+-\s+(.+)$/u,
-  /^(\d{1,3})[. -]+(.+)$/u,
-  /^(.+?)\s+\((\d{1,3})\)$/u,
-];
-
-function matchListingTitlePattern(base: string) {
-  for (const [index, pattern] of LISTING_TITLE_PATTERNS.entries()) {
-    const match = pattern.exec(base);
-    if (!match) continue;
-    const title = (index === 5 ? match[1] : match.at(-1)) ?? "";
-    const rawTrackNumber = index < 3 || index === 5 ? match[2] : match[1];
-    const trackNumber = Number(rawTrackNumber);
-    return {
-      title: title.trim(),
-      trackNumber: Number.isFinite(trackNumber) ? trackNumber : null,
-      discNumber: index < 3 ? Number(match[1]) : null,
-    };
-  }
-  return null;
-}
-
-type WantedTitles = readonly (string | null | undefined)[];
-
-// Where a wanted title starts in a name that ends with it, the longest title first.
-function wantedTitleStart(name: string, titles: WantedTitles) {
-  const key = (title: string | null | undefined) => titleMatchText(spelledOut(title));
-  const wanted = new Set(titles.map(key).filter(Boolean));
-  if (!wanted.size) return -1;
-  if (wanted.has(key(name))) return 0;
-  for (const { index } of name.matchAll(/(?<=[\s\-._)\]])[^\s\-._)\]]/gu))
-    if (wanted.has(key(name.slice(index)))) return index;
-  return -1;
-}
-
-// minipc fork: the one rule for a name that is a wanted title. It goes before any split at a dash:
-// the title is whole, and its first part credits no artist.
-export const isWantedTitle = (title: string | null | undefined, titles: WantedTitles) =>
-  wantedTitleStart(String(title || "").trim(), titles) === 0;
-
-// The same after a track number. Only for a raw file name: in a parsed title the number is gone,
-// and the 7 of "03 - 7 Rings" belongs to the title.
-export function readWantedTitle(value: string | null | undefined, titles: WantedTitles) {
-  const name = String(value || "").trim();
-  const start = wantedTitleStart(name, titles);
-  if (start < 0) return null;
-  const number = /^(?:\[?(\d{1,2})[-.](?=\d\d))?(\d{1,3})[\s\-._)\]]+$/u.exec(name.slice(0, start));
-  if (start > 0 && !number) return null;
-  return {
-    title: name.slice(start),
-    trackNumber: number ? Number(number[2]) : null,
-    discNumber: number?.[1] ? Number(number[1]) : null,
-  };
-}
-
-// After an artist, a wanted title is hidden from the patterns, which would split it at its number.
-function matchListingTitle(base: string, titles: WantedTitles) {
-  const whole = readWantedTitle(base, titles);
-  if (whole) return whole;
-  const start = wantedTitleStart(base, titles);
-  if (start < 0) return matchListingTitlePattern(base);
-  const matched = matchListingTitlePattern(`${base.slice(0, start)}\0`);
-  return matched && { ...matched, title: matched.title.replace("\0", () => base.slice(start)) };
-}
-
-// The album, when known, keeps a folder named for it from reading as a disc.
-export function parseListingTitle(
-  path: string | null | undefined,
-  { album = null, titles = [] }: { album?: string | null; titles?: WantedTitles } = {},
-) {
-  const segments = String(path || "").split(/[\\/]/);
-  const base = (segments.at(-1) ?? "").replace(/\.[^.]+$/, "").trim();
-  if (/^\d{1,3}$/u.test(base)) {
-    return {
-      title: null,
-      trackNumber: Number(base),
-      ...listingDisc(segments, null, album),
-    };
-  }
-  const placeholder = /^(?:audio\s*)?track\s*(\d{1,3})$/iu.exec(base);
-  if (placeholder) {
-    return {
-      title: base,
-      trackNumber: Number(placeholder[1]),
-      ...listingDisc(segments, null, album),
-    };
-  }
-  const matched = matchListingTitle(base, titles);
-  if (matched) {
-    return {
-      title: matched.title,
-      trackNumber: matched.trackNumber,
-      ...listingDisc(segments, matched.discNumber, album),
-    };
-  }
-  return {
-    title: base,
-    trackNumber: null,
-    ...listingDisc(segments, null, album),
-  };
 }
 
 function isAsciiAlnumCode(code: number) {
@@ -1086,7 +975,7 @@ export function titleSimilarity(
   return titleKeySimilarity(titleKey(requested), titleKey(offered));
 }
 
-const spelledOut = (title: string | null | undefined) =>
+export const spelledOut = (title: string | null | undefined) =>
   String(title || "").replace(/&/gu, " and ");
 
 const songWords = (title: string | null | undefined) =>

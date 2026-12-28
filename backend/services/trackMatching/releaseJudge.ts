@@ -6,7 +6,6 @@ import {
   MATCH_POLICY,
   normalizeMatchText,
   pairTracksWithFiles,
-  parseListingTitle,
   prepareRecordingRequest,
   readRecordingMbid,
   requestedArtistKeys,
@@ -14,6 +13,7 @@ import {
   titleMatchText,
   titleKeySimilarity,
 } from "./nativeMatcher.ts";
+import { parseListingTitle } from "./listingName.ts";
 import {
   labelContradictions,
   type NameList,

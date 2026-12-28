@@ -26,8 +26,8 @@ import {
   bestArtistSimilarity,
   compareRecording,
   MATCH_POLICY,
-  parseListingTitle,
 } from "./trackMatching/nativeMatcher.ts";
+import { parseListingTitle } from "./trackMatching/listingName.ts";
 import {
   isDifferentSeriesInstallment,
   normalizeAlbumKey,

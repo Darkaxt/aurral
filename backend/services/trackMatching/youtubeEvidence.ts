@@ -3,11 +3,11 @@ import { isPromoGroup, stripPromoDescriptors, type NameList } from "./semanticPo
 import {
   bestArtistSimilarity,
   isSameAlbumTitle,
-  isWantedTitle,
   MATCH_POLICY,
   normalizeMatchText,
   titleSimilarity,
 } from "./nativeMatcher.ts";
+import { isWantedTitle } from "./listingName.ts";
 import type { SearchTrackRequest } from "./trackIdentity.ts";
 import { coreAlbumTitle } from "./titleText.ts";
 

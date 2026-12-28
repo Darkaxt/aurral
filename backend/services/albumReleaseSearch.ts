@@ -6,12 +6,8 @@ import {
   type SoulseekSearchItem,
 } from "./downloadJobs/trackSearchQueries.ts";
 import { getFileName, splitSceneArtistTitle } from "./trackMatching/candidateNormalizer.ts";
-import {
-  isWantedTitle,
-  MATCH_POLICY,
-  normalizeMatchText,
-  parseListingTitle,
-} from "./trackMatching/nativeMatcher.ts";
+import { MATCH_POLICY, normalizeMatchText } from "./trackMatching/nativeMatcher.ts";
+import { parseListingTitle } from "./trackMatching/listingName.ts";
 import {
   getAdvertisedQualityRank,
   isAdvertisedQualityEligible,
@@ -146,10 +142,8 @@ function groupAlbumDiscFolders(groups: SoulseekFolder[], manifest: ReleaseManife
 function splitSoulseekTitleArtist(
   rawTitle: string,
   prepared: PreparedManifestSearch,
-  manifest: ReleaseManifest,
+  isCompilation: boolean,
 ) {
-  const titles = manifest.tracks.map((track) => track.title);
-  if (isWantedTitle(rawTitle, titles)) return { title: rawTitle, artist: null };
   const scene = splitSceneArtistTitle(rawTitle, prepared.names);
   if (scene) return scene;
   let title = rawTitle;
@@ -161,7 +155,7 @@ function splitSoulseekTitleArtist(
       break;
     }
   }
-  if (manifest.compilation && !artist) {
+  if (isCompilation && !artist) {
     const credited = /^(.+?)\s+[-–—]\s+(.+)$/u.exec(title);
     if (credited) {
       artist = credited[1] ?? null;
@@ -193,8 +187,9 @@ function parseFolderListingTitle(file: string | null | undefined, manifest: Rele
     .replace(/\.[^.]+$/u, "")
     .trim();
   const underscore = base ? parseUnderscoreListingPrefix(base, manifest) : null;
-  if (!underscore) return parsed;
+  if (!underscore || parsed.wanted) return parsed;
   return {
+    wanted: false,
     title: underscore.title,
     trackNumber: underscore.trackNumber,
     discNumber: underscore.discNumber ?? parsed.discNumber,
@@ -210,7 +205,9 @@ function soulseekFile(
   manifest: ReleaseManifest,
 ) {
   const parsed = parseFolderListingTitle(item.file, manifest);
-  const { title, artist } = splitSoulseekTitleArtist(parsed.title || "", prepared, manifest);
+  const { title, artist } = parsed.wanted
+    ? { title: parsed.title, artist: null }
+    : splitSoulseekTitleArtist(parsed.title || "", prepared, manifest.compilation);
   const seconds = Number(item.length);
   return {
     title,

@@ -1,7 +1,7 @@
 import { test } from "vite-plus/test";
 import assert from "node:assert/strict";
 import { judgeRelease, releaseHolds } from "../../backend/services/trackMatching/releaseJudge.ts";
-import { parseListingTitle } from "../../backend/services/trackMatching/nativeMatcher.ts";
+import { parseListingTitle } from "../../backend/services/trackMatching/listingName.ts";
 import { OTHER_VERSION_LABELS } from "./version-labels.ts";
 import { requireFixture } from "../playlists/fixtures.ts";
 

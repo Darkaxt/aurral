@@ -4,10 +4,10 @@ import {
   decideRecording,
   MATCH_POLICY,
   pairTracksWithFiles,
-  parseListingTitle,
   titleSimilarity,
   verifyDownloadedRecording,
 } from "../../backend/services/trackMatching/nativeMatcher.ts";
+import { parseListingTitle } from "../../backend/services/trackMatching/listingName.ts";
 import { requireFixture } from "../playlists/fixtures.ts";
 
 const request = {

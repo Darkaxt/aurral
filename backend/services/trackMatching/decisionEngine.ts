@@ -1,8 +1,9 @@
 import { buildTrackRequest, recordingRequest, type SearchTrackRequest } from "./trackIdentity.ts";
 import {
   getCapabilities,
-  getFileBaseName,
+  getPathParts,
   normalizeCandidate,
+  parseFilenameArtistTitle,
   type CandidateTrack,
   type RawCandidate,
 } from "./candidateNormalizer.ts";
@@ -12,12 +13,10 @@ import {
   decideRecording,
   isSameAlbumTitle,
   isSiblingTrackPosition,
-  isWantedTitle,
   MATCH_POLICY,
-  parseListingTitle,
   prepareRecordingRequest,
-  readWantedTitle,
 } from "./nativeMatcher.ts";
+import { isWantedTitle, listedPosition, parseListingTitle } from "./listingName.ts";
 import {
   isRequestedYoutubeAlbum,
   parseYoutubeTitle,
@@ -63,6 +62,28 @@ const requestTitles = (request: SearchTrackRequest) => [
   ...(request.titleAliases || []),
 ];
 
+// With the album's titles, "7 Rings" is not track 7 of the wanted "Rings".
+const listedTitles = (request: SearchTrackRequest) => [
+  ...requestTitles(request),
+  ...(request.albumTrackTitles || []),
+];
+
+// minipc fork: title and position come from the one reading of the file name; the artist is taken
+// off what that reading left.
+function withListedName<Candidate extends CandidateTrack>(
+  candidate: Candidate,
+  listed: ReturnType<typeof parseListingTitle>,
+  file: string,
+  artistNames: string[] | null,
+) {
+  const named =
+    artistNames && !listed.wanted ? parseFilenameArtistTitle(listed.title, artistNames) : null;
+  candidate.filenameTitle = named?.title ?? listed.title;
+  if (named?.artist && !candidate.artists.length) candidate.artists = [named.artist];
+  if (!candidate.trackNumber) Object.assign(candidate, listedPosition(listed, file));
+  return candidate;
+}
+
 function normalizeSourceCandidates<Raw extends RawSearchResult>(
   source: string | undefined,
   candidates: SearchResult<Raw>[],
@@ -73,23 +94,20 @@ function normalizeSourceCandidates<Raw extends RawSearchResult>(
     (name): name is string => Boolean(name),
   );
   return candidates
-    .map((entry) =>
-      isNormalizedCandidate(entry)
-        ? entry
-        : normalizeCandidate(source, entry, {
-            capabilities:
-              entry.song === true ? { ...capabilities, structuredArtist: true } : capabilities,
-            parseFilename: Boolean(
-              capabilities.filename &&
-              !entry.title &&
-              !readWantedTitle(
-                getFileBaseName(entry.file || entry.path || entry.filename),
-                requestTitles(request),
-              ),
-            ),
-            knownArtistNames,
-          }),
-    )
+    .map((entry) => {
+      if (isNormalizedCandidate(entry)) return entry;
+      const file = getPathParts(entry.file || entry.path || entry.filename).join("/");
+      const listed = file
+        ? parseListingTitle(file, { album: request.albumName, titles: listedTitles(request) })
+        : null;
+      const candidate = normalizeCandidate(source, entry, {
+        capabilities:
+          entry.song === true ? { ...capabilities, structuredArtist: true } : capabilities,
+      });
+      if (!candidate || !listed) return candidate;
+      const artistNames = capabilities.filename && !entry.title ? knownArtistNames : null;
+      return withListedName(candidate, listed, file, artistNames);
+    })
     .filter((entry): entry is NormalizedCandidate<Raw> => Boolean(entry));
 }
 
@@ -132,18 +150,11 @@ function matcherCandidate(
 ) {
   if (candidate.source === "ytdlp" && !isYoutubeSong(candidate))
     return youtubeMatcherCandidate(candidate, request);
-  const titles = requestTitles(request);
-  // With the album's titles, "7 Rings" is not track 7 of the wanted "Rings".
-  const listed = candidate.path
-    ? parseListingTitle(candidate.path, {
-        titles: [...titles, ...(request.albumTrackTitles || [])],
-      }).title
-    : null;
   const title =
-    [listed, candidate.title].find((name) => isWantedTitle(name, titles)) ||
     candidate.filenameTitle ||
-    listed ||
-    candidate.cleanedTitle ||
+    (isWantedTitle(candidate.title, requestTitles(request))
+      ? candidate.title
+      : candidate.cleanedTitle) ||
     candidate.title;
   return {
     ...candidate,

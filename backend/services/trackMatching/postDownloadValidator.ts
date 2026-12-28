@@ -34,14 +34,13 @@ import {
   parseFilenameArtistTitle,
 } from "./candidateNormalizer.ts";
 import {
-  isWantedTitle,
   MATCH_POLICY,
-  parseListingTitle,
   readIsrc,
   readRecordingMbid,
   titleSimilarity,
   verifyDownloadedRecording,
 } from "./nativeMatcher.ts";
+import { listedPosition, parseListingTitle } from "./listingName.ts";
 import { judgeRelease } from "./releaseJudge.ts";
 import { resolveListingFileIsrcs } from "./isrcRecording.ts";
 import { manifestIndexFor, type ReleaseManifest } from "../releaseManifest.ts";
@@ -299,19 +298,16 @@ function computeReleaseDurationWindow(
 }
 
 function resolveCandidateFilenameTitle(
+  listed: ReturnType<typeof parseListingTitle>,
   actualFilename: string,
   trackRequest: ReturnType<typeof normalizeValidationRequest>,
   requestedArtists: string[],
-  hasYtdlpIdFilename: boolean,
 ) {
-  const titles = [trackRequest.trackName, ...trackRequest.titleAliases];
-  const listedTitle = parseListingTitle(actualFilename, {
-    titles: [...titles, ...trackRequest.albumTrackTitles],
-  }).title;
+  const listedTitle = listed.title;
   // "Artist [Album] 08 - Title" names more than the artist before the title,
   // so the last part counts when it is closer to the requested title.
   const filenameTitle =
-    (isWantedTitle(listedTitle, titles) && listedTitle) ||
+    (listed.wanted && listedTitle) ||
     parseFilenameArtistTitle(listedTitle, requestedArtists).title ||
     [listedTitle, claimedTitle(listedTitle)]
       .filter((option): option is string => Boolean(option))
@@ -324,7 +320,6 @@ function resolveCandidateFilenameTitle(
             : kept,
         null,
       );
-  if (hasYtdlpIdFilename) return null;
   const shouldKeep =
     /\s[-–—]\s|\b(?:live|remix|karaoke|instrumental|acoustic|demo|edit|cover|nightcore)\b/iu.test(
       actualFilename,
@@ -473,18 +468,27 @@ function runDownloadedRecordingVerification(params: {
   } = params;
   const hasYtdlpIdFilename =
     source === "ytdlp" && getFileBaseName(actual.filename) === readTagText(actual.provider.id);
+  const listed = hasYtdlpIdFilename
+    ? null
+    : parseListingTitle(evidencePath(actual.path, source), {
+        album: trackRequest.albumName,
+        titles: [
+          trackRequest.trackName,
+          ...trackRequest.titleAliases,
+          ...trackRequest.albumTrackTitles,
+        ],
+      });
+  // minipc fork: a file without a track number tag stands where its name says.
+  const position = listed && !actual.trackNumber ? listedPosition(listed, actual.filename) : actual;
   const importedRelease = options.albumImport === true ? options.release : null;
   return verifyDownloadedRecording(
     recordingRequest(trackRequest, importedRelease),
     {
       title: youtube ? youtube.title : actual.title,
       versionTitle: youtube?.versionTitle,
-      fileNameTitle: resolveCandidateFilenameTitle(
-        actual.filename,
-        trackRequest,
-        requestedArtists,
-        hasYtdlpIdFilename,
-      ),
+      fileNameTitle:
+        listed &&
+        resolveCandidateFilenameTitle(listed, actual.filename, trackRequest, requestedArtists),
       artists: youtube ? youtube.artists : actual.artists,
       durationMs: actual.durationMs,
       recordingMbid: actual.recordingMbid,
@@ -492,8 +496,8 @@ function runDownloadedRecordingVerification(params: {
       album: actual.album,
       path: actual.path,
       filename: hasYtdlpIdFilename ? null : actual.filename,
-      trackNumber: actual.trackNumber,
-      discNumber: actual.discNumber,
+      trackNumber: position.trackNumber,
+      discNumber: position.discNumber,
     },
     options.release ? { ...MATCH_POLICY, maxDurationGapMs: releaseDurationGapMs } : MATCH_POLICY,
   );

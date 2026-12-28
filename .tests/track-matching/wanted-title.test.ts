@@ -16,8 +16,9 @@ import {
 import {
   isWantedTitle,
   parseListingTitle,
-  readWantedTitle,
-} from "../../backend/services/trackMatching/nativeMatcher.ts";
+} from "../../backend/services/trackMatching/listingName.ts";
+import { hasSoulseekMatches } from "../../backend/services/trackMatching/decisionEngine.ts";
+import { soulseekEntries } from "../../backend/services/trackMatching/providers/soulseekProvider.ts";
 import {
   parseYoutubeTitle,
   readYoutubeFile,
@@ -35,7 +36,7 @@ const PREFIXES = [
 
 const namesOnlyTitle = (name: string) => PREFIXES.some(([prefix]) => name === `${prefix}${LONG}`);
 
-// [artist, wanted title, file name, track number of a single-track search]
+// [artist, wanted title, file name, track number]
 const NAMES: [string, string, string, number | null][] = [
   ...ARTISTS.flatMap((artist) =>
     PREFIXES.map(([prefix, number]): [string, string, string, number | null] => [
@@ -47,8 +48,8 @@ const NAMES: [string, string, string, number | null][] = [
   ),
   ["Composer", LONG, `Composer - ${LONG}`, null],
   ["Composer", LONG, `03 - Composer - ${LONG}`, 3],
-  ["Archive", LONG, `Archive - 03 - ${LONG}`, null],
-  ["Archive", "Night", "Archive - 03 - Night", null],
+  ["Archive", LONG, `Archive - 03 - ${LONG}`, 3],
+  ["Archive", "Night", "Archive - 03 - Night", 3],
   ["Archive", "Night", "Archive - Night", null],
   ["Archive", "Night", "03 - Archive - Night", 3],
   ["Archive", "Night", "12 - Night", 12],
@@ -58,23 +59,22 @@ const NAMES: [string, string, string, number | null][] = [
 
 test("the shared rule reads a wanted title whole, and nothing else", () => {
   for (const [prefix, trackNumber, discNumber] of PREFIXES) {
-    const expected = { title: LONG, trackNumber, discNumber };
-    assert.deepEqual(readWantedTitle(`${prefix}${LONG}`, [LONG]), expected);
+    const listed = parseListingTitle(`${prefix}${LONG}.flac`, { titles: [LONG] });
     assert.deepEqual(
-      { discNumber: null, ...parseListingTitle(`${prefix}${LONG}.flac`, { titles: [LONG] }) },
-      expected,
+      { discNumber: null, ...listed },
+      { title: LONG, trackNumber, discNumber, wanted: true, titleOnly: true },
     );
   }
+  const read = (name: string, ...titles: (string | null)[]) => parseListingTitle(name, { titles });
   for (const name of ["Archive - Night", "Composer - Night", "Silent Night", ""])
-    assert.equal(readWantedTitle(name, ["Night"]), null, name);
-  assert.equal(readWantedTitle(LONG, ["Night"]), null);
-  assert.equal(readWantedTitle("03 Day and 12 - Night", ["Day & 12 - Night"])?.trackNumber, 3);
-  assert.equal(readWantedTitle(LONG, [null, ""]), null);
+    assert.equal(read(name, "Night").wanted, false, name);
+  assert.equal(read(LONG, null, "").wanted, false);
+  assert.equal(read("03 Day and 12 - Night", "Day & 12 - Night").trackNumber, 3);
 });
 
 type Validation = NonNullable<Parameters<typeof validateDownloadedTrackFile>[0]>;
 
-const validate = (request: Validation["request"], name: string, title?: string) =>
+const validate = (request: Validation["request"], name: string, title?: string, album?: string) =>
   validateDownloadedTrackFile({
     request,
     filePath: `/staging/${name}.flac`,
@@ -82,7 +82,7 @@ const validate = (request: Validation["request"], name: string, title?: string) 
     options: {
       parseFile: async () =>
         audioMetadata({
-          common: { title, artist: String(request?.artistName) },
+          common: { title, album, artist: String(request?.artistName) },
           format: {
             duration: 200,
             lossless: true,
@@ -128,26 +128,26 @@ const pickFolder = (artist: string, manifest: ReturnType<typeof collected>, name
     { manifest },
   ).selected;
 
-// [file name, whether it is "Rings", whether it is "7 Rings"]
-const RINGS: [string, boolean, boolean][] = [
-  ["03 - 7 Rings", false, true],
-  ["03 7 Rings", false, true],
-  ["1-03 7 Rings", false, true],
-  ["1-03 - 7 Rings", false, true],
-  ["Archive - 7 Rings", false, true],
-  ["03 - Archive - 7 Rings", false, true],
-  ["Archive - 03 - 7 Rings", false, true],
-  ["03 - Rings", true, false],
-  ["03 Rings", true, false],
-  ["1-03 Rings", true, false],
-  ["Archive - Rings", true, false],
-  ["Archive - 03 - Rings", true, false],
+// [file name, whether it is "Rings", whether it is "7 Rings", track number]
+const RINGS: [string, boolean, boolean, number | null][] = [
+  ["03 - 7 Rings", false, true, 3],
+  ["03 7 Rings", false, true, 3],
+  ["1-03 7 Rings", false, true, 3],
+  ["1-03 - 7 Rings", false, true, 3],
+  ["Archive - 7 Rings", false, true, null],
+  ["03 - Archive - 7 Rings", false, true, 3],
+  ["Archive - 03 - 7 Rings", false, true, 3],
+  ["03 - Rings", true, false, 3],
+  ["03 Rings", true, false, 3],
+  ["1-03 Rings", true, false, 3],
+  ["Archive - Rings", true, false, null],
+  ["Archive - 03 - Rings", true, false, 3],
 ];
 
 test("a leading number is taken once per file name, at every place", async () => {
   assert.equal(isWantedTitle("7 Rings", ["Rings"]), false);
   assert.equal(isWantedTitle("7 Rings", ["7 Rings"]), true);
-  for (const [name, isRings, isSevenRings] of RINGS)
+  for (const [name, isRings, isSevenRings, trackNumber] of RINGS)
     for (const [trackName, fits] of [
       ["Rings", isRings],
       ["7 Rings", isSevenRings],
@@ -167,6 +167,7 @@ test("a leading number is taken once per file name, at every place", async () =>
         request,
       });
       assert.equal(usableEvaluationEntries(single).length, fits ? 1 : 0, label);
+      assert.equal(single.evaluations[0]?.candidate.trackNumber ?? null, trackNumber, label);
       const general = await evaluateTrackCandidates({
         source: "usenet",
         candidates: [{ file: `${name}.flac` }],
@@ -174,6 +175,7 @@ test("a leading number is taken once per file name, at every place", async () =>
       });
       const similarity = requireFixture(general.evaluations[0]).titleSimilarity;
       assert.equal(similarity === 1, fits, `${label}: ${similarity}`);
+      assert.equal(general.evaluations[0]?.candidate.trackNumber ?? null, trackNumber, label);
       const manifest = collected("Archive", [trackName, "Second Song", "Third Song"]);
       const folder = pickFolder("Archive", manifest, [name, "Second Song", "Third Song"]);
       assert.equal(folder?.files.length === 3, fits, `${label}: folder`);
@@ -189,10 +191,97 @@ test("a leading number is taken once per file name, at every place", async () =>
     }
 });
 
+// Album: "Night", "Second Song", "Night (Reprise)". A name puts "Night" on its own track or on another.
+const ON_ALBUM: [string, number | null, number | null][] = [
+  ["Night", null, null],
+  ["01 - Night", 1, null],
+  ["01 Night", 1, null],
+  ["1-01 Night", 1, 1],
+  ["Archive - Night", null, null],
+  ["Archive - 01 - Night", 1, null],
+  ["01 - Archive - Night", 1, null],
+  ["Night (3)", null, null],
+  ["03 - Night", 3, null],
+  ["03 Night", 3, null],
+  ["1-03 Night", 3, 1],
+  ["Archive - 03 - Night", 3, null],
+  ["03 - Archive - Night", 3, null],
+  ["1-03 - Archive - Night", 3, 1],
+];
+
+test("title and position stay together, so a name on another track of the album is rejected", async () => {
+  const titles = ["Night", "Second Song", "Night (Reprise)"];
+  const request = {
+    artistName: "Archive",
+    trackName: "Night",
+    albumName: "Collected",
+    artistAliases: [],
+    trackNumber: 1,
+    albumTrackTitles: titles,
+    albumTrackCount: 3,
+    durationMs: 200000,
+  };
+  for (const [name, trackNumber, discNumber] of ON_ALBUM) {
+    const fits = trackNumber !== 3;
+    const results = [name, "02 - Second Song", "Closing"].map((file) => ({
+      user: "u",
+      file: `Archive\\Collected\\${file}.flac`,
+      size: 3e7,
+      bitrate: 900,
+      length: 200,
+    }));
+    const [entry] = soulseekEntries(results, request);
+    const { candidate } = requireFixture(entry);
+    assert.deepEqual(
+      [candidate.filenameTitle, candidate.trackNumber, candidate.discNumber],
+      ["Night", trackNumber, discNumber],
+      name,
+    );
+    const general = await evaluateTrackCandidates({
+      source: "usenet",
+      candidates: [{ file: `Archive/CD2/${name}.flac` }],
+      request,
+    });
+    const { candidate: other } = requireFixture(general.evaluations[0]);
+    assert.deepEqual(
+      [other.filenameTitle, other.trackNumber, other.discNumber],
+      ["Night", trackNumber, discNumber ?? 2],
+      `${name}: general path`,
+    );
+    const early = hasSoulseekMatches(request, soulseekEntries(results, request), () => true, 1);
+    assert.equal(early, fits, `${name}: early search`);
+    const full = await buildSourceCandidates({ source: "soulseek", results, request });
+    const usable = usableEvaluationEntries(full).map((found) => found.candidate?.raw.file);
+    assert.equal(
+      usable.some((file) => file === results[0]?.file),
+      fits,
+      `${name}: full search`,
+    );
+
+    const manifest = collected("Archive", titles);
+    manifest.tracks.forEach((track, index) => (track.trackNumber = index + 1));
+    const folder = pickFolder("Archive", manifest, [name, "02 - Second Song", "Night (Reprise)"]);
+    const forNight = folder?.files.find((file) => file.jobId === "job-0")?.file;
+    // Upstream reads "(3)" as the place in a whole folder; for a single song it may be a copy.
+    const placed = fits && name !== "Night (3)";
+    assert.equal(Boolean(forNight?.endsWith(`\\${name}.flac`)), placed, `${name}: album folder`);
+
+    const outcome = await validate(request, name, "Night", "Collected");
+    assert.equal(
+      outcome.decision === POST_DOWNLOAD_DECISIONS.VERIFIED,
+      fits,
+      `${name}: after the download`,
+    );
+  }
+});
+
 test("a file named only 7 Rings is that song when the album has it, else track 7", () => {
-  const parse = (titles: string[]) => parseListingTitle("7 Rings.flac", { titles });
-  assert.deepEqual(parse(["Rings", "7 Rings"]), { title: "7 Rings", trackNumber: null });
-  assert.deepEqual(parse(["Rings"]), { title: "Rings", trackNumber: 7 });
+  const parse = (titles: string[]) => {
+    const { title, trackNumber } = parseListingTitle("7 Rings.flac", { titles });
+    return [title, trackNumber];
+  };
+  assert.deepEqual(parse(["Rings", "7 Rings"]), ["7 Rings", null]);
+  assert.deepEqual(parse(["Rings"]), ["Rings", 7]);
 });
 
 test("a single-track search and the general file-name path read the title whole", async () => {
@@ -214,6 +303,7 @@ test("a single-track search and the general file-name path read the title whole"
       request,
     });
     assert.equal(requireFixture(general.evaluations[0]).titleSimilarity, 1, name);
+    assert.equal(general.evaluations[0]?.candidate.trackNumber ?? null, trackNumber, name);
   }
 });
 

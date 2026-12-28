@@ -3,9 +3,9 @@ import { readFileSync } from "node:fs";
 import {
   MATCH_POLICY,
   decideRecording,
-  parseListingTitle,
   verifyDownloadedRecording,
 } from "../../backend/services/trackMatching/nativeMatcher.ts";
+import { parseListingTitle } from "../../backend/services/trackMatching/listingName.ts";
 import { judgeRelease } from "../../backend/services/trackMatching/releaseJudge.ts";
 import {
   loadFixtureSet,
