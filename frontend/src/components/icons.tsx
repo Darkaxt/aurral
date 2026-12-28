@@ -28,6 +28,7 @@ function IconSvg({ size = 24, color = "currentColor", ...props }: IconProps) {
 }
 
 export const Activity = createIcon(icons.Activity);
+export const Airplay = createIcon(icons.Airplay);
 export const AlertCircle = createIcon(icons.AlertCircle);
 export const AlertTriangle = createIcon(icons.AlertTriangle);
 export const ArrowDown = createIcon(icons.ArrowDown);
@@ -37,14 +38,13 @@ export const ArrowRight = createIcon(icons.ArrowRight);
 export const ArrowUp = createIcon(icons.ArrowUp);
 export const ArrowUpCircle = createIcon(icons.ArrowCircleUp);
 export const ArrowUpToLine = createIcon(icons.AlignTopArrow01);
+export const SoundWave = createIcon(icons.Recording01);
 export const AudioWaveform = createIcon(icons.Waves);
 export const Ban = createIcon(icons.SlashCircle01);
 export const Bell = createIcon(icons.Bell01);
 export const BellRinging = createIcon(icons.BellRinging04);
-export const CalendarDays = createIcon(icons.Calendar);
 export const Check = createIcon(icons.Check);
 export const CheckCircle = createIcon(icons.CheckCircle);
-export const CheckCircle2 = createIcon(icons.CheckCircle);
 export const ChevronDown = createIcon(icons.ChevronDown);
 export const ChevronLeft = createIcon(icons.ChevronLeft);
 export const ChevronRight = createIcon(icons.ChevronRight);
@@ -52,18 +52,16 @@ export const Circle = createIcon(icons.Circle);
 export const ClipboardCopy = createIcon(icons.Clipboard);
 export const Clock = createIcon(icons.Clock);
 export const Columns3 = createIcon(icons.Columns03);
-export const Compass = createIcon(icons.Compass);
 export const Copy = createIcon(icons.Copy01);
 export const CornerUpLeft = createIcon(icons.CornerUpLeft);
 export const Database = createIcon(icons.Database01);
 export const Download = createIcon(icons.Download01);
+export const DownloadCloud = createIcon(icons.DownloadCloud01);
 export const Drop = createIcon(icons.Drop);
-export const Ellipsis = createIcon(icons.DotsHorizontal);
 export const ExternalLink = createIcon(icons.LinkExternal01);
 export const Eye = createIcon(icons.Eye);
 export const EyeOff = createIcon(icons.EyeOff);
 export const FilePlus2 = createIcon(icons.FilePlus01);
-export const FileUp = createIcon(icons.Upload01);
 export const Fingerprint = createIcon(icons.Fingerprint01);
 export const Folder = createIcon(icons.Folder);
 export const Globe = createIcon(icons.Globe01);
@@ -72,12 +70,11 @@ export const GripVertical = createIcon(icons.DotsGrid);
 export const Headphones = createIcon(icons.Headphones01);
 export const Heart = createIcon(icons.Heart);
 export const ImagePlus = createIcon(icons.ImagePlus);
-export const Inbox = createIcon(icons.Inbox01);
 export const Info = createIcon(icons.InfoCircle);
+export const Laptop = createIcon(icons.Laptop01);
 export const LayoutBottom = createIcon(icons.LayoutBottom);
 export const LayoutGrid = createIcon(icons.LayoutGrid01);
 export const LayoutRight = createIcon(icons.LayoutRight);
-export const LayoutTemplate = createIcon(icons.LayoutAlt01);
 export const Library = createIcon(icons.BookClosed);
 export const Link = createIcon(icons.Link01);
 export const List = createIcon(icons.List);
@@ -88,6 +85,7 @@ export const MapPin = createIcon(icons.MarkerPin01);
 export const Maximize = createIcon(icons.Maximize01);
 export const Menu = createIcon(icons.Menu01);
 export const Mic = createIcon(icons.Microphone01);
+export const MinusCircle = createIcon(icons.MinusCircle);
 export const Minus = createIcon(icons.Minus);
 export const Minimize = createIcon(icons.Minimize01);
 export const Monitor = createIcon(icons.Monitor01);
@@ -95,13 +93,12 @@ export const Moon = createIcon(icons.Moon01);
 export const MoreHorizontal = createIcon(icons.DotsHorizontal);
 export const MoreVertical = createIcon(icons.DotsVertical);
 export const Music = createIcon(icons.MusicNote01);
-export const Music2 = createIcon(icons.MusicNote02);
-export const Newspaper = createIcon(icons.Rss01);
 export const Pencil = createIcon(icons.Edit03);
 export function Play(props: IconProps) {
   return <icons.Play strokeWidth={1.5} fill="currentColor" {...props} />;
 }
 export const Puzzle = createIcon(icons.PuzzlePiece01);
+export const PlusCircle = createIcon(icons.PlusCircle);
 export const Plus = createIcon(icons.Plus);
 export const RefreshCw = createIcon(icons.RefreshCw01);
 export const Repeat = createIcon(icons.Repeat01);
@@ -115,20 +112,20 @@ export const Shuffle = createIcon(icons.Shuffle01);
 export const SkipBack = createIcon(icons.SkipBack);
 export const SkipForward = createIcon(icons.SkipForward);
 export const SlidersHorizontal = createIcon(icons.Sliders04);
+export const Smartphone = createIcon(icons.Phone01);
 export const Sparkles = createIcon(icons.Stars01);
-export const Square = createIcon(icons.Square);
-export const SquareCheck = createIcon(icons.CheckSquare);
 export const Star = createIcon(icons.Star01);
 export const Stop = createIcon(icons.Stop);
 export const Sun = createIcon(icons.Sun);
-export const ThumbsDown = createIcon(icons.ThumbsDown);
-export const ThumbsUp = createIcon(icons.ThumbsUp);
+export const Tag = createIcon(icons.Tag01);
 export const Ticket = createIcon(icons.Ticket01);
 export const Trash2 = createIcon(icons.Trash01);
 export const TrendUp = createIcon(icons.TrendUp01);
-export const TriangleAlert = createIcon(icons.AlertTriangle);
+export const Unlink = createIcon(icons.LinkBroken01);
 export const Upload = createIcon(icons.Upload01);
 export const User = createIcon(icons.User01);
+export const UserPlus = createIcon(icons.UserPlus01);
+export const UserMinus = createIcon(icons.UserMinus01);
 export const Users = createIcon(icons.Users01);
 export const Volume2 = createIcon(icons.VolumeMax);
 export const VolumeX = createIcon(icons.VolumeX);
@@ -140,15 +137,6 @@ export function Pause(props: IconProps) {
   return (
     <IconSvg fill="currentColor" {...props}>
       <path d="M7 5h3v14H7zM14 5h3v14h-3z" />
-    </IconSvg>
-  );
-}
-
-export function CircleDot(props: IconProps) {
-  return (
-    <IconSvg {...props}>
-      <circle cx="12" cy="12" r="9" />
-      <circle cx="12" cy="12" r="4" fill="currentColor" stroke="none" />
     </IconSvg>
   );
 }

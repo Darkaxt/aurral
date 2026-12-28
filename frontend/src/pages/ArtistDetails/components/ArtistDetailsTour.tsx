@@ -15,7 +15,7 @@ const YEAR_AHEAD_MS = 365 * 86_400_000;
 
 type ArtistShow = Awaited<ReturnType<typeof getArtistShows>>[number];
 
-function TourDate({ show }: { show: ArtistShow }) {
+function formatTourDateMeta(show: ArtistShow) {
   const day = parseShowDate(show.date) || parseShowDate(show.dateTime);
   const farAhead = day ? day.getTime() - Date.now() >= YEAR_AHEAD_MS : false;
   const month = day?.toLocaleDateString(undefined, {
@@ -28,7 +28,11 @@ function TourDate({ show }: { show: ArtistShow }) {
   const place = [show.city, show.region].filter(Boolean).join(", ") || show.venueName || "";
   const venue = [when, show.city ? show.venueName : null].filter(Boolean).join(" · ");
   const distance = formatDistance(show.distance);
-  const url = getEventUrl(show.url);
+  return { day, month, place, venue, distance, url: getEventUrl(show.url) };
+}
+
+function TourDate({ show }: { show: ArtistShow }) {
+  const { day, month, place, venue, distance, url } = formatTourDateMeta(show);
   const content = (
     <>
       <span className="artist-gig__date">
@@ -60,9 +64,9 @@ function TourDate({ show }: { show: ArtistShow }) {
   );
 }
 
-export function ArtistDetailsTour({ mbid, artistName }: { mbid: string; artistName: string }) {
+export function ArtistDetailsTour({ mbid }: { mbid: string }) {
   const headingId = useId();
-  const { data } = useQuery(artistShowsQueryOptions(mbid, artistName));
+  const { data } = useQuery(artistShowsQueryOptions(mbid));
   const [expanded, setExpanded] = useState(false);
   const shows = data?.shows ?? [];
   if (shows.length === 0) return null;

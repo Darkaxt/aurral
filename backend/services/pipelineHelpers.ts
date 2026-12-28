@@ -59,7 +59,7 @@ export function buildNextCandidatePayload(
     ...payload,
     phase: "download" as const,
     candidate: null,
-    candidateIndex: Number(payload?.candidateIndex || 0) + 1,
+    candidateIndex: Number(payload.candidateIndex || 0) + 1,
     pollAttempts: 0,
     ...sourceResetFields,
   };
@@ -132,7 +132,7 @@ export function blockPipelineJobForReview({
   if (flowPlaylistConfig.getFlow(job.playlistId || job.playlistType)) return false;
   const reason = validation.reason || "Blocked for review";
   if (!downloadTracker.setBlocked(job.id, reason, stagingPath)) return false;
-  recordTrackJobBlocked(job, reason);
+  recordTrackJobBlocked(downloadTracker.getJob(job.id) ?? { ...job, stagingPath }, reason);
   return true;
 }
 
@@ -148,7 +148,18 @@ export type PipelineSuccessJob = Parameters<typeof finalizeQualityUpgradeSuccess
   Partial<
     Pick<
       DownloadJob,
-      "trackName" | "artistName" | "trackMbid" | "downloadSource" | "requestGroupId"
+      | "trackName"
+      | "artistName"
+      | "trackMbid"
+      | "artistMbid"
+      | "albumMbid"
+      | "releaseMbid"
+      | "durationMs"
+      | "artistAliases"
+      | "cause"
+      | "requestKind"
+      | "downloadSource"
+      | "requestGroupId"
     >
   >;
 
@@ -161,6 +172,88 @@ type PipelineJobSuccessOptions = {
   quality?: ReturnType<typeof classifyAudioQuality> | null;
   onSuccess?: () => unknown;
 };
+
+async function runCommittedTrackPostActions(
+  job: PipelineSuccessJob,
+  committedFinalPath: string,
+  albumName: string | null | undefined,
+) {
+  if (!committedFinalPath) return;
+  scheduleLibraryScan({
+    includeReadOnly: false,
+    changedPaths: [committedFinalPath],
+  });
+  if (
+    job.downloadSource === "ytdlp" &&
+    job.cause?.kind === "request" &&
+    job.requestKind === "track" &&
+    job.artistName &&
+    job.trackName &&
+    job.albumMbid
+  ) {
+    const { artistName, trackName } = job;
+    void import("./ytdlpPrepare.ts")
+      .then(({ prepareNextAlbumTrackForFastYtdlp }) =>
+        prepareNextAlbumTrackForFastYtdlp({
+          artistName,
+          trackName,
+          albumName,
+          albumMbid: job.albumMbid,
+          artistMbid: job.artistMbid,
+          trackMbid: job.trackMbid,
+          releaseMbid: job.releaseMbid,
+          durationMs: job.durationMs,
+          artistAliases: job.artistAliases,
+        }),
+      )
+      .catch(() => undefined);
+  }
+  if (job.trackName && job.artistName) {
+    const { saveSidecarLyrics } = await import("./lyricsService.ts");
+    void saveSidecarLyrics(committedFinalPath, {
+      artist: job.artistName,
+      title: job.trackName,
+      album: albumName,
+    }).catch((error: unknown) =>
+      logger.warn("lyrics", "Could not save the track's lyrics", {
+        path: committedFinalPath,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+  }
+  void import("./managedSlskd.ts")
+    .then(({ scheduleManagedSlskdShareRescan }) => scheduleManagedSlskdShareRescan())
+    .catch(() => undefined);
+}
+
+async function notifyCompletedTrack(
+  job: PipelineSuccessJob,
+  committedFinalPath: string,
+  albumName: string | null | undefined,
+) {
+  emitPluginEvent("download.finished", {
+    track: {
+      title: job.trackName,
+      artist: job.artistName,
+      album: albumName || null,
+      mbid: job.trackMbid ?? null,
+      path: committedFinalPath,
+    },
+    source: job.downloadSource ?? null,
+  });
+  if (committedFinalPath) {
+    const { notifyTrackAdded } = await import("./notificationService.ts");
+    notifyTrackAdded({
+      trackName: job.trackName,
+      artistName: job.artistName,
+      albumName,
+      filePath: committedFinalPath,
+    });
+  }
+  if (job.requestGroupId && committedFinalPath) {
+    await recordRequestGroupDownloaded(job.requestGroupId, committedFinalPath);
+  }
+}
 
 export async function recordPipelineJobSuccess({
   downloadTracker,
@@ -176,63 +269,20 @@ export async function recordPipelineJobSuccess({
     await finalizeQualityUpgradeSuccess(job, committedFinalPath, quality);
     return false;
   }
-  if (
-    downloadTracker.setDone(
-      job.id,
-      committedFinalPath,
-      job.albumName || album,
-      inPlace ? committedFinalPath : null,
-    ) === false
-  )
-    return false;
+  const albumName = job.albumName || album;
+  const markedDone = downloadTracker.setDone(
+    job.id,
+    committedFinalPath,
+    albumName,
+    inPlace ? committedFinalPath : null,
+  );
+  if (markedDone === false) return false;
   if (quality) downloadTracker.updateQuality(job.id, quality);
 
-  if (committedFinalPath && job.trackName && job.artistName) {
-    const { saveSidecarLyrics } = await import("./lyricsService.ts");
-    void saveSidecarLyrics(committedFinalPath, {
-      artist: job.artistName,
-      title: job.trackName,
-      album: job.albumName || album,
-    }).catch((error: unknown) =>
-      logger.warn("lyrics", "Could not save the track's lyrics", {
-        path: committedFinalPath,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    );
-  }
-
-  if (committedFinalPath) {
-    scheduleLibraryScan({
-      includeReadOnly: false,
-      changedPaths: [committedFinalPath],
-    });
-  }
-
+  await runCommittedTrackPostActions(job, committedFinalPath, albumName);
   if (onSuccess) await onSuccess();
-  emitPluginEvent("download.finished", {
-    track: {
-      title: job.trackName ?? null,
-      artist: job.artistName ?? null,
-      album: job.albumName || album || null,
-      mbid: job.trackMbid ?? null,
-      path: committedFinalPath,
-    },
-    source: job.downloadSource ?? null,
-  });
-
-  if (committedFinalPath) {
-    const { notifyTrackAdded } = await import("./notificationService.ts");
-    notifyTrackAdded({
-      trackName: job.trackName,
-      artistName: job.artistName,
-      albumName: job.albumName || album,
-      filePath: committedFinalPath,
-    });
-  }
-
-  recordTrackJobCompleted(job);
-  if (job.requestGroupId && committedFinalPath)
-    await recordRequestGroupDownloaded(job.requestGroupId, committedFinalPath);
+  recordTrackJobCompleted(downloadTracker.getJob(job.id) ?? job);
+  await notifyCompletedTrack(job, committedFinalPath, albumName);
   return true;
 }
 

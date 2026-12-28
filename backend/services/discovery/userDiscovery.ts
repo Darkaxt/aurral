@@ -1,22 +1,29 @@
+import { hiddenArtistKeys } from "../../../lib/discoveryFeedback.ts";
+import {
+  getArtistByMbid,
+  getCachedArtistsByMbid,
+  isMetadataNotFoundError,
+} from "../providers/metadataProvider.ts";
+import { similarScoreToMatch } from "../providers/metadataMappers.ts";
 import { dbOps } from "../../db/helpers/index.ts";
 import { MUSIC_DATA_SOURCE } from "../musicDataSource/index.ts";
 import { DISCOVERY_REFRESH_MS, getDiscoveryMode } from "./helpers.ts";
-import {
-  getBlockedArtistKeys,
-  getDiscoveryFeedback,
-  type DiscoveryFeedbackEntry,
-} from "./feedback.ts";
+import { getDiscoveryFeedback, type DiscoveryFeedbackEntry } from "./feedback.ts";
 import { getBlockedTagKeys, hasBlockedTag, withoutBlockedTags } from "./blockedTags.ts";
 import { getDiscoveryCache, getDiscoveryRefreshState } from "./persistence.ts";
 import { getUserDiscoveryNamespace, requestUserDiscoveryRefresh } from "./userRefreshRequests.ts";
 import {
   serveRecommendations,
+  hasPersonalSeeds,
+  addRecommendationCandidate,
+  finalizeRecommendationAccumulator,
+  type RecommendationAccumulator,
   STARTER_SEED_SOURCE,
   withArtistRouteId,
   type DiscoveryRecommendation,
 } from "./recommendationPipeline.ts";
 import { matchesArtistKeys, type ArtistMatchFields } from "../../../lib/artistMatch.ts";
-import { getLibraryArtistKeys } from "./artistKeys.ts";
+import { artistKeySetSignature, getUserKnownArtistKeys } from "./knownArtists.ts";
 
 type VisibleArtist = ArtistMatchFields & { tags?: unknown };
 
@@ -31,7 +38,8 @@ const getServedRecommendations = ({
   source,
   feedback,
   discoveryMode,
-  library,
+  feed,
+  knownSignature,
   blockedTags,
   isVisible,
 }: {
@@ -44,7 +52,8 @@ const getServedRecommendations = ({
   };
   feedback: DiscoveryFeedbackEntry[];
   discoveryMode: string;
-  library: ReturnType<typeof getLibraryArtistKeys>;
+  feed: boolean;
+  knownSignature: string;
   blockedTags: Set<string>;
   isVisible: (artist: VisibleArtist) => boolean;
 }) => {
@@ -53,17 +62,19 @@ const getServedRecommendations = ({
     source.lastUpdated,
     source.discoveryRunId,
     discoveryMode,
-    library.signature,
+    knownSignature,
     feedback.map((entry) => `${entry.id}:${entry.action}`).join(","),
     [...blockedTags].join(","),
   ].join("|");
-  const cached = servedRecommendationsByUser.get(userId);
+  const cacheId = feed ? `feed:${userId}` : userId;
+  const cached = servedRecommendationsByUser.get(cacheId);
   if (cached?.key === key) return cached.recommendations;
   const recommendations = serveRecommendations((source.recommendations || []).filter(isVisible), {
     feedback,
     discoveryMode,
+    feedPosition: feed ? 0 : undefined,
   });
-  servedRecommendationsByUser.set(userId, { key, recommendations });
+  servedRecommendationsByUser.set(cacheId, { key, recommendations });
   return recommendations;
 };
 
@@ -74,7 +85,7 @@ const ensureUserRefresh = (
   const refreshState = getDiscoveryRefreshState(userCache.metadata);
   if (refreshState.pending || refreshState.running) return;
   const lastUpdatedMs = Date.parse(userCache.lastUpdated || "") || 0;
-  const finishedAt = Number(userCache.metadata?.refreshFinishedAt) || 0;
+  const finishedAt = Number(userCache.metadata.refreshFinishedAt) || 0;
   const needsRefresh = !lastUpdatedMs || Date.now() - lastUpdatedMs > DISCOVERY_REFRESH_MS;
   if (!needsRefresh || Date.now() - finishedAt < FAILED_REFRESH_BACKOFF_MS) return;
   requestUserDiscoveryRefresh(userId, {
@@ -124,17 +135,46 @@ export function getDiscoveryStatus(userId: number | null) {
   const user = getDiscoveryRefreshState(userSource?.metadata);
   const active = describeActiveRefresh(global, user);
   const latestFinished = user.finishedAt > global.finishedAt ? user : global;
+  const lastUpdated = userSource?.lastUpdated || globalSource.lastUpdated || null;
+  if (active) {
+    return {
+      isUpdating: true,
+      updatePhase: active.updatePhase,
+      updateProgress: active.updateProgress,
+      updateProgressMessage: active.updateProgressMessage,
+      lastUpdated,
+      error: null,
+    };
+  }
   return {
-    isUpdating: Boolean(active),
-    updatePhase: active?.updatePhase || null,
-    updateProgress: active?.updateProgress ?? null,
-    updateProgressMessage: active?.updateProgressMessage || null,
-    lastUpdated: userSource?.lastUpdated || globalSource.lastUpdated || null,
-    error: active ? null : latestFinished.error,
+    isUpdating: false,
+    updatePhase: null,
+    updateProgress: null,
+    updateProgressMessage: null,
+    lastUpdated,
+    error: latestFinished.error,
   };
 }
 
-export function getUserDiscovery(userId: number | null, limit = 50, offset = 0) {
+function buildUserDiscoveryMetadata(
+  source: Partial<ReturnType<typeof getDiscoveryCache>>,
+  blockedTags: Set<string>,
+) {
+  return {
+    basedOn: (source.basedOn || []).filter((seed) => seed.source !== STARTER_SEED_SOURCE),
+    topTags: withoutBlockedTags(source.topTags || [], blockedTags),
+    topGenres: withoutBlockedTags(source.topGenres || [], blockedTags),
+    lastUpdated: source.lastUpdated || null,
+    recommendationQuality: source.recommendationQuality || null,
+    isEnriching: source.isEnriching === true,
+    discoveryRunId: source.discoveryRunId || null,
+    enrichmentStartedAt: source.enrichmentStartedAt || null,
+    enrichmentCompletedAt: source.enrichmentCompletedAt || null,
+    enrichmentProgressMessage: source.enrichmentProgressMessage || null,
+  };
+}
+
+function discoveryContext(userId: number | null) {
   const globalCache = getDiscoveryCache();
   const namespace = userId != null ? getUserDiscoveryNamespace(userId) : null;
   const userCache = namespace ? dbOps.getDiscoveryCache(namespace) : null;
@@ -146,46 +186,131 @@ export function getUserDiscovery(userId: number | null, limit = 50, offset = 0) 
 
   const feedbackUserId = userId ?? "global";
   const feedback = getDiscoveryFeedback(feedbackUserId);
-  const blockedKeys = getBlockedArtistKeys(feedbackUserId, feedback);
+  const blockedKeys = hiddenArtistKeys(feedback);
+  const likedArtists = feedback
+    .filter((entry) => entry.action === "more_like_this")
+    .map((entry) => ({ mbid: entry.artistId, artistName: entry.artistName }));
   const blockedTags = getBlockedTagKeys(userId);
-  const library = getLibraryArtistKeys();
+  const knownKeys = getUserKnownArtistKeys(userId, [...(source.basedOn || []), ...likedArtists]);
+  const knownSignature = artistKeySetSignature(knownKeys);
   const discoveryMode = getDiscoveryMode(userId);
+  const isNotBlocked = (artist: VisibleArtist) =>
+    !matchesArtistKeys(artist, blockedKeys) && !hasBlockedTag(artist.tags, blockedTags);
   const isVisible = (artist: VisibleArtist) =>
-    !matchesArtistKeys(artist, library.keys) &&
-    !matchesArtistKeys(artist, blockedKeys) &&
-    !hasBlockedTag(artist.tags, blockedTags);
+    isNotBlocked(artist) && !matchesArtistKeys(artist, knownKeys);
 
+  return {
+    globalCache,
+    source,
+    feedbackUserId,
+    feedback,
+    blockedTags,
+    knownSignature,
+    discoveryMode,
+    isNotBlocked,
+    isVisible,
+  };
+}
+
+async function getExploreSeeds(ids: string[], signal: AbortSignal) {
+  const artists = await getCachedArtistsByMbid(ids);
+  const consumed = [...artists.keys()];
+  if (!consumed.length && ids[0]) {
+    const first = ids[0];
+    try {
+      artists.set(first, await getArtistByMbid(first, { signal }));
+    } catch (error) {
+      if (!isMetadataNotFoundError(error)) throw error;
+    }
+    consumed.push(first);
+  }
+  return { artists, consumed };
+}
+
+export async function exploreRelatedArtists(
+  userId: number,
+  ids: string[],
+  signal: AbortSignal,
+  feedPosition?: number,
+) {
+  const { artists, consumed } = await getExploreSeeds(ids, signal);
+  const { source, feedback, isNotBlocked, isVisible } = discoveryContext(userId);
+  const genres = (source.topGenres ?? []).filter(
+    (genre): genre is string => typeof genre === "string",
+  );
+  const profileTagWeights = new Map(
+    genres.map((genre, index) => [genre, 1 - index / genres.length]),
+  );
+  const pool: RecommendationAccumulator = new Map();
+  for (const artist of artists.values()) {
+    if (!isNotBlocked({ ...artist, tags: artist.genres })) continue;
+    for (const related of artist.similar) {
+      if (!related.id || !isVisible({ ...related, tags: related.genres })) continue;
+      addRecommendationCandidate(pool, {
+        candidate: {
+          mbid: related.id,
+          name: related.name,
+          image: related.image,
+          match: similarScoreToMatch(related.score),
+          discoveryDepth: 2,
+        },
+        seed: { artistName: artist.name, source: "similar", weight: 0.6 },
+        sourceTags: related.genres ?? [],
+        profileTagWeights,
+      });
+    }
+  }
+  const ranked = finalizeRecommendationAccumulator(pool, pool.size);
+  return {
+    consumed,
+    recommendations: serveRecommendations(ranked, {
+      feedback,
+      feedPosition: feedPosition ?? source.recommendations?.length ?? 0,
+    }),
+  };
+}
+
+export function getUserDiscovery(
+  userId: number | null,
+  limit = 50,
+  offset = 0,
+  ranking: "standard" | "feed" = "standard",
+) {
+  const {
+    globalCache,
+    source,
+    feedbackUserId,
+    feedback,
+    blockedTags,
+    knownSignature,
+    discoveryMode,
+    isNotBlocked,
+    isVisible,
+  } = discoveryContext(userId);
   const recommendations = getServedRecommendations({
     userId: feedbackUserId,
+    feed: ranking === "feed",
     source,
     feedback,
     discoveryMode,
-    library,
+    knownSignature,
     blockedTags,
     isVisible,
   });
-  const globalTop = (globalCache.globalTop || []).filter(isVisible).map(withArtistRouteId);
+  const globalTop = globalCache.globalTop.filter(isNotBlocked).map(withArtistRouteId);
 
   const limitClamped = Math.max(limit, 1);
   const offsetClamped = Math.max(offset, 0);
 
   return {
+    personalized: source.namespace !== "global" && hasPersonalSeeds(source.basedOn),
     body: {
       recommendations: limit
         ? recommendations.slice(offsetClamped, offsetClamped + limitClamped)
         : recommendations,
       recommendationCount: recommendations.length,
       globalTop,
-      basedOn: (source.basedOn || []).filter((seed) => seed.source !== STARTER_SEED_SOURCE),
-      topTags: withoutBlockedTags(source.topTags || [], blockedTags),
-      topGenres: withoutBlockedTags(source.topGenres || [], blockedTags),
-      lastUpdated: source.lastUpdated || null,
-      recommendationQuality: source.recommendationQuality || null,
-      isEnriching: source.isEnriching === true,
-      discoveryRunId: source.discoveryRunId || null,
-      enrichmentStartedAt: source.enrichmentStartedAt || null,
-      enrichmentCompletedAt: source.enrichmentCompletedAt || null,
-      enrichmentProgressMessage: source.enrichmentProgressMessage || null,
+      ...buildUserDiscoveryMetadata(source, blockedTags),
       configured: true,
       provider: MUSIC_DATA_SOURCE,
       discoveryMode,

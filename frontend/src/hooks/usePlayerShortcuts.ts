@@ -13,7 +13,7 @@ export const PLAYER_SHORTCUTS = {
 const PLAYER_STAGE = "[data-player-stage]";
 
 const KEY_HANDLERS = [
-  "input",
+  "input:not([type='range'])",
   "textarea",
   "select",
   "[contenteditable]:not([contenteditable='false'])",
@@ -23,14 +23,14 @@ const KEY_HANDLERS = [
   "[role='menubar']",
   "[role='listbox']",
   "[role='combobox']",
-  "[role='slider']",
   "[role='spinbutton']",
   "[role='tablist']",
   "[role='radiogroup']",
-  "[role='grid']",
   "[role='tree']",
   "[aria-roledescription='sortable']",
 ].join(",");
+
+const SLIDERS = "input[type='range'],[role='slider']";
 
 const SPACE_ACTIVATED = [
   "button",
@@ -52,48 +52,112 @@ function scrollsSideways(element: Element | null) {
   return ["auto", "scroll"].includes(window.getComputedStyle(element).overflowX);
 }
 
-function shortcutFor(event: KeyboardEvent) {
-  if (event.defaultPrevented || event.isComposing) return null;
-  if (event.ctrlKey || event.metaKey || event.altKey) return null;
-  const target = event.target instanceof Element ? event.target : null;
-  const handler = target?.closest(KEY_HANDLERS);
-  if (handler && !handler.matches(PLAYER_STAGE)) return null;
-  if (document.querySelector(`[aria-modal='true']:not(${PLAYER_STAGE})`)) return null;
+const LETTER_SHORTCUTS: Record<string, "mute" | "lyrics" | "fullscreen"> = {
+  m: "mute",
+  l: "lyrics",
+  f: "fullscreen",
+};
 
-  if (event.key === " ") {
-    if (event.shiftKey || event.repeat || target?.closest(SPACE_ACTIVATED)) return null;
-    return "playPause";
+type KeyTarget = { closest(selector: string): { matches(selector: string): boolean } | null };
+
+export function keyOwnedByTarget(key: string, target: KeyTarget | null) {
+  const handler = target?.closest(KEY_HANDLERS);
+  if (handler && !handler.matches(PLAYER_STAGE)) return true;
+  return (key === "ArrowLeft" || key === "ArrowRight") && Boolean(target?.closest(SLIDERS));
+}
+
+function isShortcutBlocked(event: KeyboardEvent, target: Element | null) {
+  if (event.defaultPrevented || event.isComposing) return true;
+  if (event.ctrlKey || event.metaKey || event.altKey) return true;
+  if (keyOwnedByTarget(event.key, target)) return true;
+  return Boolean(document.querySelector(`[aria-modal='true']:not(${PLAYER_STAGE})`));
+}
+
+function arrowShortcutFor(event: KeyboardEvent, target: Element | null) {
+  if (event.shiftKey) {
+    if (event.repeat) return null;
+    return event.key === "ArrowLeft" ? "previous" : "next";
   }
+  if (scrollsSideways(target)) return null;
+  return event.key === "ArrowLeft" ? "seekBack" : "seekForward";
+}
+
+type SpaceTarget = { closest(selector: string): unknown };
+
+export function spaceShortcutFor(
+  event: Pick<KeyboardEvent, "shiftKey" | "repeat">,
+  target: SpaceTarget | null,
+  pointerFocused: unknown,
+) {
+  if (event.shiftKey || event.repeat) return null;
+  const control = target?.closest(SPACE_ACTIVATED);
+  if (control && control !== pointerFocused) return null;
+  return "playPause" as const;
+}
+
+type FocusTarget = { matches(selector: string): boolean; closest(selector: string): unknown };
+
+export function focusedWithoutKeyboard(current: unknown, target: FocusTarget | null) {
+  const control = target?.closest(SPACE_ACTIVATED) ?? null;
+  if (!target || !control || control === current) return control;
+  try {
+    return target.matches(":focus-visible") ? null : control;
+  } catch {
+    return null;
+  }
+}
+
+function shortcutFor(event: KeyboardEvent, pointerFocused: unknown) {
+  const target = event.target instanceof Element ? event.target : null;
+  if (isShortcutBlocked(event, target)) return null;
+  if (event.key === " ") return spaceShortcutFor(event, target, pointerFocused);
   if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-    if (event.shiftKey) {
-      if (event.repeat) return null;
-      return event.key === "ArrowLeft" ? "previous" : "next";
-    }
-    if (scrollsSideways(target)) return null;
-    return event.key === "ArrowLeft" ? "seekBack" : "seekForward";
+    return arrowShortcutFor(event, target);
   }
-  if ((event.key === "m" || event.key === "M") && !event.shiftKey && !event.repeat) return "mute";
-  if ((event.key === "l" || event.key === "L") && !event.shiftKey && !event.repeat) return "lyrics";
-  if ((event.key === "f" || event.key === "F") && !event.shiftKey && !event.repeat)
-    return "fullscreen";
-  return null;
+  if (event.shiftKey || event.repeat) return null;
+  return LETTER_SHORTCUTS[event.key.toLowerCase()] ?? null;
 }
 
 type PlayerShortcut = NonNullable<ReturnType<typeof shortcutFor>>;
 
 export function usePlayerShortcuts(enabled: boolean, actions: Record<PlayerShortcut, () => void>) {
   const actionsRef = useRef(actions);
-  actionsRef.current = actions;
+  const pointerFocusedRef = useRef<unknown>(null);
+  useEffect(() => {
+    actionsRef.current = actions;
+  });
 
   useEffect(() => {
-    if (!enabled) return undefined;
+    if (!enabled) {
+      pointerFocusedRef.current = null;
+      return undefined;
+    }
+    const focused = (target: EventTarget | null) => (target instanceof Element ? target : null);
+    pointerFocusedRef.current = focusedWithoutKeyboard(null, focused(document.activeElement));
+    const handlePointerDown = (event: PointerEvent) => {
+      pointerFocusedRef.current = focused(event.target)?.closest(SPACE_ACTIVATED) ?? null;
+    };
+    const handleFocusIn = (event: FocusEvent) => {
+      pointerFocusedRef.current = focusedWithoutKeyboard(
+        pointerFocusedRef.current,
+        focused(event.target),
+      );
+    };
     const handleKeyDown = (event: KeyboardEvent) => {
-      const shortcut = shortcutFor(event);
+      if (event.key === "Tab") pointerFocusedRef.current = null;
+      const shortcut = shortcutFor(event, pointerFocusedRef.current);
       if (!shortcut) return;
       event.preventDefault();
-      actionsRef.current[shortcut]?.();
+      actionsRef.current[shortcut]();
     };
+    document.addEventListener("pointerdown", handlePointerDown, true);
+    document.addEventListener("focusin", handleFocusIn, true);
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    return () => {
+      pointerFocusedRef.current = null;
+      document.removeEventListener("pointerdown", handlePointerDown, true);
+      document.removeEventListener("focusin", handleFocusIn, true);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
   }, [enabled]);
 }

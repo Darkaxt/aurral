@@ -1,4 +1,7 @@
-import { downloadTracker } from "../../../services/downloadJobs/downloadTracker.ts";
+import {
+  downloadTracker,
+  linksLibraryFileIntoFlow,
+} from "../../../services/downloadJobs/downloadTracker.ts";
 import { asAppError } from "../../../../lib/errors.ts";
 import { DEFAULT_FLOW_SIZE } from "../../../../lib/flows.ts";
 import { flowPlaylistConfig } from "../../../services/playlists/flowPlaylistConfig.ts";
@@ -12,7 +15,13 @@ import {
 import { splitFlowTotal } from "../../../../lib/flows.ts";
 import { logger } from "../../../services/logger.ts";
 import { isDownloadJobCancelled } from "../../../services/downloadJobs/downloadCancellation.ts";
-import { hasPermission } from "../../../services/auth.ts";
+import { canAccessCollections } from "../../../../lib/permissions.ts";
+import {
+  canAccessJob,
+  canAccessJobType,
+  canControlJob,
+  canAccessPlaylistType,
+} from "../../../services/downloadJobs/jobAccess.ts";
 import { requirePermission } from "../../../middleware/guards.ts";
 import { createMiddleware } from "hono/factory";
 import * as v from "valibot";
@@ -20,11 +29,14 @@ import type { Context } from "hono";
 import type { DownloadJob } from "../../../services/downloadJobs/downloadTracker.ts";
 import type { AppEnv, RequestUser } from "../../../middleware/requestUser.ts";
 
+export const requireFlowAccess = requirePermission("accessFlows");
+export const requireCollectionAccess = requirePermission("accessPlaylists", "accessFlows");
+export const requireDownload = requirePermission("addAlbum");
 export const requirePlaylistAccess = requirePermission("accessPlaylists");
 
 export const requirePlaylistAccessIfSignedIn = createMiddleware<AppEnv>(async (c, next) => {
   const user = c.get("user");
-  if (user && !hasPermission(user, "accessPlaylists")) {
+  if (user && !canAccessCollections(user)) {
     return c.json({ error: "Forbidden", message: "Permission required: accessPlaylists" }, 403);
   }
   await next();
@@ -100,14 +112,14 @@ export const markFlowMutationToken = (flowId: string) => {
 type FlowMutation = ReturnType<typeof markFlowMutationToken>;
 
 export const isFlowMutationTokenCurrent = (mutation: FlowMutation) =>
-  Boolean(mutation?.token) &&
+  Boolean(mutation.token) &&
   getLatestPlaylistOperationToken(mutation.tokenScope) === mutation.token;
 
 export const restoreFlowMutationToken = (mutation: FlowMutation) =>
   restorePlaylistOperationToken({
-    scope: mutation?.tokenScope,
-    token: mutation?.token,
-    previousToken: mutation?.previousToken,
+    scope: mutation.tokenScope,
+    token: mutation.token,
+    previousToken: mutation.previousToken,
   });
 
 export const getAccessibleFlow = (user: RequestUser | undefined, flowId: string) =>
@@ -116,32 +128,7 @@ export const getAccessibleFlow = (user: RequestUser | undefined, flowId: string)
 export const getAccessibleStaticPlaylist = (user: RequestUser | undefined, playlistId: string) =>
   flowPlaylistConfig.getStaticPlaylistForUser(user, playlistId);
 
-export const canAccessPlaylistType = (
-  user: RequestUser | undefined,
-  playlistType: string | null | undefined,
-) => {
-  const key = String(playlistType || "").trim();
-  if (!key) return false;
-  const flow = flowPlaylistConfig.getFlow(key);
-  if (flow) {
-    return flowPlaylistConfig.canUserAccessFlow(user, flow);
-  }
-  const staticPlaylist = flowPlaylistConfig.getStaticPlaylist(key);
-  if (staticPlaylist) {
-    return flowPlaylistConfig.canUserAccessStaticPlaylist(user, staticPlaylist);
-  }
-  return false;
-};
-
-export const canAccessJob = (user: RequestUser | undefined, job: DownloadJob) =>
-  canAccessPlaylistType(user, job.playlistType) ||
-  flowPlaylistConfig
-    .getStaticPlaylistsForUser(user)
-    .some((playlist) =>
-      playlist.tracks?.some(
-        (track) => String(track?.canonicalJobId || "") === String(job.id || ""),
-      ),
-    );
+export { canAccessJob };
 
 export const canManagePlaylistType = (
   user: RequestUser | undefined,
@@ -156,20 +143,21 @@ export const canManagePlaylistType = (
 export const ownerOnly = <E extends AppEnv>(c: Context<E>) =>
   c.json({ error: "Only the playlist owner can change this" }, 403);
 
-export const LIBRARY_JOB_TYPE = "library";
-
-export const canAccessJobType = (
-  user: RequestUser | undefined,
-  playlistType: string | null | undefined,
-) => playlistType === LIBRARY_JOB_TYPE || canAccessPlaylistType(user, playlistType);
-
 export const filterJobsForUser = <T extends Pick<DownloadJob, "playlistId" | "playlistType">>(
   user: RequestUser | undefined,
   jobs: T[] | null | undefined,
-) =>
-  (Array.isArray(jobs) ? jobs : []).filter((job) =>
-    canAccessJobType(user, job?.playlistId || job?.playlistType),
-  );
+) => {
+  if (!Array.isArray(jobs) || jobs.length === 0) return [];
+  const accessByType = new Map<string, boolean>();
+  return jobs.filter((job) => {
+    const key = job.playlistId || job.playlistType || "";
+    const cached = accessByType.get(key);
+    if (cached !== undefined) return cached;
+    const allowed = canAccessJobType(user, key);
+    accessByType.set(key, allowed);
+    return allowed;
+  });
+};
 
 export const queueFlowSideEffect = (kind: string, labelPrefix: string, flowId: string) => {
   const mutation = markFlowMutationToken(flowId);
@@ -201,9 +189,20 @@ export function canAccessJobThroughPlaylist(
   if (job.playlistType === safePlaylistId || job.playlistId === safePlaylistId) return true;
   const staticPlaylist = flowPlaylistConfig.getStaticPlaylist(safePlaylistId);
   return (
-    staticPlaylist?.tracks?.some(
-      (track) => String(track?.canonicalJobId || "") === String(job.id || ""),
+    staticPlaylist?.tracks.some(
+      (track) => String(track.canonicalJobId || "") === String(job.id || ""),
     ) === true
+  );
+}
+
+export function canChangeJobThroughPlaylist(
+  user: RequestUser,
+  job: DownloadJob,
+  playlistId: unknown,
+) {
+  return (
+    (job.playlistType !== "library" || canControlJob(user, job)) &&
+    canAccessJobThroughPlaylist(user, job, playlistId)
   );
 }
 
@@ -219,7 +218,7 @@ export const enqueueResearchTrack = async <E extends AppEnv>(
   }
 
   const job = downloadTracker.getJob(jobId);
-  if (!job || !canAccessJobThroughPlaylist(user, job, playlistId)) {
+  if (!job || !canChangeJobThroughPlaylist(user, job, playlistId)) {
     return c.json({ error: "Track not found" }, 404);
   }
 
@@ -237,6 +236,12 @@ export const enqueueResearchTrack = async <E extends AppEnv>(
   }
   if (downloadTracker.findActiveUpgradeJob(job)) {
     return c.json({ error: "A search for this track is already running" }, 409);
+  }
+  if (linksLibraryFileIntoFlow(job)) {
+    return c.json(
+      { error: "This song plays a file from your Library, so the flow can't replace it." },
+      409,
+    );
   }
 
   const result = await playlistOperationQueue.enqueuePayload({

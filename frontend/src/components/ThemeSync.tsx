@@ -6,16 +6,20 @@ import { useThemeDocument } from "../hooks/useThemeDocument.ts";
 import { parseResponse } from "hono/client";
 import { usersClient } from "../utils/api/clients/users.ts";
 import { extractArtworkAccent } from "../utils/imageColors.ts";
-import { setArtworkColor, startThemeAccountSync } from "../utils/theme.ts";
+import { initializeTheme, setArtworkColor, startThemeAccountSync } from "../utils/theme.ts";
 
 export default function ThemeSync() {
+  useEffect(() => {
+    initializeTheme();
+  }, []);
   const { isAuthenticated, user } = useAuth();
   const { currentTrack } = useAudioQueue();
   const { showError } = useToast();
   const { matchArtwork } = useThemeDocument();
+  const rawUserId = user?.id != null ? Number(user.id) : null;
   const userId =
-    isAuthenticated && Number.isSafeInteger(Number(user?.id)) && Number(user!.id) > 0
-      ? Number(user!.id)
+    isAuthenticated && rawUserId !== null && Number.isSafeInteger(rawUserId) && rawUserId > 0
+      ? rawUserId
       : null;
   const artwork = matchArtwork ? currentTrack?.artwork || null : null;
 

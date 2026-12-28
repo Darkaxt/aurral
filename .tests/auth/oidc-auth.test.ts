@@ -1,4 +1,5 @@
 import { requireFixture } from "../playlists/fixtures.ts";
+import { hashPassword } from "../../backend/services/passwordHash.ts";
 import { signedInAs } from "../helpers/honoApp.ts";
 import { test, beforeEach, afterAll, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
@@ -21,6 +22,7 @@ const [
   oidcModule,
   { api },
   { default: sso },
+  { default: subsonic },
 ] = await setupIsolatedBackend(
   "oidc-auth",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -30,6 +32,7 @@ const [
   () => import("../../backend/services/oidcAuth.ts"),
   () => import("../../backend/routes/api.ts"),
   () => import("../../backend/routes/sso.ts"),
+  () => import("../../backend/routes/subsonic.ts"),
 );
 
 const { dbOps, userOps, userIdentityOps } = dbHelpers;
@@ -106,7 +109,9 @@ function resetOidcEnv() {
   delete process.env.OIDC_ADMIN_USERS;
   delete process.env.OIDC_GROUPS_CLAIM;
   delete process.env.OIDC_ADMIN_GROUPS;
+  delete process.env.OIDC_ALLOWED_GROUPS;
   delete process.env.OIDC_LOGOUT_URL;
+  delete process.env.OIDC_ONLY;
   delete process.env.OIDC_TOKEN_ENDPOINT_AUTH_METHOD;
   delete process.env.AUTH_PROXY_ENABLED;
   delete process.env.AUTH_PROXY_HEADER;
@@ -289,7 +294,59 @@ test("OIDC bootstrap exposes logout URL when configured", () => {
   assert.deepEqual(getOidcBootstrapInfo(), {
     oidcEnabled: true,
     oidcLogoutUrl: "https://auth.example.com/logout",
+    oidcOnly: false,
   });
+});
+
+test("OIDC_ONLY refuses password sign-in only while OIDC is fully configured", async () => {
+  userOps.createUser("alice", hashPassword("password123"), "user", null);
+  const app = signedInAs(undefined).route("/", api);
+  const signIn = () =>
+    app.request("/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: "alice", password: "password123" }),
+    });
+  const basic = {
+    headers: { authorization: `Basic ${Buffer.from("alice:password123").toString("base64")}` },
+  };
+  const basicUser = () => authModule.resolveRequestUser(basic)?.username;
+  const subsonicPing = async () => {
+    const query = new URLSearchParams({
+      u: "alice",
+      p: "password123",
+      v: "1.16.1",
+      c: "test",
+      f: "json",
+    });
+    const response = await subsonic.request(`/rest/ping.view?${query}`);
+    const pong = v.object({ "subsonic-response": v.object({ status: v.string() }) });
+    return v.parse(pong, await response.json())["subsonic-response"].status;
+  };
+
+  enableOidcEnv({ OIDC_ONLY: "true" });
+  const refused = await signIn();
+  assert.equal(refused.status, 403);
+  const body: unknown = await refused.json();
+  assert.deepEqual(body, {
+    error: "password_sign_in_disabled",
+    message: "Password sign-in is turned off. Sign in with SSO.",
+  });
+  assert.equal(getOidcBootstrapInfo().oidcOnly, true);
+  assert.equal(basicUser(), undefined);
+  assert.equal(authModule.resolveTokenUser(basic), null);
+  assert.equal(await subsonicPing(), "ok");
+
+  resetOidcEnv();
+  process.env.OIDC_ENABLED = "true";
+  process.env.OIDC_ONLY = "true";
+  assert.equal((await signIn()).status, 200);
+  assert.equal(getOidcBootstrapInfo().oidcOnly, false);
+
+  resetOidcEnv();
+  enableOidcEnv();
+  assert.equal((await signIn()).status, 200);
+  assert.equal(basicUser(), "alice");
 });
 
 test("OIDC callback issues a cookie-bound one-time session exchange", async () => {
@@ -297,7 +354,7 @@ test("OIDC callback issues a cookie-bound one-time session exchange", async () =
 
   try {
     const callback = await handleOidcCallback(
-      { state: pending.state, code: "authorization-code" },
+      { state: pending.state, code: "authorization-code", error: undefined },
       pending.cookie,
     );
     assert.ok(callback.code);
@@ -411,6 +468,10 @@ test("an app's OIDC login returns to the app and trades its code with the PKCE v
     for (const query of [
       `app_redirect=https://evil.example/sso&code_challenge=${challenge}`,
       `app_redirect=aurralpocket://sso/&code_challenge=${challenge}`,
+      `app_redirect=http://127.0.0.1:4321/wrong&code_challenge=${challenge}`,
+      `app_redirect=http://127.0.0.1/api/auth/oidc/callback&code_challenge=${challenge}`,
+      `app_redirect=http://localhost:4321/api/auth/oidc/callback&code_challenge=${challenge}`,
+      `app_redirect=http://127.0.0.1:4321/api/auth/oidc/callback?foo=1&code_challenge=${challenge}`,
       "app_redirect=aurralpocket://sso",
       "app_redirect=aurralpocket://sso&code_challenge=short",
       `code_challenge=${challenge}`,
@@ -439,6 +500,50 @@ test("an app's OIDC login returns to the app and trades its code with the PKCE v
       { headers: { cookie: denied.cookie } },
     );
     assert.match(String(failed.headers.get("location")), /^aurralpocket:\/\/sso#error=/);
+
+    const loopbackRedirect = "http://127.0.0.1:45678/api/auth/oidc/callback";
+    const startDesktop = async () => {
+      const start = await app.request(
+        `/auth/oidc/login?app_redirect=${encodeURIComponent(loopbackRedirect)}&code_challenge=${challenge}`,
+      );
+      assert.equal(start.status, 302);
+      return {
+        redirect: new URL(String(start.headers.get("location"))),
+        cookie: requireFixture(String(start.headers.get("set-cookie")).split(";", 1)[0]),
+      };
+    };
+    const desktopPending = await createPendingOidcLogin({ start: startDesktop });
+    try {
+      const desktopCallback = await app.request(
+        `/sso/callback?state=${desktopPending.state}&code=authorization-code`,
+        { headers: { cookie: desktopPending.cookie } },
+      );
+      const desktopLocation = new URL(String(desktopCallback.headers.get("location")));
+      assert.equal(`${desktopLocation.origin}${desktopLocation.pathname}`, loopbackRedirect);
+      assert.equal(desktopLocation.hash, "");
+      const desktopCode = requireFixture(desktopLocation.searchParams.get("code"));
+      const desktopSignedIn = await exchange({ code: desktopCode, code_verifier: verifier });
+      assert.equal(desktopSignedIn.status, 200);
+      const { token: desktopToken } = v.parse(
+        v.object({ token: v.string() }),
+        await desktopSignedIn.json(),
+      );
+      assert.equal(getSessionByToken(desktopToken)?.user?.username, "callback-user-2");
+
+      const desktopDenied = await startDesktop();
+      const desktopFailed = await app.request(
+        `/sso/callback?state=${desktopDenied.redirect.searchParams.get("state")}&error=access_denied`,
+        { headers: { cookie: desktopDenied.cookie } },
+      );
+      const desktopErrorLocation = new URL(String(desktopFailed.headers.get("location")));
+      assert.equal(
+        `${desktopErrorLocation.origin}${desktopErrorLocation.pathname}`,
+        loopbackRedirect,
+      );
+      assert.ok(desktopErrorLocation.searchParams.get("error"));
+    } finally {
+      await desktopPending.close();
+    }
   } finally {
     await pending.close();
   }
@@ -561,6 +666,26 @@ test("OIDC groups claim ignores UserInfo-only admin groups", async () => {
   }
 });
 
+test("OIDC callback rejects a user outside the allowed groups without creating an account", async () => {
+  process.env.OIDC_GROUPS_CLAIM = "groups";
+  process.env.OIDC_ALLOWED_GROUPS = "media";
+  const pending = await createPendingOidcLogin({
+    idTokenClaims: { preferred_username: "outsider", groups: ["other"] },
+    userInfo: { sub: "oidc-subject", groups: ["media"] },
+  });
+
+  try {
+    await assert.rejects(
+      () =>
+        handleOidcCallback({ state: pending.state, code: "authorization-code" }, pending.cookie),
+      { status: 403 },
+    );
+    assert.equal(userOps.getUserByUsername("outsider"), null);
+  } finally {
+    await pending.close();
+  }
+});
+
 test("OIDC callback rejects an expired state without creating a session", async () => {
   const pending = await createPendingOidcLogin();
   const now = Date.now();
@@ -598,130 +723,85 @@ test("OIDC callback rejects a mismatched state without creating a session", asyn
   }
 });
 
-test("OIDC login falls back to the UserInfo endpoint when the ID token omits profile claims", async () => {
+async function createReusableOidcProvider({
+  getClaims,
+  userInfo,
+}: {
+  getClaims?: () => Record<string, unknown>;
+  userInfo?: Record<string, unknown>;
+} = {}) {
   let issuer: string;
   let nonce: string | null;
-  const discoveryServer = await createMockHttpServer((request, response) => {
+  const server = await createMockHttpServer((request, response) => {
+    response.writeHead(200, { "content-type": "application/json" });
     if (request.url === "/jwks") {
-      response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({ keys: [oidcKey] }));
       return;
     }
     if (request.method === "POST" && request.url === "/token") {
-      response.writeHead(200, { "content-type": "application/json" });
       response.end(
         JSON.stringify({
           access_token: "access-token",
           token_type: "Bearer",
-          id_token: createIdToken(issuer, nonce, {
-            preferred_username: undefined,
-            email: undefined,
-          }),
+          id_token: createIdToken(issuer, nonce, getClaims?.()),
         }),
       );
       return;
     }
-    if (request.url === "/userinfo") {
+    if (userInfo && request.url === "/userinfo") {
       assert.equal(request.headers.authorization, "Bearer access-token");
-      response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify({ sub: "oidc-subject", preferred_username: "authelia-user" }));
+      response.end(JSON.stringify(userInfo));
       return;
     }
-    response.writeHead(200, { "content-type": "application/json" });
     response.end(
       JSON.stringify({
         issuer,
         authorization_endpoint: `${issuer}authorize`,
         token_endpoint: `${issuer}token`,
-        userinfo_endpoint: `${issuer}userinfo`,
+        ...(userInfo && { userinfo_endpoint: `${issuer}userinfo` }),
         jwks_uri: `${issuer}jwks`,
       }),
     );
   });
-
-  try {
-    issuer = `${discoveryServer.url}/`;
-    enableOidcEnv({ OIDC_ISSUER: issuer, OIDC_REDIRECT_URI: `${issuer}callback` });
-
-    const { redirect, cookie } = await startLogin();
+  issuer = `${server.url}/`;
+  enableOidcEnv({ OIDC_ISSUER: issuer, OIDC_REDIRECT_URI: `${issuer}callback` });
+  const signIn = async (startOptions: Parameters<typeof startOidcLogin>[0] = {}) => {
+    const { redirect, cookie } = await startLogin(startOptions);
     nonce = redirect.searchParams.get("nonce");
     const state = redirect.searchParams.get("state");
     assert.ok(state);
-    const callback = await handleOidcCallback({ state, code: "authorization-code" }, cookie);
-    const session = exchangeOidcCallback(
-      callback.code,
-      exchangeRequest({
-        headers: { cookie, "user-agent": "test-agent" },
-        ip: "127.0.0.1",
-      }),
-    );
-    const loggedInUser = getSessionByToken(session.token)?.user;
+    return completeOidcLogin({ state, cookie });
+  };
+  const loginUser = async () => getSessionByToken((await signIn()).token)?.user;
+  return { signIn, loginUser, close: server.close };
+}
+
+test("OIDC login falls back to the UserInfo endpoint when the ID token omits profile claims", async () => {
+  const provider = await createReusableOidcProvider({
+    getClaims: () => ({ preferred_username: undefined, email: undefined }),
+    userInfo: { sub: "oidc-subject", preferred_username: "authelia-user" },
+  });
+  try {
     assert.equal(
-      loggedInUser?.username,
+      (await provider.loginUser())?.username,
       "authelia-user",
       "must resolve the username from UserInfo when the ID token carries none",
     );
   } finally {
-    await discoveryServer.close();
+    await provider.close();
   }
 });
 
 test("OIDC login resolves returning users by issuer+subject, not by username claim", async () => {
-  let issuer: string;
-  let nonce: string | null;
   let claimOverrides = {};
-  const discoveryServer = await createMockHttpServer((request, response) => {
-    response.writeHead(200, { "content-type": "application/json" });
-    if (request.url === "/jwks") {
-      response.end(JSON.stringify({ keys: [oidcKey] }));
-      return;
-    }
-    if (request.method === "POST" && request.url === "/token") {
-      response.end(
-        JSON.stringify({
-          access_token: "access-token",
-          token_type: "Bearer",
-          id_token: createIdToken(issuer, nonce, claimOverrides),
-        }),
-      );
-      return;
-    }
-    response.end(
-      JSON.stringify({
-        issuer,
-        authorization_endpoint: `${issuer}authorize`,
-        token_endpoint: `${issuer}token`,
-        jwks_uri: `${issuer}jwks`,
-      }),
-    );
-  });
-
+  const provider = await createReusableOidcProvider({ getClaims: () => claimOverrides });
   try {
-    issuer = `${discoveryServer.url}/`;
-    enableOidcEnv({ OIDC_ISSUER: issuer, OIDC_REDIRECT_URI: `${issuer}callback` });
-
-    const login = async () => {
-      const { redirect, cookie } = await startLogin();
-      nonce = redirect.searchParams.get("nonce");
-      const state = redirect.searchParams.get("state");
-      assert.ok(state);
-      const callback = await handleOidcCallback({ state, code: "authorization-code" }, cookie);
-      const session = exchangeOidcCallback(
-        callback.code,
-        exchangeRequest({
-          headers: { cookie, "user-agent": "test-agent" },
-          ip: "127.0.0.1",
-        }),
-      );
-      return getSessionByToken(session.token)?.user;
-    };
-
-    const firstUser = await login();
+    const firstUser = await provider.loginUser();
     assert.ok(firstUser?.id);
     assert.equal(userOps.getAllUsers().length, 1);
 
     claimOverrides = { preferred_username: "renamed-user" };
-    const secondUser = await login();
+    const secondUser = await provider.loginUser();
     assert.equal(secondUser?.id, firstUser.id, "same subject must resolve to the same user");
     assert.equal(
       secondUser?.username,
@@ -730,7 +810,7 @@ test("OIDC login resolves returning users by issuer+subject, not by username cla
     );
     assert.equal(userOps.getAllUsers().length, 1, "returning login must not create a second user");
   } finally {
-    await discoveryServer.close();
+    await provider.close();
   }
 });
 
@@ -763,55 +843,9 @@ test("OIDC provisioning auto-suffixes a colliding username instead of linking to
 });
 
 test("OIDC login owns role changes, preserves local permissions, and protects recovery accounts", async () => {
-  let issuer: string;
-  let nonce: string | null;
-  const discoveryServer = await createMockHttpServer((request, response) => {
-    response.writeHead(200, { "content-type": "application/json" });
-    if (request.url === "/jwks") {
-      response.end(JSON.stringify({ keys: [oidcKey] }));
-      return;
-    }
-    if (request.method === "POST" && request.url === "/token") {
-      response.end(
-        JSON.stringify({
-          access_token: "access-token",
-          token_type: "Bearer",
-          id_token: createIdToken(issuer, nonce),
-        }),
-      );
-      return;
-    }
-    response.end(
-      JSON.stringify({
-        issuer,
-        authorization_endpoint: `${issuer}authorize`,
-        token_endpoint: `${issuer}token`,
-        jwks_uri: `${issuer}jwks`,
-      }),
-    );
-  });
-
+  const provider = await createReusableOidcProvider();
   try {
-    issuer = `${discoveryServer.url}/`;
-    enableOidcEnv({ OIDC_ISSUER: issuer, OIDC_REDIRECT_URI: `${issuer}callback` });
-
-    const login = async () => {
-      const { redirect, cookie } = await startLogin();
-      nonce = redirect.searchParams.get("nonce");
-      const state = redirect.searchParams.get("state");
-      assert.ok(state);
-      const callback = await handleOidcCallback({ state, code: "authorization-code" }, cookie);
-      const session = exchangeOidcCallback(
-        callback.code,
-        exchangeRequest({
-          headers: { cookie, "user-agent": "test-agent" },
-          ip: "127.0.0.1",
-        }),
-      );
-      return getSessionByToken(session.token)?.user;
-    };
-
-    const user = await login();
+    const user = await provider.loginUser();
     assert.equal(user?.role, "user");
     assert.equal(userOps.getUserById(user.id)?.roleSource, "oidc");
 
@@ -826,21 +860,21 @@ test("OIDC login owns role changes, preserves local permissions, and protects re
       permissions: localPermissions,
     });
     const storedLocalPermissions = userOps.getUserById(user.id)?.permissions;
-    const demotedByOidc = await login();
+    const demotedByOidc = await provider.loginUser();
     assert.equal(demotedByOidc?.role, "user");
     assert.equal(userOps.getUserById(user.id)?.roleSource, "oidc");
     assert.deepEqual(userOps.getUserById(user.id)?.permissions, storedLocalPermissions);
 
     process.env.OIDC_ADMIN_USERS = "callback-user";
     userOps.updateUser(user.id, { role: "user", roleSource: "local" });
-    const promotedByOidc = await login();
+    const promotedByOidc = await provider.loginUser();
     assert.equal(promotedByOidc?.role, "admin");
     assert.equal(userOps.getUserById(user.id)?.roleSource, "oidc");
     assert.deepEqual(userOps.getUserById(user.id)?.permissions, storedLocalPermissions);
 
     db.prepare("UPDATE users SET is_protected = 1 WHERE id = ?").run(user.id);
     delete process.env.OIDC_ADMIN_USERS;
-    const loggedInAgain = await login();
+    const loggedInAgain = await provider.loginUser();
     assert.equal(
       loggedInAgain?.role,
       "admin",
@@ -848,12 +882,12 @@ test("OIDC login owns role changes, preserves local permissions, and protects re
     );
 
     userOps.updateUser(user.id, { status: "suspended" });
-    await assert.rejects(() => login(), {
+    await assert.rejects(() => provider.loginUser(), {
       status: 403,
       message: "This account has been suspended or disabled",
     });
   } finally {
-    await discoveryServer.close();
+    await provider.close();
   }
 });
 
@@ -938,46 +972,6 @@ test("OIDC login start names the issuer and the reason discovery failed", async 
     await notFound.close();
   }
 });
-
-async function createReusableOidcProvider() {
-  let issuer: string;
-  let nonce: string | null;
-  const server = await createMockHttpServer((request, response) => {
-    response.writeHead(200, { "content-type": "application/json" });
-    if (request.url === "/jwks") {
-      response.end(JSON.stringify({ keys: [oidcKey] }));
-      return;
-    }
-    if (request.method === "POST" && request.url === "/token") {
-      response.end(
-        JSON.stringify({
-          access_token: "access-token",
-          token_type: "Bearer",
-          id_token: createIdToken(issuer, nonce),
-        }),
-      );
-      return;
-    }
-    response.end(
-      JSON.stringify({
-        issuer,
-        authorization_endpoint: `${issuer}authorize`,
-        token_endpoint: `${issuer}token`,
-        jwks_uri: `${issuer}jwks`,
-      }),
-    );
-  });
-  issuer = `${server.url}/`;
-  enableOidcEnv({ OIDC_ISSUER: issuer, OIDC_REDIRECT_URI: `${issuer}callback` });
-  const signIn = async (startOptions: Parameters<typeof startOidcLogin>[0] = {}) => {
-    const { redirect, cookie } = await startLogin(startOptions);
-    nonce = redirect.searchParams.get("nonce");
-    const state = redirect.searchParams.get("state");
-    assert.ok(state);
-    return completeOidcLogin({ state, cookie });
-  };
-  return { signIn, close: server.close };
-}
 
 const linkTo = (userId: number): Parameters<typeof startOidcLogin>[0] => ({
   mode: "link",

@@ -1,4 +1,4 @@
-export type SubsonicEntry = {
+type SubsonicEntry = {
   id: string;
   name: string;
   title: string;
@@ -9,6 +9,14 @@ export type SubsonicEntry = {
   created: string;
   coverArt: string;
   starred: string;
+  playCount?: number;
+  played?: string;
+  replayGain?: {
+    trackGain?: number;
+    albumGain?: number;
+    trackPeak?: number;
+    albumPeak?: number;
+  };
   genre: string;
   musicBrainzId: string;
   artistImageUrl: string;
@@ -54,6 +62,15 @@ export type SubsonicPayload = {
   genres: { genre: { albumCount: number; songCount: number; value: string }[] };
   artistInfo: { similarArtist: SubsonicEntry[] };
   artistInfo2: { similarArtist: SubsonicEntry[]; largeImageUrl: string };
+  albumInfo: {
+    notes?: string;
+    musicBrainzId?: string;
+    lastFmUrl?: string;
+    smallImageUrl?: string;
+    mediumImageUrl?: string;
+    largeImageUrl?: string;
+  };
+  scanStatus: { scanning: boolean; count?: number };
   lyrics: { value: string };
   lyricsList: {
     structuredLyrics: {

@@ -4,10 +4,7 @@ import { downloadTracker } from "../../../services/downloadJobs/downloadTracker.
 import { downloadWorker } from "../../../services/downloadJobs/downloadWorker.ts";
 import { startDownloadPipelineWorker } from "../../../services/downloadPipelineWorker.ts";
 import { playlistManager } from "../../../services/playlists/playlistManager.ts";
-import {
-  flowPlaylistConfig,
-  invalidateFlowPlaylistConfigCache,
-} from "../../../services/playlists/flowPlaylistConfig.ts";
+import { flowPlaylistConfig } from "../../../services/playlists/flowPlaylistConfig.ts";
 import { playlistOperationQueue } from "../../../services/playlists/playlistOperationQueue.ts";
 import { clearAllDownloadJobs } from "../../../services/downloadJobs/downloadCancellationService.ts";
 import { logger } from "../../../services/logger.ts";
@@ -66,7 +63,6 @@ export default new Hono<AppEnv>()
   })
   .delete("/jobs/completed", requirePlaylistAccess, requireAdmin, (c) => {
     // minipc fork: saved playlists play their tracks through these jobs.
-    invalidateFlowPlaylistConfigCache();
     const cleared = downloadTracker.clearCompleted(flowPlaylistConfig.getJobIdsInStaticPlaylists());
     return c.json({ success: true, cleared }, 200);
   })

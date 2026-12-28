@@ -1,5 +1,10 @@
 import * as v from "valibot";
-import { buildPlaylistTrackIdentity, dedupePlaylistTracks } from "../playlists/playlistTracks.ts";
+import type { ShelfScope } from "../../../lib/browsePlaylists.ts";
+import {
+  buildPlaylistTrackIdentity,
+  dedupePlaylistTracks,
+  toSourceAddedAt,
+} from "../playlists/playlistTracks.ts";
 import {
   deezerErrorSchema,
   deezerPageSchema,
@@ -7,7 +12,7 @@ import {
   deezerSend,
   deezerTrackSchema,
 } from "../apiClients/deezer.ts";
-import { readMany, readOne } from "../integrationData.ts";
+import { lenient, readMany, readOne, type LooseIntegrationSchema } from "../integrationData.ts";
 import { dbOps } from "../../db/helpers/index.ts";
 import { mapWithConcurrency } from "../discovery/helpers.ts";
 import createCache from "../apiClients/simpleCache.ts";
@@ -120,7 +125,7 @@ export function validateDeezerPlaylistId(value: unknown) {
 }
 
 export async function deezerRequest<Schema extends v.GenericSchema>(
-  schema: Schema,
+  schema: LooseIntegrationSchema<Schema>,
   path: string,
   params: Record<string, string | number> = {},
 ) {
@@ -161,7 +166,7 @@ export async function deezerRequest<Schema extends v.GenericSchema>(
 }
 
 export async function deezerList<Schema extends v.GenericSchema>(
-  schema: Schema,
+  schema: LooseIntegrationSchema<Schema>,
   path: string,
   params: Record<string, string | number> = {},
 ) {
@@ -174,17 +179,20 @@ export async function deezerList<Schema extends v.GenericSchema>(
   };
 }
 
+const trimOrNull = (value: unknown) => String(value || "").trim() || null;
+
 const normalizePlaylistSummary = (playlist: DeezerPlaylist) => {
   const id = String(playlist.id);
   const name = String(playlist.title || "").trim();
   if (!PLAYLIST_ID_PATTERN.test(id) || !name) return null;
+  const curator = playlist.user?.name || playlist.creator?.name;
   return {
     id,
     name,
-    description: String(playlist.description || "").trim() || null,
+    description: trimOrNull(playlist.description),
     trackCount: Number(playlist.nb_tracks) || 0,
     artworkUrl: playlist.picture_big || playlist.picture_xl || null,
-    curator: String(playlist.user?.name || playlist.creator?.name || "").trim() || null,
+    curator: trimOrNull(curator),
   };
 };
 
@@ -201,13 +209,36 @@ const storedPlaylistsSchema: v.GenericSchema<unknown, PlaylistSummary[]> = v.arr
   }),
 );
 
-type DeezerTrack = v.InferOutput<typeof deezerTrackSchema>;
+const deezerPlaylistTrackSchema = v.looseObject({
+  ...deezerTrackSchema.entries,
+  time_add: lenient(v.number()),
+});
+
+type DeezerTrack = v.InferOutput<typeof deezerPlaylistTrackSchema>;
 
 const deezerIdKeys = (row: DeezerTrack) => [
   isrcKey(row.isrc),
   row.artist?.id ? `deezer-artist:${row.artist.id}` : null,
   row.album?.id ? `deezer-album:${row.album.id}` : null,
 ];
+
+const parseDeezerTrackRow = (row: DeezerTrack, ids: typeof NO_CATALOGUE_IDS) => {
+  const artistName = String(row.artist?.name || "").trim();
+  const trackName = String(row.title || "").trim();
+  if (!artistName || !trackName) return null;
+  const durationSeconds = Number(row.duration);
+  return {
+    artistName,
+    trackName,
+    albumName: trimOrNull(row.album?.title),
+    durationMs: durationSeconds > 0 ? durationSeconds * 1000 : null,
+    preview_url: deezerPreviewPath(row.id),
+    artworkUrl: row.album?.cover_medium || null,
+    deezerAlbumId: row.album?.id ? String(row.album.id) : null,
+    sourceAddedAt: toSourceAddedAt(Number(row.time_add) * 1000),
+    ...catalogueTrackIds(ids, deezerIdKeys(row)),
+  };
+};
 
 const normalizeTracks = (rows: DeezerTrack[], ids = NO_CATALOGUE_IDS) => {
   const stats = {
@@ -217,34 +248,32 @@ const normalizeTracks = (rows: DeezerTrack[], ids = NO_CATALOGUE_IDS) => {
     incomplete: 0,
     duplicate: 0,
   };
-  const excluded = [];
-  const raw = [];
-  const positions = [];
+  const excluded: {
+    position: number;
+    reason: string;
+    artistName?: string;
+    trackName?: string | null;
+  }[] = [];
+  const raw: NonNullable<ReturnType<typeof parseDeezerTrackRow>>[] = [];
+  const positions: number[] = [];
   for (const [index, row] of rows.entries()) {
     const position = index + 1;
-    const artistName = String(row?.artist?.name || "").trim();
-    const trackName = String(row?.title || "").trim();
-    if (!artistName || !trackName) {
+    const parsed = parseDeezerTrackRow(row, ids);
+    if (!parsed) {
       stats.incomplete += 1;
-      excluded.push({ position, reason: "incomplete", trackName: trackName || null });
+      excluded.push({ position, reason: "incomplete", trackName: trimOrNull(row.title) });
       continue;
     }
-    raw.push({
-      artistName,
-      trackName,
-      albumName: String(row?.album?.title || "").trim() || null,
-      durationMs: Number(row?.duration) > 0 ? Number(row.duration) * 1000 : null,
-      preview_url: deezerPreviewPath(row.id),
-      artworkUrl: row?.album?.cover_medium || null,
-      deezerAlbumId: row?.album?.id ? String(row.album.id) : null,
-      ...catalogueTrackIds(ids, deezerIdKeys(row)),
-    });
+    raw.push(parsed);
     positions.push(position);
   }
-  const seen = new Set<string>();
-  for (const [index, track] of raw.entries()) {
+  const deezerFields = new Map<
+    string,
+    Pick<(typeof raw)[number], "preview_url" | "artworkUrl" | "deezerAlbumId">
+  >();
+  for (const [index, { preview_url, artworkUrl, deezerAlbumId, ...track }] of raw.entries()) {
     const identity = buildPlaylistTrackIdentity(track);
-    if (seen.has(identity)) {
+    if (deezerFields.has(identity)) {
       stats.duplicate += 1;
       excluded.push({
         position: positions[index] ?? 0,
@@ -252,25 +281,34 @@ const normalizeTracks = (rows: DeezerTrack[], ids = NO_CATALOGUE_IDS) => {
         artistName: track.artistName,
         trackName: track.trackName,
       });
-    }
-    seen.add(identity);
-  }
-  const deezerFields = new Map<
-    string,
-    Pick<(typeof raw)[number], "preview_url" | "artworkUrl" | "deezerAlbumId">
-  >();
-  for (const { preview_url, artworkUrl, deezerAlbumId, ...track } of raw) {
-    const identity = buildPlaylistTrackIdentity(track);
-    if (!deezerFields.has(identity)) {
+    } else {
       deezerFields.set(identity, { preview_url, artworkUrl, deezerAlbumId });
     }
   }
-  const tracks = dedupePlaylistTracks(raw).map((track) => ({
-    ...track,
-    ...deezerFields.get(buildPlaylistTrackIdentity(track))!,
-  }));
+  const tracks = dedupePlaylistTracks(raw).map((track) => {
+    const fields = deezerFields.get(buildPlaylistTrackIdentity(track));
+    return {
+      ...track,
+      preview_url: fields?.preview_url ?? null,
+      artworkUrl: fields?.artworkUrl ?? null,
+      deezerAlbumId: fields?.deezerAlbumId ?? null,
+    };
+  });
   excluded.sort((left, right) => left.position - right.position);
   return { tracks, stats, excluded };
+};
+
+const isDeezerPageIncomplete = (
+  page: Awaited<ReturnType<typeof deezerList<typeof deezerPlaylistTrackSchema>>>,
+  continuations: Set<string>,
+  index: number,
+  total: number | undefined,
+) => {
+  if (page.total != null && page.total !== total) return true;
+  if (page.next) {
+    return page.received === 0 || continuations.has(page.next) || (total != null && index >= total);
+  }
+  return total != null && index !== total;
 };
 
 export async function getDeezerPlaylist(value: unknown, { catalogueIds = false } = {}) {
@@ -285,17 +323,14 @@ export async function getDeezerPlaylist(value: unknown, { catalogueIds = false }
   let index = 0;
   let unreadable = 0;
   let total: number | undefined;
-  while (true) {
-    const page = await deezerList(deezerTrackSchema, `/playlist/${id}/tracks`, {
+  for (;;) {
+    const page = await deezerList(deezerPlaylistTrackSchema, `/playlist/${id}/tracks`, {
       index,
       limit: TRACK_PAGE_SIZE,
     });
     total ??= page.total;
     index += page.received;
-    const incomplete = page.next
-      ? page.received === 0 || continuations.has(page.next) || (total != null && index >= total)
-      : total != null && index !== total;
-    if (incomplete || (page.total != null && page.total !== total)) {
+    if (isDeezerPageIncomplete(page, continuations, index, total)) {
       throw providerError(
         "Deezer returned an incomplete playlist",
         502,
@@ -409,8 +444,6 @@ async function loadSource(source: PlaylistSource) {
   return refreshSource(source);
 }
 
-export type ShelfScope = "featured" | "all";
-
 export async function getEditorialShelf(scope: ShelfScope = "all") {
   const sources =
     scope === "featured"
@@ -423,7 +456,7 @@ export async function getEditorialShelf(scope: ShelfScope = "all") {
     ),
   );
   const firstFailure = results.find((result) => !result.ok);
-  if (firstFailure && !firstFailure.ok && results.every((result) => !result.ok)) {
+  if (firstFailure && results.every((result) => !result.ok)) {
     throw firstFailure.reason;
   }
   const seen = new Set<string>();
@@ -446,8 +479,10 @@ const curatorName = (playlist: DeezerPlaylist) =>
 
 const isEditorPlaylist = (playlist: DeezerPlaylist) => /deezer/i.test(curatorName(playlist));
 
-const artistPlaylistRank = (playlist: DeezerPlaylist) =>
-  /deezer artist editor/i.test(curatorName(playlist)) ? 0 : isEditorPlaylist(playlist) ? 1 : 2;
+const artistPlaylistRank = (playlist: DeezerPlaylist) => {
+  if (/deezer artist editor/i.test(curatorName(playlist))) return 0;
+  return isEditorPlaylist(playlist) ? 1 : 2;
+};
 
 export async function getDeezerArtistPlaylists(artistId: string) {
   const cached = artistPlaylistCache.get(artistId);

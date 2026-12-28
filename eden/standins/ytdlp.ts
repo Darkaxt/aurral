@@ -1,6 +1,8 @@
-import { copyFileSync } from "node:fs";
+import { previewClip } from "../outside/deezer.ts";
+import { readFault } from "../fault.ts";
+import { copyFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { WORLD_RELEASES, readWorldManifest } from "../library/generate.ts";
+import { WORLD_RELEASES, readWorldManifest, worldSongId } from "../library/generate.ts";
 import { searchKey } from "../metadata/search.ts";
 
 // Stands in for the yt-dlp program. Aurral under Eden finds this one first on its
@@ -18,7 +20,7 @@ if (args.includes("--version")) {
 
 const songs = readWorldManifest(ROOT).flatMap((release, releaseIndex) =>
   release.files.map((file, fileIndex) => ({
-    id: `eden${String(releaseIndex).padStart(4, "0")}${String(fileIndex).padStart(3, "0")}`,
+    id: worldSongId(releaseIndex, fileIndex),
     release,
     file,
     key: searchKey(`${release.artist} ${file.title} ${release.album}`),
@@ -50,13 +52,28 @@ const output = args[args.indexOf("-o") + 1];
 
 if (args.includes("--flat-playlist")) {
   const [, count, plain] = /^ytsearch(\d+):(.*)$/s.exec(target) ?? [];
-  const query = plain ?? new URL(target).searchParams.get("q") ?? "";
-  const limit = Number(count ?? args[args.indexOf("--playlist-end") + 1]) || 10;
-  for (const song of search(query, limit)) console.log(JSON.stringify(describe(song)));
+  for (const song of search(plain ?? "", Number(count) || 10))
+    console.log(JSON.stringify(describe(song)));
 } else if (args.includes("--dump-json")) {
   // Aurral tests yt-dlp with a fixed video that Eden has no song for.
-  console.log(JSON.stringify(found ? describe(found) : { id: "eden", title: "Eden" }));
+  console.log(
+    JSON.stringify(
+      found
+        ? {
+            ...describe(found),
+            ext: "mp3",
+            filesize: previewClip.length * 4,
+            url: `https://eden.googlevideo.com/audio/${found.id}`,
+          }
+        : { id: "eden", title: "Eden" },
+    ),
+  );
 } else if (found && args.includes("-o") && output) {
+  if (readFault() === "download") {
+    writeFileSync(output.replace("%(id)s", found.id).replace("%(ext)s", "flac") + ".part", "fLaC");
+    console.error("ERROR: Eden interrupted the transfer");
+    process.exit(1);
+  }
   copyFileSync(
     path.join(ROOT, WORLD_RELEASES, found.release.name, found.file.name),
     output.replace("%(id)s", found.id).replace("%(ext)s", "flac"),

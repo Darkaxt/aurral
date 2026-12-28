@@ -1,35 +1,30 @@
-import { allReleaseTypes } from "../../frontend/src/pages/ArtistDetails/constants.ts";
-
 export type PerfContext = {
   artistId: number;
   albumId: number;
   trackId: number;
   lastAlbumPage: number;
   playlistId: string;
+  missingTrackJobId: string;
   editPlaylist: { id: string; songIds: string[][] };
 };
 
 const library = (params: Record<string, string | number | boolean>) =>
   `/api/library?${new URLSearchParams(Object.entries(params).map(([key, value]) => [key, String(value)]))}`;
 
-const homeRails = ["plays", "random", "newest", "played", "released"].map((sort) =>
-  library({
-    kind: "albums",
-    page: 1,
-    pageSize: 20,
-    sort,
-    ...((sort === "random" || sort === "released") && { availableOnly: true }),
-  }),
-);
-
 export type Scenario = {
   name: string;
   random?: true;
   writes?: true;
+  activeJobs?: number;
+  listenBrainz?: true;
+  method?: "POST" | "HEAD";
+  json?: unknown;
+  expectedStatus?: number;
   requests: (context: PerfContext) => string[];
 };
 
-const DISCOVER_ARTIST = "90000000-0000-4000-8000-000000000001";
+export const DISCOVER_ARTIST = "90000000-0000-4000-8000-000000000001";
+export const PERF_LABEL = "90000000-0000-4000-8000-000000000020";
 const DISCOVER_ALBUM = "90000000-0000-4000-8000-000000000002";
 const SIMILAR_ARTIST = "90000000-0000-4000-8000-000000000003";
 
@@ -40,10 +35,7 @@ export const scenarios: Scenario[] = [
   {
     name: "library home",
     random: true,
-    requests: () => [
-      ...homeRails,
-      library({ kind: "tracks", page: 1, pageSize: 12, sort: "newest", availableOnly: true }),
-    ],
+    requests: () => ["/api/library/home?compact=true"],
   },
   {
     name: "library albums",
@@ -63,6 +55,19 @@ export const scenarios: Scenario[] = [
     name: "library artists",
     requests: () => [library({ kind: "artists", page: 1, pageSize: 100, sort: "name" })],
   },
+  {
+    name: "smart repeat",
+    requests: () => ["/api/library/stream/perf:album:0/perf:track:0?smartRepeat=1"],
+  },
+  {
+    name: "library file downloads",
+    method: "HEAD",
+    requests: () => [
+      "/api/library/file-downloads/album/perf:album:0",
+      "/api/library/file-downloads/track/perf:album:0/perf:track:0",
+    ],
+  },
+  { name: "library artist list", requests: () => ["/api/library/artists"] },
   {
     name: "library tracks",
     requests: () => [
@@ -108,6 +113,7 @@ export const scenarios: Scenario[] = [
         availableOnly: true,
       }),
       `/api/library/artists/${artistId}/plays`,
+      `/api/library/artists/${artistId}/appearances`,
     ],
   },
   {
@@ -118,19 +124,33 @@ export const scenarios: Scenario[] = [
   },
   {
     name: "favorites",
-    requests: () =>
-      (["artists", "albums", "tracks"] as const).map((kind) =>
-        library({
-          kind,
-          page: 1,
-          pageSize: 100,
-          sort: "favorited",
-          favorite: true,
-          ...(kind === "tracks" && { availableOnly: true }),
-        }),
-      ),
+    requests: () => ["/api/library/favorites/page?type=all&page=1&pageSize=100&direction=asc"],
   },
   { name: "search", requests: () => ["/api/search/library?q=perf%20track%20001&limit=20"] },
+  {
+    name: "track favorites",
+    requests: ({ trackId }) => [
+      `/api/library/favorites/tracks?ids=${trackId},${trackId + 1},${trackId + 2}`,
+    ],
+  },
+  {
+    name: "missing track Library file search",
+    requests: ({ missingTrackJobId }) => [
+      `/api/playlists/jobs/${encodeURIComponent(missingTrackJobId)}/library-files?q=perf%20track%20001`,
+    ],
+  },
+  {
+    name: "active downloads",
+    activeJobs: 20_000,
+    requests: () => ["/api/library/downloads/active"],
+  },
+  { name: "track download state", requests: () => ["/api/library/downloads/state"] },
+  {
+    name: "preview ownership",
+    requests: () => [
+      "/api/library/downloads/track?artistName=Perf%20Artist%2000000&trackName=Perf%20Track%200000001",
+    ],
+  },
   { name: "discover recently added", requests: () => ["/api/library/recent"] },
   { name: "discover releases", requests: () => ["/api/library/recent-releases"] },
   {
@@ -141,15 +161,25 @@ export const scenarios: Scenario[] = [
       "/api/library/releases?when=upcoming&limit=24",
     ],
   },
+  { name: "discover shows without location", requests: () => ["/api/discover/nearby-shows"] },
+  { name: "discover home", requests: () => ["/api/discover/home"] },
   {
     name: "discover artist",
     requests: () => [
-      `/api/artists/${DISCOVER_ARTIST}?${new URLSearchParams({ releaseTypes: allReleaseTypes.join(","), appearsOnLimit: "24" })}`,
-      `/api/artists/${DISCOVER_ARTIST}/playlists`,
+      `/api/artists/${DISCOVER_ARTIST}?mode=discography&appearsOnLimit=24`,
+      `/api/artists/${DISCOVER_ARTIST}/playlists?catalog=aurral`,
       `/api/artists/${DISCOVER_ARTIST}/shows`,
       `/api/artists/${DISCOVER_ARTIST}/listening?artistName=${encodeURIComponent("Perf Artist 00001")}`,
       `/api/library/lookup/${DISCOVER_ARTIST}`,
     ],
+  },
+  {
+    name: "artist release archive",
+    requests: () => [`/api/artists/${DISCOVER_ARTIST}/archive?page=2`],
+  },
+  {
+    name: "discover related artists",
+    requests: () => [`/api/discover/explore?seeds=${DISCOVER_ARTIST}`],
   },
   { name: "discover album", requests: () => [`/api/artists/release-group/${DISCOVER_ALBUM}`] },
   {
@@ -165,18 +195,89 @@ export const scenarios: Scenario[] = [
   { name: "similar artists", requests: () => [`/api/artists/${SIMILAR_ARTIST}/similar`] },
   { name: "playlists", requests: () => ["/api/playlists/status"] },
   {
+    name: "playlist tracks",
+    requests: ({ playlistId }) => [`/api/playlists/jobs/${playlistId.slice("shared:".length)}`],
+  },
+  {
+    name: "restore play queue",
+    method: "POST",
+    requests: () => ["/api/play-queue/resolve"],
+    json: {
+      refs: [
+        ...Array.from({ length: 100 }, (_, i) => ({
+          songId: `song:recording:40000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+        })),
+        ...Array.from({ length: 50 }, (_, i) => ({ jobId: `perf-job-${i + 1}` })),
+        ...Array.from({ length: 50 }, (_, i) => ({ jobId: `missing-${i}` })),
+      ],
+    },
+  },
+  { name: "activity snapshot", activeJobs: 600, requests: () => ["/api/requests/snapshot"] },
+  {
+    name: "activity groups",
+    activeJobs: 600,
+    requests: () => [
+      "/api/requests/snapshot?counts=1",
+      "/api/requests/groups",
+      "/api/requests/controls",
+    ],
+  },
+  {
+    name: "activity page",
+    activeJobs: 600,
+    requests: () => ["/api/requests/snapshot?counts=1", "/api/requests/items?view=queue"],
+  },
+  { name: "activity panel", requests: () => ["/api/requests/overview"] },
+  {
+    name: "activity search",
+    requests: () => ["/api/requests/groups", "/api/requests/items?view=search&q=track"],
+  },
+  {
+    name: "activity management",
+    requests: () => [
+      "/api/requests/controls",
+      "/api/playlists/wanted/page?view=missing",
+      "/api/playlists/wanted/page?view=upgrades",
+    ],
+  },
+  {
     name: "activity queue",
     requests: () => [
       "/api/requests/page?view=queue&limit=25&refresh=1",
       "/api/requests/page?view=queue&status=review&limit=25",
     ],
   },
+  {
+    name: "activity wanted",
+    requests: () => ["/api/playlists/wanted"],
+  },
   { name: "listening history", requests: () => ["/api/users/me/listening-history"] },
   { name: "aurral.org account", requests: () => ["/api/hub-link"] },
+  {
+    name: "library settings",
+    requests: () => [
+      "/api/library/files",
+      "/api/library/files/read-only-folders",
+      "/api/library/monitoring/defaults",
+      "/api/library/monitoring/exclusions",
+      "/api/friend-libraries",
+    ],
+  },
+  { name: "friend library settings", requests: () => ["/api/friend-libraries"] },
+  { name: "playlist file settings", requests: () => ["/api/settings/playlist-files"] },
+  {
+    name: "slskd key rotation outside Desktop",
+    method: "POST",
+    expectedStatus: 400,
+    requests: () => ["/api/settings/slskd/managed/api-key/rotate"],
+  },
   { name: "friends", requests: () => ["/api/hub-link/friends"] },
   { name: "people on this server", requests: () => ["/api/people"] },
   { name: "person profile", requests: () => ["/api/people/mia"] },
-  { name: "community playlists", requests: () => ["/api/discover/playlists/community"] },
+  {
+    name: "community playlists",
+    requests: () => ["/api/discover/playlists/community?catalog=aurral"],
+  },
   { name: "aurral.org profile", requests: () => ["/api/hub-link/profiles/mia_k"] },
   { name: "subsonic getArtists", requests: () => ["/rest/getArtists"] },
   {
@@ -195,6 +296,11 @@ export const scenarios: Scenario[] = [
     name: "subsonic getAlbum",
     requests: ({ albumId }) => [`/rest/getAlbum?id=album:perf:album:${albumId - 1}`],
   },
+  {
+    name: "subsonic getAlbumInfo2",
+    requests: ({ albumId }) => [`/rest/getAlbumInfo2?id=album:perf:album:${albumId - 1}`],
+  },
+  { name: "subsonic getScanStatus", requests: () => ["/rest/getScanStatus"] },
   {
     name: "subsonic search3",
     requests: () => [
@@ -230,8 +336,18 @@ export const scenarios: Scenario[] = [
     },
   },
   {
+    name: "album Re-search eligibility",
+    method: "POST",
+    expectedStatus: 404,
+    requests: ({ albumId }) => [`/api/library/albums/${albumId}/research`],
+  },
+  {
     name: "album match",
     requests: ({ albumId }) => [`/api/library/albums/${albumId}/matches`],
+  },
+  {
+    name: "track usage",
+    requests: ({ trackId }) => [`/api/library/tracks/${trackId}/usage`],
   },
   {
     name: "track match",
@@ -245,5 +361,182 @@ export const scenarios: Scenario[] = [
     name: "subsonic getSimilarSongs",
     random: true,
     requests: ({ trackId }) => [`/rest/getSimilarSongs?id=song:${trackId}&count=50`],
+  },
+  {
+    name: "discover recently added albums",
+    requests: () => [
+      library({
+        kind: "albums",
+        page: 1,
+        pageSize: 20,
+        sort: "newest",
+        source: "all",
+        compact: true,
+      }),
+    ],
+  },
+  {
+    name: "discover mixes and artists",
+    requests: () => [
+      "/api/discover",
+      "/api/discover/playlists/made-for-you",
+      "/api/discover/feedback",
+      "/api/discover/favorites",
+      "/api/discover/status",
+    ],
+  },
+  {
+    name: "ListenBrainz discovery",
+    listenBrainz: true,
+    requests: () => ["/api/discover/playlists/listenbrainz", "/api/discover/music-neighbor"],
+  },
+  { name: "native playlists", requests: () => ["/api/discover/playlists?catalog=aurral"] },
+  {
+    name: "explore",
+    requests: () => ["/api/discover/playlists/explore"],
+  },
+  {
+    name: "explore editorial hubs",
+    requests: () => [
+      "/api/discover/playlists/explore?category=moods",
+      "/api/discover/playlists/explore?category=scenes",
+      "/api/discover/playlists/explore?category=labels",
+      `/api/discover/playlists/discovery/label-${PERF_LABEL}`,
+    ],
+  },
+  {
+    name: "genre channel",
+    requests: () => ["/api/discover/playlists/explore?category=genre-jazz"],
+  },
+  {
+    name: "playlist explorer",
+    requests: () => [
+      "/api/discover/playlists/directory",
+      "/api/discover/playlists?catalog=aurral&category=genre-jazz",
+    ],
+  },
+  {
+    name: "native playlist tracks",
+    requests: () => ["/api/discover/playlists/discovery/1960s-jazz"],
+  },
+  {
+    name: "decades",
+    requests: () => ["/api/discover/playlists/explore?category=decades"],
+  },
+  {
+    name: "decade channel",
+    requests: () => ["/api/discover/playlists/explore?category=decade-60s"],
+  },
+  {
+    name: "related playlists",
+    requests: () => ["/api/discover/playlists/explore?category=playlist-1960s-jazz"],
+  },
+  {
+    name: "native playlist search",
+    requests: () => ["/api/search/playlists?catalog=aurral&q=jazz"],
+  },
+  {
+    name: "bridge page suggestions",
+    requests: () => ["/api/library/bridge?q="],
+  },
+  {
+    name: "bridge song search",
+    requests: () => ["/api/library/bridge?q=track"],
+  },
+  {
+    name: "bridge two songs",
+    random: true,
+    method: "POST",
+    requests: () => ["/api/library/bridge"],
+    json: { from: 1, to: 22 },
+  },
+  {
+    name: "bridge two songs, 20 tracks",
+    random: true,
+    method: "POST",
+    requests: () => ["/api/library/bridge"],
+    json: { from: 1, to: 22, length: 20 },
+  },
+  {
+    name: "song radio",
+    method: "POST",
+    random: true,
+    requests: () => ["/api/library/radio"],
+    json: { trackIds: ["perf:track:1"] },
+  },
+  {
+    name: "smart playlist editor",
+    requests: () => [
+      "/api/playlists/smart-playlists",
+      "/api/playlists/smart-playlists/songs?q=track",
+    ],
+  },
+  {
+    name: "smart playlist rule values",
+    requests: () => [
+      "/api/playlists/smart-playlists/values?field=genre",
+      "/api/playlists/smart-playlists/values?field=artist&q=perf",
+    ],
+  },
+  {
+    name: "smart playlist preview",
+    method: "POST",
+    json: {
+      match: "all",
+      rules: [{ field: "lastPlayed", op: "not in the last", value: "30" }],
+      sort: "Recently added",
+      seeds: [],
+      limit: 25,
+    },
+    requests: () => ["/api/playlists/smart-playlists/preview"],
+  },
+  {
+    name: "smart playlist create",
+    writes: true,
+    method: "POST",
+    json: {
+      name: "Smart",
+      recipe: { match: "all", rules: [], sort: "Recently added", seeds: [], limit: 25 },
+    },
+    requests: () => ["/api/playlists/smart-playlists"],
+  },
+  {
+    name: "track preview",
+    expectedStatus: 404,
+    requests: () => [
+      "/api/previews?artistName=Oasis&trackName=Wonderwall&durationMs=258000&prepare=resolve",
+    ],
+  },
+  {
+    name: "track download prepare",
+    method: "POST",
+    expectedStatus: 202,
+    json: {
+      artistName: "The Used",
+      trackName: "I Caught Fire",
+      albumName: "In Love and Death",
+      durationMs: 205000,
+    },
+    requests: () => ["/api/library/downloads/track/prepare"],
+  },
+  {
+    name: "plugin placements and personal settings",
+    requests: () => ["/api/plugins/actions", "/api/plugins/personal"],
+  },
+  {
+    name: "plugin contextual sections",
+    requests: ({ artistId, albumId }) => [
+      `/api/plugins/sections/artist?artistId=${artistId}`,
+      `/api/plugins/sections/album?albumId=${albumId}`,
+      "/api/plugins/sections/discover",
+    ],
+  },
+  {
+    name: "plugin search",
+    requests: () => ["/api/plugins/search?q=perf"],
+  },
+  {
+    name: "player connect state",
+    requests: () => ["/api/player/devices", "/api/player/state"],
   },
 ];

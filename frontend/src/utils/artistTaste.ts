@@ -22,6 +22,17 @@ type ArtistRecordFields<Id> = {
   foreignArtistId?: string | null;
 };
 
+export function getCatalogArtistId(
+  artist?:
+    | (ArtistRecordFields<string | number> & {
+        navigateTo?: string | null;
+      })
+    | null,
+) {
+  const id = artist?.navigateTo || artist?.mbid || artist?.foreignArtistId || artist?.id;
+  return id && id !== "undefined" && id !== "null" ? String(id) : null;
+}
+
 export function getArtistRecordId(
   artist: ArtistRecordFields<string> | null | undefined,
 ): string | null | undefined;
@@ -46,34 +57,39 @@ const uniqueTextList = (values: (string | null | undefined)[]) => {
   return out;
 };
 
-export const buildArtistFeedbackPayload = (
-  artist: ArtistFeedbackSource | null | undefined,
-  action: ArtistFeedbackAction,
-  {
-    sourceContext = null,
-    seedArtistName = null,
-  }: { sourceContext?: string | null; seedArtistName?: string | null } = {},
-) => {
-  const tagContext = uniqueTextList([
-    ...(Array.isArray(artist?.matchedTags) ? artist.matchedTags : []),
-    ...(Array.isArray(artist?.tags) ? artist.tags : []),
-    ...(Array.isArray(artist?.genres) ? artist.genres : []),
+const asList = <T>(value: T[] | null | undefined): T[] => (Array.isArray(value) ? value : []);
+
+const collectTagContext = (artist: ArtistFeedbackSource | null | undefined) =>
+  uniqueTextList([
+    ...asList(artist?.matchedTags),
+    ...asList(artist?.tags),
+    ...asList(artist?.genres),
   ]);
-  const seedContext = uniqueTextList([
-    ...(Array.isArray(artist?.supportingSeeds)
-      ? artist.supportingSeeds.map((seed) => seed?.artistName)
-      : []),
-    ...(Array.isArray(artist?.sourceArtists) ? artist.sourceArtists : []),
-    seedArtistName,
+
+const collectSeedContext = (
+  artist: ArtistFeedbackSource | null | undefined,
+  seedArtistName: string | null | undefined,
+) =>
+  uniqueTextList([
+    ...asList(artist?.supportingSeeds).map((seed) => seed.artistName),
+    ...asList(artist?.sourceArtists),
+    seedArtistName ?? null,
     artist?.sourceArtist,
   ]);
 
-  return {
-    artistId: getArtistRecordId(artist),
-    artistName: artist?.name || artist?.artistName || null,
-    action,
-    sourceContext: sourceContext || artist?.sourceType || artist?.discoveryTier || null,
-    tagContext,
-    seedContext,
-  };
-};
+export const buildArtistFeedbackPayload = (
+  artist: ArtistFeedbackSource | null | undefined,
+  action: ArtistFeedbackAction,
+  options: { sourceContext?: string | null; seedArtistName?: string | null } = {},
+) => ({
+  artistId: getArtistRecordId(artist),
+  artistName: artist?.name || artist?.artistName || null,
+  action,
+  ...(action === "less_like_this"
+    ? { sourceContext: "dont_recommend", tagContext: [], seedContext: [] }
+    : {
+        sourceContext: options.sourceContext || artist?.sourceType || artist?.discoveryTier || null,
+        tagContext: collectTagContext(artist),
+        seedContext: collectSeedContext(artist, options.seedArtistName),
+      }),
+});

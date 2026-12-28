@@ -1,11 +1,11 @@
 import { requireFixture } from "../playlists/fixtures.ts";
 import assert from "node:assert/strict";
-import { test, beforeAll, afterAll } from "vite-plus/test";
+import { test, beforeAll, afterAll, vi } from "vite-plus/test";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { parseBuffer } from "music-metadata";
 import sharp from "sharp";
-import { mkdir, mkdtemp, rm, stat, writeFile, readFile, symlink } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, rm, stat, writeFile, readFile, symlink } from "node:fs/promises";
 import path from "node:path";
 import * as v from "valibot";
 import { hc } from "hono/client";
@@ -208,6 +208,9 @@ beforeAll(async () => {
     });
   dbOps.setJSONSetting("readOnlyFolders", [fixtureRoot]);
   await scanFixtureRoot();
+  const flowSongPath = path.join(isolatedState.baseDir, ".flow-media", "Flow Song.flac");
+  await mkdir(path.dirname(flowSongPath), { recursive: true });
+  await writeFile(flowSongPath, "0123456789");
   await rm(unavailablePath);
   await scanFixtureRoot();
 
@@ -224,7 +227,7 @@ beforeAll(async () => {
     flow.id,
   );
   assert.ok(jobId != null);
-  downloadTracker.setDone(jobId, fixturePath);
+  downloadTracker.setDone(jobId, flowSongPath);
   const libraryTrack = <T extends { artistName: string; trackName: string; albumName: string }>(
     track: T,
     finalPath: string | null,
@@ -248,7 +251,7 @@ beforeAll(async () => {
           trackName: "Flow Song",
           durationMs: 1000,
         },
-        fixturePath,
+        flowSongPath,
       ),
     ],
   });
@@ -619,6 +622,83 @@ test("the web player and Subsonic clients resume the same play queue", async () 
   assert.equal(await readQueue(), null);
 });
 
+test("the web player resolves stable song and direct playlist ids in one request", async () => {
+  const playlistTrack = requireFixture(
+    flowPlaylistConfig.getStaticPlaylist(libraryFavoritePlaylist.id)?.tracks[0],
+  );
+  const media = requireFixture(
+    db
+      .prepare<[string], { trackId: number; mbid: string }>(
+        `SELECT media.track_id AS trackId, track.mbid
+         FROM library_media_files AS media
+         JOIN library_tracks AS track ON track.id = media.track_id
+         WHERE media.path = ? AND media.available = 1`,
+      )
+      .get(fixturePath),
+  );
+  const songMbid = requireFixture(media.mbid);
+  const { resolveQueueTracks } = await import("../../backend/services/queueResolution.ts");
+  const listener = {
+    id: -1,
+    role: "user",
+    username: "other",
+    permissions: { accessPlaylists: true },
+  };
+  const owner = { ...listener, id: requireFixture(libraryFavoritePlaylist.ownerUserId) };
+  const job = { jobId: requireFixture(libraryFavoriteJobId) };
+  assert.deepEqual(resolveQueueTracks(listener, [job]), [null]);
+  assert.equal(resolveQueueTracks(owner, [job])[0]?.streamPath, `/playlists/stream/${job.jobId}`);
+  db.prepare(
+    "UPDATE playlist_tracks SET canonical_job_id = NULL, library_track_id = ? WHERE playlist_id = ? AND membership_id = ?",
+  ).run(media.trackId, libraryFavoritePlaylist.id, playlistTrack.membershipId);
+  try {
+    const playQueueApi = hc<typeof playQueue>(apiUrl(), signedIn())["play-queue"];
+    const response = await playQueueApi.resolve.$post({
+      json: {
+        refs: [
+          { jobId: playlistTrack.membershipId },
+          { jobId: "missing-membership" },
+          { songId: `song:recording:${songMbid.toLowerCase()}`, trackId: 9999999 },
+          { trackId: media.trackId },
+          null,
+          { jobId: "missing-job", songId: `song:recording:${songMbid}` },
+        ],
+      },
+    });
+    assert.equal(response.status, 200);
+    const { tracks } = await response.json();
+    assert.equal(tracks.length, 6);
+    assert.equal(
+      tracks[0]?.streamPath,
+      `/playlists/stream/${encodeURIComponent(playlistTrack.membershipId)}`,
+    );
+    assert.equal(tracks[0]?.title, "Canonical Song");
+    assert.equal(tracks[1], null);
+    assert.match(requireFixture(tracks[2]).streamPath, /^\/library\/stream\//);
+    assert.equal(requireFixture(tracks[2]).trackMbid, songMbid);
+    assert.deepEqual(tracks[3], tracks[2]);
+    assert.equal(tracks[4], null);
+    assert.deepEqual(tracks[5], tracks[2]);
+
+    const member = { jobId: playlistTrack.membershipId };
+    assert.deepEqual(resolveQueueTracks(listener, [member]), [null]);
+    assert.deepEqual(resolveQueueTracks({ ...owner, permissions: {} }, [member]), [null]);
+    using details = vi.spyOn(flowPlaylistConfig, "getStaticPlaylistDetails");
+    using full = vi.spyOn(flowPlaylistConfig, "getStaticPlaylist");
+    const queue = resolveQueueTracks(
+      owner,
+      Array.from({ length: 200 }, () => member),
+    );
+    assert.equal(queue.filter(Boolean).length, 200);
+    assert.equal(details.mock.calls.length, 1);
+    assert.equal(full.mock.calls.length, 0);
+  } finally {
+    db.prepare(
+      "UPDATE playlist_tracks SET canonical_job_id = ?, library_track_id = NULL WHERE playlist_id = ? AND membership_id = ?",
+    ).run(libraryFavoriteJobId, libraryFavoritePlaylist.id, playlistTrack.membershipId);
+  }
+});
+
 test("getNowPlaying shows what people sharing their listening play on the web or in a Subsonic app", async () => {
   const song = requireFixture(
     responseJson(await request("getRandomSongs", { size: 1 })).randomSongs.song[0],
@@ -722,6 +802,8 @@ test("transcodes requested formats and bitrate limits while preserving raw strea
       libraryStream.replace("/stream/", "/file-stream/"),
       `/api/playlists/stream/${libraryFavoriteJobId}`,
     ]) {
+      const analysis = await apiFetch(`${streamPath}?smartRepeat=1`);
+      assert.deepEqual(await analysis.json(), { plan: null });
       const original = await apiFetch(streamPath);
       assert.equal(original.headers.get("content-type"), originalType);
       assert.deepEqual(Buffer.from(await original.arrayBuffer()), flac);
@@ -774,15 +856,35 @@ test("transcodes requested formats and bitrate limits while preserving raw strea
       0,
     );
     await writeFile(fixturePath, "invalid audio");
+    const repeat = await apiFetch(`${libraryStream}?smartRepeat=1`);
+    assert.equal(repeat.status, 200);
+    assert.deepEqual(await repeat.json(), { plan: null });
     const failed = await request("stream", { id: song.id, format: "mp3" });
     assert.equal(failed.response.status, 500);
     assert.equal(failed.body, "Audio transcoding unavailable");
     assert.equal((await request("ping")).response.status, 200);
     const executableDir = path.join(isolatedState.baseDir, "node-only-bin");
+    const withoutFfmpegDataDir = path.join(isolatedState.baseDir, "without-ffmpeg-data");
     await mkdir(executableDir, { recursive: true });
     await symlink(process.execPath, path.join(executableDir, "node"));
-    const withoutFfmpeg = await startServerProcess({ extraEnv: { PATH: executableDir } });
+    await cp(isolatedState.dataDir, withoutFfmpegDataDir, {
+      recursive: true,
+      filter: (src) => !path.basename(src).startsWith("server-owner.sqlite"),
+    });
+    const withoutFfmpeg = await startServerProcess({
+      extraEnv: {
+        PATH: executableDir,
+        AURRAL_DATA_DIR: withoutFfmpegDataDir,
+        AURRAL_DB_PATH: path.join(withoutFfmpegDataDir, path.basename(isolatedState.dbPath)),
+      },
+    });
     try {
+      const repeatWithoutFfmpeg = await fetch(
+        `http://127.0.0.1:${withoutFfmpeg.port}${libraryStream}?smartRepeat=1`,
+        signedIn(),
+      );
+      assert.equal(repeatWithoutFfmpeg.status, 200);
+      assert.deepEqual(await repeatWithoutFfmpeg.json(), { plan: null });
       const unavailable = await fetch(
         subsonicUrl("stream", { id: song.id, format: "mp3" }).replace(
           `:${aurral.port}/`,
@@ -1097,7 +1199,15 @@ test("browses library artists, albums, and songs with stable protocol IDs", asyn
     responseJson(await request("getArtistInfo2", { id: "artist:missing" })).error.code,
     70,
   );
-  assert.deepEqual(responseJson(await request("getAlbumInfo2", { id: album.id })).albumInfo, {});
+  const albumInfo2 = responseJson(await request("getAlbumInfo2", { id: album.id })).albumInfo;
+  assert.equal(albumInfo2.musicBrainzId, "22222222-2222-4222-8222-222222222222");
+  assert.equal(
+    albumInfo2.lastFmUrl,
+    "https://www.last.fm/music/Canonical%20Artist/Canonical%20Album",
+  );
+  assert.match(albumInfo2.smallImageUrl ?? "", /\/rest\/albumImage\?.*size=300.*sig=/);
+  assert.match(albumInfo2.mediumImageUrl ?? "", /\/rest\/albumImage\?.*size=600.*sig=/);
+  assert.match(albumInfo2.largeImageUrl ?? "", /\/rest\/albumImage\?.*sig=/);
   assert.equal(
     responseJson(await request("getAlbumInfo2", { id: "album:missing" })).error.code,
     70,
@@ -1445,9 +1555,8 @@ test("gives a playlist a new cover id when its cover changes", async () => {
   setPlaylistArtworkState(decodeURIComponent(before.id.slice("flow:".length)), {
     mode: "upload",
     artistKey: null,
-    template: null,
+    color: null,
     sourceUrl: null,
-    fallbackSignature: null,
   });
   const after = await findFlow();
   assert.notEqual(after.coverArt, before.coverArt);
@@ -2013,6 +2122,86 @@ test("streams library files with full and range responses", async () => {
   assert.equal(unsatisfiable.response.status, 416);
 });
 
+test("each album copy of a recording streams its own file and records plays on the recording", async () => {
+  const original = requireFixture(
+    responseJson(await request("search3", { query: "Canonical Song" })).searchResult3.song[0],
+  );
+  const key = decodeURIComponent(original.id.slice("song:".length));
+  const copyPath = path.join(fixtureRoot, "Canonical Artist", "Best Of", "07 Canonical Song.flac");
+  await mkdir(path.dirname(copyPath), { recursive: true });
+  await writeFile(copyPath, "compilation");
+  await writeFile(copyPath.replace(/flac$/, "lrc"), "compilation words");
+  const now = Date.now();
+  const track = requireFixture(
+    db
+      .prepare<[string], { id: number }>("SELECT id FROM library_tracks WHERE identity_key = ?")
+      .get(key),
+  );
+  const album = requireFixture(
+    db
+      .prepare<[number, number], { id: number }>(
+        `INSERT INTO library_albums (identity_key, artist_id, title, created_at, updated_at)
+         SELECT 'canonical:best-of', artist_id, 'Best Of', ?, ? FROM library_albums
+         WHERE title = 'Canonical Album' RETURNING id`,
+      )
+      .get(now, now),
+  );
+  try {
+    db.prepare(
+      `INSERT INTO library_album_tracks (album_id, track_id, disc_number, track_number, created_at)
+       VALUES (?, ?, 1, 7, ?)`,
+    ).run(album.id, track.id, now);
+    db.prepare(
+      `INSERT INTO library_media_files
+         (track_id, album_id, source, path, format, available, created_at, updated_at)
+       VALUES (?, ?, 'readonly', ?, 'flac', 1, ?, ?)`,
+    ).run(track.id, album.id, copyPath, now, now);
+    const albumId = "album:canonical:best-of";
+    const copy = requireFixture(
+      responseJson(await request("getAlbum", { id: albumId })).album.song[0],
+    );
+    assert.equal(copy.id, `album-song:${album.id}:${key}`);
+    assert.deepEqual(responseJson(await request("getMusicDirectory", { id: albumId })).directory, {
+      id: albumId,
+      name: "Best Of",
+      child: [copy],
+    });
+    for (const [song, body, albumName] of [
+      [original, "0123456789", "Canonical Album"],
+      [copy, "compilation", "Best Of"],
+    ] as const) {
+      for (const id of [song.id, encodeURIComponent(song.id)]) {
+        assert.equal((await request("stream", { id })).body, body);
+        assert.equal((await request("download", { id })).body, body);
+        assert.deepEqual(responseJson(await request("getSong", { id })).song, song);
+        assert.equal(song.album, albumName);
+      }
+    }
+    assert.deepEqual(
+      responseJson(await request("getLyricsBySongId", { id: copy.id })).lyricsList
+        .structuredLyrics[0]?.line,
+      [{ value: "compilation words" }],
+    );
+    const scrobbled = { id: [original.id, copy.id], submission: "true" };
+    assert.equal(responseJson(await request("scrobble", scrobbled)).status, "ok");
+    assert.deepEqual(
+      db
+        .prepare("SELECT track_id, album FROM play_events WHERE source = 'subsonic' ORDER BY id")
+        .all(),
+      [
+        { track_id: original.id, album: "Canonical Album" },
+        { track_id: original.id, album: "Best Of" },
+      ],
+    );
+  } finally {
+    db.prepare("DELETE FROM play_events").run();
+    db.prepare("DELETE FROM library_media_files WHERE path = ?").run(copyPath);
+    db.prepare("DELETE FROM library_album_tracks WHERE album_id = ?").run(album.id);
+    db.prepare("DELETE FROM library_albums WHERE id = ?").run(album.id);
+    await rm(path.dirname(copyPath), { recursive: true, force: true });
+  }
+});
+
 test("streams library files through the authenticated native route", async () => {
   const headers = { Authorization: `Bearer ${await signIn()}` };
   const canonical = await fetch(
@@ -2349,5 +2538,172 @@ test("repairs repeated and form-posted IDs in playlists, favorites, and play que
     for (const job of libraryJobs.all()) {
       if (!priorJobs.has(job.id)) downloadTracker.removeJob(job.id);
     }
+  }
+});
+
+test("getScanStatus reports playable track count and startScan triggers a scan", async () => {
+  const { getLibraryTrackCount } = await import("../../backend/services/libraryQueryService.ts");
+  const { clearScheduledLibraryScan } = await import("../../backend/services/libraryScanWorker.ts");
+  const expectedCount = getLibraryTrackCount({ availableOnly: true });
+  assert.ok(expectedCount > 0);
+
+  const artist = db
+    .prepare<[], { id: number }>("SELECT id FROM library_artists ORDER BY id LIMIT 1")
+    .get();
+  const album = db
+    .prepare<[], { id: number }>("SELECT id FROM library_albums ORDER BY id LIMIT 1")
+    .get();
+  assert.ok(artist && album);
+  const metadataOnlyTrack = db
+    .prepare<[string, string, string, number, number], { id: number }>(
+      `INSERT INTO library_tracks (identity_key, title, artist_name, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?) RETURNING id`,
+    )
+    .get("scan-status:metadata-only", "Metadata Only Song", "Canonical Artist", 1, 1);
+  assert.ok(metadataOnlyTrack);
+  db.prepare(
+    `INSERT INTO library_album_tracks (album_id, track_id, disc_number, track_number, created_at)
+     VALUES (?, ?, 1, 99, 1)`,
+  ).run(album.id, metadataOnlyTrack.id);
+
+  clearScheduledLibraryScan();
+  db.prepare("DELETE FROM jobs WHERE queue = 'library-scan'").run();
+
+  try {
+    const idle = responseJson(await request("getScanStatus")).scanStatus;
+    assert.equal(idle.scanning, false);
+    assert.equal(idle.count, expectedCount);
+
+    const idleXml = (await request("getScanStatus", { f: "xml" })).body;
+    assert.match(idleXml, new RegExp(`<scanStatus scanning="false" count="${expectedCount}"/>`));
+
+    const started = responseJson(await request("startScan")).scanStatus;
+    assert.equal(started.scanning, true);
+    assert.equal(typeof started.count, "number");
+    const startedXml = (await request("startScan", { f: "xml" })).body;
+    assert.match(startedXml, /<scanStatus scanning="true" count="\d+"\/>/);
+  } finally {
+    db.prepare("DELETE FROM library_tracks WHERE id = ?").run(metadataOnlyTrack.id);
+    clearScheduledLibraryScan();
+    db.prepare("DELETE FROM jobs WHERE queue = 'library-scan'").run();
+  }
+});
+
+test("getAlbumInfo and getAlbumInfo2 serve cached notes and signed album artwork URLs", async () => {
+  const { getMetadataBaseUrl } =
+    await import("../../backend/services/providers/metadataProvider.ts");
+  const album = requireFixture(
+    responseJson(await request("getAlbumList2", { type: "newest", size: 1 })).albumList2.album[0],
+  );
+  const albumDetail = responseJson(await request("getAlbum", { id: album.id })).album;
+  const song = requireFixture(albumDetail.song[0]);
+  const cover = path.join(path.dirname(fixturePath), "cover.jpg");
+  await writeFile(
+    cover,
+    await sharp({
+      create: { width: 32, height: 32, channels: 3, background: { r: 20, g: 40, b: 80 } },
+    })
+      .jpeg()
+      .toBuffer(),
+  );
+  const rgMbid = "22222222-2222-4222-8222-222222222222";
+  const cacheKey = `${getMetadataBaseUrl()}/v1/album/${rgMbid}:{}`;
+  await dbOps.setMetadataResponseAsync(cacheKey, {
+    value: { id: rgMbid, title: album.name, overview: "Album overview from cache." },
+    freshUntil: Date.now() + 3_600_000,
+    staleUntil: Date.now() + 7_200_000,
+  });
+  try {
+    const info = responseJson(await request("getAlbumInfo", { id: song.id })).albumInfo;
+    const info2 = responseJson(await request("getAlbumInfo2", { id: album.id })).albumInfo;
+    assert.deepEqual(info, info2);
+    assert.equal(info2.notes, "Album overview from cache.");
+    assert.equal(info2.musicBrainzId, "22222222-2222-4222-8222-222222222222");
+    assert.equal(info2.lastFmUrl, "https://www.last.fm/music/Canonical%20Artist/Canonical%20Album");
+
+    const xml = (await request("getAlbumInfo2", { id: album.id, f: "xml" })).body;
+    assert.match(
+      xml,
+      /<albumInfo><notes>Album overview from cache\.<\/notes><musicBrainzId>22222222-2222-4222-8222-222222222222<\/musicBrainzId><lastFmUrl>https:\/\/www\.last\.fm\/music\/Canonical%20Artist\/Canonical%20Album<\/lastFmUrl><smallImageUrl>.*<\/smallImageUrl><mediumImageUrl>.*<\/mediumImageUrl><largeImageUrl>.*<\/largeImageUrl><\/albumInfo>/,
+    );
+
+    assert.ok(info2.largeImageUrl);
+    const signed = await fetch(info2.largeImageUrl);
+    assert.equal(signed.status, 200);
+    assert.match(signed.headers.get("content-type") ?? "", /^image\//);
+    assert.ok((await signed.arrayBuffer()).byteLength > 0);
+
+    const tampered = new URL(info2.largeImageUrl);
+    const sig = tampered.searchParams.get("sig") ?? "";
+    tampered.searchParams.set("sig", `${sig.startsWith("A") ? "B" : "A"}${sig.slice(1)}`);
+    assert.equal((await fetch(tampered)).status, 404);
+  } finally {
+    db.prepare("DELETE FROM metadata_response_cache WHERE cache_key = ?").run(cacheKey);
+    await rm(cover, { force: true });
+  }
+});
+
+test("scrobble updates per-user playCount and played and song responses expose replayGain", async () => {
+  const listener = userOps.createUser("subsonic-play-user", hashPassword("password123"), "user");
+  const other = userOps.createUser("subsonic-other-user", hashPassword("password123"), "user");
+  assert.ok(listener && other);
+  const song = requireFixture(
+    responseJson(await request("search3", { query: "Canonical Song", u: listener.username }))
+      .searchResult3.song[0],
+  );
+  assert.equal(song.playCount, undefined);
+  assert.equal(song.played, undefined);
+
+  const playTime = Date.UTC(2026, 5, 1, 14, 0, 0);
+  const prevMedia = db
+    .prepare<[string], { size: number; mtime_ms: number | null }>(
+      "SELECT size, mtime_ms FROM library_media_files WHERE path = ?",
+    )
+    .get(fixturePath);
+  db.prepare(
+    "INSERT OR REPLACE INTO audio_loudness (path, size, mtime_ms, lufs, measured_at) VALUES (?, ?, ?, ?, ?)",
+  ).run(fixturePath, 0, 0, -14.5, Date.now());
+  db.prepare("UPDATE library_media_files SET size = 0, mtime_ms = NULL WHERE path = ?").run(
+    fixturePath,
+  );
+  try {
+    assert.equal(
+      responseJson(
+        await request("scrobble", {
+          id: song.id,
+          time: String(playTime),
+          submission: "true",
+          u: listener.username,
+        }),
+      ).status,
+      "ok",
+    );
+    const fetched = responseJson(
+      await request("getSong", { id: song.id, u: listener.username }),
+    ).song;
+    assert.equal(fetched.playCount, 1);
+    assert.equal(fetched.played, new Date(playTime).toISOString());
+    assert.deepEqual(fetched.replayGain, { trackGain: -3.5 });
+
+    const xml = (await request("getSong", { id: song.id, u: listener.username, f: "xml" })).body;
+    assert.match(xml, /playCount="1"/);
+    assert.match(xml, /played="2026-06-01T14:00:00\.000Z"/);
+    assert.match(xml, /<replayGain trackGain="-3\.5"\/>/);
+
+    const otherView = responseJson(
+      await request("getSong", { id: song.id, u: other.username }),
+    ).song;
+    assert.equal(otherView.playCount, undefined);
+    assert.equal(otherView.played, undefined);
+  } finally {
+    if (prevMedia) {
+      db.prepare("UPDATE library_media_files SET size = ?, mtime_ms = ? WHERE path = ?").run(
+        prevMedia.size,
+        prevMedia.mtime_ms,
+        fixturePath,
+      );
+    }
+    db.prepare("DELETE FROM audio_loudness WHERE path = ?").run(fixturePath);
+    db.prepare("DELETE FROM play_events WHERE user_id = ?").run(listener.id);
   }
 });

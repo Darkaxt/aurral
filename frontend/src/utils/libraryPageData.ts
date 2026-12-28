@@ -62,38 +62,49 @@ export const favoriteId = (
 export const firstAvailableFile = (
   track: LibraryTrack | null | undefined,
   albumId: string | number | null = null,
-) =>
-  (track?.files || []).find((file) => file.available && file.albumId === albumId) ||
-  (track?.files || []).find((file) => file.available && file.albumId == null) ||
-  (albumId == null ? (track?.files || []).find((file) => file.available) : null) ||
-  null;
+) => {
+  const files = (track?.files || []).filter((file) => file.available);
+  const pick = (list: LibraryTrackFile[]) =>
+    list.find((file) => file.source !== "friend") || list[0] || null;
+  return (
+    pick(files.filter((file) => file.albumId === albumId)) ||
+    pick(files.filter((file) => file.albumId == null)) ||
+    (albumId == null ? pick(files) : null) ||
+    null
+  );
+};
 
 export const EMPTY_LIBRARY: LibraryData = { artists: [], albums: [], tracks: [], genres: [] };
 
 const appendMissing = <Entity extends { id: string | number }>(
   target: Entity[],
+  seen: Set<string>,
   incoming: Entity[] | undefined,
 ) => {
-  (Array.isArray(incoming) ? incoming : []).forEach((entity) => {
-    if (!target.some((candidate) => String(candidate.id) === String(entity.id))) {
-      target.push(entity);
-    }
-  });
+  if (!Array.isArray(incoming)) return;
+  for (const entity of incoming) {
+    const id = String(entity.id);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    target.push(entity);
+  }
 };
 
-export const normalizeLibraryPages = (pages: Partial<LibraryData>[]) =>
-  pages.reduce<LibraryData>(
-    (result, page) => {
-      appendMissing(result.artists, page?.artists);
-      appendMissing(result.albums, page?.albums);
-      appendMissing(result.tracks, page?.tracks);
-      if (Array.isArray(page?.genres) && page.genres.length > result.genres.length) {
-        result.genres = page.genres;
-      }
-      return result;
-    },
-    { artists: [], albums: [], tracks: [], genres: [] },
-  );
+export const normalizeLibraryPages = (pages: Partial<LibraryData>[]) => {
+  const result: LibraryData = { artists: [], albums: [], tracks: [], genres: [] };
+  const seenArtists = new Set<string>();
+  const seenAlbums = new Set<string>();
+  const seenTracks = new Set<string>();
+  for (const page of pages) {
+    appendMissing(result.artists, seenArtists, page.artists);
+    appendMissing(result.albums, seenAlbums, page.albums);
+    appendMissing(result.tracks, seenTracks, page.tracks);
+    if (Array.isArray(page.genres) && page.genres.length > result.genres.length) {
+      result.genres = page.genres;
+    }
+  }
+  return result;
+};
 
 export const mergeAlbumTrackPageIntoLibrary = (
   current: LibraryData,
@@ -153,7 +164,7 @@ export const getCachedAlbumTracks = (
   return (
     cached ||
     album?.trackIds
-      ?.map((id) => tracksById.get(String(id)))
+      .map((id) => tracksById.get(String(id)))
       .filter((track): track is LibraryTrack => Boolean(track)) ||
     []
   );
@@ -174,17 +185,16 @@ const RELEASE_TYPES: Partial<Record<string, string>> = {
   broadcast: "Broadcast",
 };
 
+const readTagReleaseType = (tags: unknown) => {
+  if (!tags || typeof tags !== "object") return null;
+  if ("releaseType" in tags) return tags.releaseType;
+  if ("releasetype" in tags) return tags.releasetype;
+  return null;
+};
+
 export const releaseTypeOf = (album: LibraryAlbum | null | undefined) => {
   const metadata = album?.metadata || {};
-  const { tags } = metadata;
-  const tagType =
-    tags && typeof tags === "object"
-      ? "releaseType" in tags
-        ? tags.releaseType
-        : "releasetype" in tags
-          ? tags.releasetype
-          : null
-      : null;
+  const tagType = readTagReleaseType(metadata.tags);
   const type = metadata.albumType || metadata.releaseType || [tagType].flat()[0];
   const key = String(type || "")
     .trim()

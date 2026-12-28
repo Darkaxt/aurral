@@ -1,53 +1,97 @@
-import { useState } from "react";
+import { useSyncExternalStore } from "react";
+import { Monitor, Moon, Sun } from "../../../components/icons";
 import PillToggle from "../../../components/PillToggle";
-import {
-  getSidebarStageBackdropEnabled,
-  resolveSidebarStageBackdropVariant,
-  setSidebarStageBackdropEnabled,
-} from "../../../components/SidebarStageBackdrop";
+import { SidebarLogo } from "../../../components/SidebarLogo";
+import TooltipButton from "../../../components/TooltipButton";
 import { useAuth } from "../../../contexts/AuthContext";
-import { setArtistVideos, useArtistVideos } from "../../ArtistDetails/artistVideosSetting.ts";
-import { useToast } from "../../../contexts/ToastContext";
-import { ThemeSettings } from "../components/ThemeSettings";
+import { useSupporter } from "../../../hooks/useSupporter";
+import { useThemeDocument } from "../../../hooks/useThemeDocument.ts";
+import {
+  AURRAL_THEME,
+  findTheme,
+  resolveThemeMode,
+  setGoldRecord,
+  setImmersiveMode,
+  setThemeAppearance,
+  subscribeToTheme,
+} from "../../../utils/theme.ts";
+import { ThemePicker } from "../components/ThemeSettings";
 import { SettingsGroup, SettingsPage, SettingsRow } from "../SettingsLayout";
 
+const APPEARANCE_OPTIONS = [
+  { id: "system", label: "System", Icon: Monitor },
+  { id: "light", label: "Light", Icon: Sun },
+  { id: "dark", label: "Dark", Icon: Moon },
+] as const;
+
+const LOGO_OPTIONS = [
+  { gold: true, label: "Gold record" },
+  { gold: false, label: "Aurral logo" },
+];
+
 export function AppearanceSection() {
-  const { user } = useAuth();
-  const { showSuccess, showError } = useToast();
-  const [sidebarArt, setSidebarArt] = useState(() => getSidebarStageBackdropEnabled(user?.id));
-  const artistVideos = useArtistVideos();
+  const { hasFeature } = useAuth();
+  const supportsLogo = hasFeature("supporterLogo");
+  const { data: status } = useSupporter(supportsLogo);
+  const themeDocument = useThemeDocument();
+  const mode = useSyncExternalStore(subscribeToTheme, resolveThemeMode);
+  const selected = findTheme(themeDocument.themeId, themeDocument) ?? AURRAL_THEME;
 
   return (
     <SettingsPage title="Appearance">
-      <ThemeSettings showSuccess={showSuccess} showError={showError} />
-      <SettingsGroup title="Artist pages">
+      <SettingsGroup title="Color scheme">
+        <div className="theme-settings__scheme" role="group" aria-label="Color scheme">
+          {APPEARANCE_OPTIONS.map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              type="button"
+              className={`artist-segmented-button${themeDocument.appearance === id ? " is-active" : ""}`}
+              aria-pressed={themeDocument.appearance === id}
+              onClick={() => setThemeAppearance(id)}
+            >
+              <Icon aria-hidden="true" />
+              {label}
+            </button>
+          ))}
+        </div>
+      </SettingsGroup>
+      <SettingsGroup title="Theme">
+        <ThemePicker themes={themeDocument.themes} selected={selected} mode={mode} />
         <SettingsRow
-          label="YouTube videos"
-          help="Music videos for an artist's popular tracks."
-          htmlFor="appearance-artist-videos"
+          label="Immersive mode"
+          htmlFor="theme-immersive-mode"
+          help="Tint the app and player with album colors."
         >
           <PillToggle
-            id="appearance-artist-videos"
-            checked={artistVideos}
-            aria-label="YouTube videos"
-            onChange={(event) => setArtistVideos(user?.id, event.target.checked)}
+            id="theme-immersive-mode"
+            checked={themeDocument.matchArtwork}
+            aria-label="Immersive mode"
+            onChange={(event) => setImmersiveMode(event.target.checked)}
           />
         </SettingsRow>
-      </SettingsGroup>
-      {resolveSidebarStageBackdropVariant() ? (
-        <SettingsGroup title="Sidebar">
-          <SettingsRow label="Environment art" htmlFor="appearance-sidebar-art">
-            <PillToggle
-              id="appearance-sidebar-art"
-              checked={sidebarArt}
-              aria-label="Environment art"
-              onChange={(event) =>
-                setSidebarArt(setSidebarStageBackdropEnabled(user?.id, event.target.checked))
-              }
-            />
+        {supportsLogo && status?.supporter && (
+          <SettingsRow label="Sidebar logo">
+            <div className="theme-settings__logo" role="group" aria-label="Sidebar logo">
+              {LOGO_OPTIONS.map(({ gold, label }) => {
+                const active = themeDocument.goldRecord === gold;
+                return (
+                  <TooltipButton
+                    key={label}
+                    label={label}
+                    className={`artist-segmented-button${active ? " is-active" : ""}`}
+                    aria-pressed={active}
+                    onClick={() => {
+                      if (!active) setGoldRecord(gold);
+                    }}
+                  >
+                    <SidebarLogo gold={gold} />
+                  </TooltipButton>
+                );
+              })}
+            </div>
           </SettingsRow>
-        </SettingsGroup>
-      ) : null}
+        )}
+      </SettingsGroup>
     </SettingsPage>
   );
 }

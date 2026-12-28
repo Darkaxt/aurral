@@ -6,7 +6,6 @@ import type { libraryManager } from "../libraryManager.ts";
 import { acquireReleaseMetadataLease } from "../releaseMetadataLease.ts";
 import type { EnqueueOptions, Queue } from "./queue.ts";
 import {
-  inboxTaskQueue,
   maintenanceTaskQueue,
   playbackTaskQueue,
   releaseMetadataQueue,
@@ -26,7 +25,7 @@ type RunContext = {
   signal?: AbortSignal;
   lease?: ReleaseMetadataLease;
 };
-type QueueKey = "system" | "playback" | "maintenance" | "inbox" | "releaseMetadata";
+type QueueKey = "system" | "playback" | "maintenance" | "releaseMetadata";
 
 interface SystemTaskDefinition {
   queue: QueueKey;
@@ -34,12 +33,12 @@ interface SystemTaskDefinition {
   description?: string;
   schedule?: { everyMs: number; priority?: number };
   startup?: { delayMs: number; priority: number };
-  invalidates?: "news";
   interruptible?: true;
   prepare?: (context: {
     signal: AbortSignal;
   }) => Promise<{ lease: ReleaseMetadataLease; release: () => void }>;
   run: (payload: Payload, context: RunContext) => unknown;
+  afterComplete?: (payload: Payload, result: unknown) => void;
 }
 
 const stringOrNull = (value: unknown) => (typeof value === "string" ? value : null);
@@ -70,6 +69,39 @@ function parseMonitoringApply(payload: Payload): MonitoringApply {
         : [],
     ),
   };
+}
+
+const genreSyncResultSchema = v.looseObject({
+  hydrated: v.optional(v.number(), 0),
+  fetched: v.optional(v.number(), 0),
+  remaining: v.optional(v.boolean(), false),
+  unsupported: v.optional(v.boolean(), false),
+  retryAfterMs: v.optional(v.number()),
+});
+
+function scheduleNextGenreSync(payload: Payload, result: unknown) {
+  const parsed = v.safeParse(genreSyncResultSchema, result);
+  if (!parsed.success || !parsed.output.remaining || parsed.output.unsupported) return;
+  const { hydrated, fetched, retryAfterMs } = parsed.output;
+  const madeProgress = hydrated > 0 || fetched > 0;
+  const attempts = Number(payload.retryAttempt) || 0;
+  if (!madeProgress && attempts >= 3) return;
+  maintenanceTaskQueue.enqueue(
+    { kind: "library-genre-sync", retryAttempt: madeProgress ? 0 : attempts + 1 },
+    {
+      delayMs: retryAfterMs ?? (madeProgress ? 2000 : 5 * MINUTE),
+      priority: -5,
+      dedupeKey: "library-genre-sync",
+    },
+  );
+}
+
+function retryDeferredCompaction(_payload: Payload, result: unknown) {
+  if (!v.is(v.object({ deferred: v.picklist(["playback", "busy"]) }), result)) return;
+  maintenanceTaskQueue.enqueue(
+    { kind: "database-compaction" },
+    { delayMs: 30 * MINUTE, priority: -5, dedupeKey: "database-compaction-retry" },
+  );
 }
 
 // Kinds that no longer do anything. Jobs queued before an upgrade may still carry them.
@@ -106,7 +138,9 @@ const SYSTEM_TASKS = {
     startup: { delayMs: 15_000, priority: 5 },
     async run() {
       const { bootstrapDiscoveryRefresh } = await import("../discovery/refreshScheduler.ts");
+      const { enqueueUserDiscoveryRefreshes } = await import("../discovery/userRefreshRequests.ts");
       await bootstrapDiscoveryRefresh();
+      enqueueUserDiscoveryRefreshes("scheduled");
     },
   },
   "library-index-bootstrap": {
@@ -120,7 +154,24 @@ const SYSTEM_TASKS = {
         (folder) => fs.existsSync(folder) && !hasCompletedLibraryScan("readonly", folder),
       );
       if (!hasCompletedLibraryScan() || unscannedReadOnly) scheduleLibraryScan();
+      else {
+        const { scheduleAudioAnalysis } = await import("../audioProfiles/index.ts");
+        scheduleAudioAnalysis();
+        const { scheduleLibraryGenreSync } = await import("../libraryCatalogGenres.ts");
+        await scheduleLibraryGenreSync({ delayMs: 2000 });
+      }
     },
+  },
+  "library-genre-sync": {
+    queue: "maintenance",
+    label: "Library genre sync",
+    description: "Fills catalog genres for matched artists and albums in the Library.",
+    interruptible: true,
+    async run(_payload, { signal }) {
+      const { syncLibraryCatalogGenres } = await import("../libraryCatalogGenres.ts");
+      return syncLibraryCatalogGenres({ signal });
+    },
+    afterComplete: scheduleNextGenreSync,
   },
   "release-metadata-refresh": {
     queue: "releaseMetadata",
@@ -141,16 +192,6 @@ const SYSTEM_TASKS = {
       return result;
     },
   },
-  "news-refresh": {
-    queue: "maintenance",
-    schedule: { everyMs: 15 * MINUTE },
-    startup: { delayMs: 20_000, priority: -5 },
-    invalidates: "news",
-    async run() {
-      const { refreshNewsFeeds } = await import("../newsService.ts");
-      await refreshNewsFeeds();
-    },
-  },
   "trending-charts-refresh": {
     queue: "maintenance",
     label: "Trending charts refresh",
@@ -163,9 +204,9 @@ const SYSTEM_TASKS = {
       const hadStarters = getChartStarterArtists(1).length > 0;
       await refreshTrendingCharts();
       if (!hadStarters && getChartStarterArtists(1).length > 0) {
-        const { enqueueAllUserDiscoveryRefreshes } =
+        const { enqueueUserDiscoveryRefreshes } =
           await import("../discovery/userRefreshRequests.ts");
-        enqueueAllUserDiscoveryRefreshes("charts_ready");
+        enqueueUserDiscoveryRefreshes("charts_ready");
       }
     },
   },
@@ -186,12 +227,24 @@ const SYSTEM_TASKS = {
     schedule: { everyMs: HOUR },
     run: () => cleanExpiredSessions(),
   },
+  "database-compaction": {
+    queue: "maintenance",
+    label: "Database compaction",
+    description: "Updates query statistics and reclaims unused space in the database.",
+    schedule: { everyMs: 24 * HOUR, priority: -5 },
+    async run() {
+      const { compactDatabase } = await import("../databaseCompaction.ts");
+      return compactDatabase();
+    },
+    afterComplete: retryDeferredCompaction,
+  },
   "qbittorrent-cleanup": {
     queue: "maintenance",
     label: "qBittorrent cleanup",
     description:
-      "Removes imported torrents once qBittorrent stops seeding them, and frees the space reserved for torrents qBittorrent no longer has.",
+      "Removes imported torrents once qBittorrent stops seeding them, and old Aurral tags, and frees the space reserved for torrents qBittorrent no longer has.",
     schedule: { everyMs: HOUR },
+    startup: { delayMs: 30_000, priority: -5 },
     async run() {
       const { removeSeededTorrents } = await import("../qbittorrentSource.ts");
       await removeSeededTorrents();
@@ -264,31 +317,9 @@ const SYSTEM_TASKS = {
     schedule: { everyMs: 15 * MINUTE },
     async run() {
       const { enqueueDiscoveryRefreshIfNeeded } = await import("../discovery/refreshScheduler.ts");
+      const { enqueueUserDiscoveryRefreshes } = await import("../discovery/userRefreshRequests.ts");
       await enqueueDiscoveryRefreshIfNeeded({ reason: "interval" });
-    },
-  },
-  "inbox-refresh": {
-    queue: "inbox",
-    label: "Inbox refresh",
-    description: "Refreshes release, show, news, and discovery updates.",
-    schedule: { everyMs: 24 * HOUR },
-    async run(payload, { job }) {
-      const { enqueueInboxRefreshForAllUsers, refreshInboxForUser } =
-        await import("../inboxService.ts");
-      const userId = Number(payload.userId);
-      if (Number.isInteger(userId) && userId > 0) {
-        await refreshInboxForUser(userId, {
-          force: true,
-          throwOnFailure: true,
-          jobId: job?.id || (typeof payload.jobId === "number" ? payload.jobId : null) || null,
-          zipCode: stringOrNull(payload.zipCode) || "",
-          ipAddress: stringOrNull(payload.ipAddress) || "",
-        });
-      } else {
-        await enqueueInboxRefreshForAllUsers({
-          reason: stringOrNull(payload.reason) || "scheduled",
-        });
-      }
+      enqueueUserDiscoveryRefreshes("scheduled");
     },
   },
   "update-check": {
@@ -307,6 +338,34 @@ const SYSTEM_TASKS = {
     async run() {
       const { checkPluginUpdates } = await import("../plugins/pluginInstaller.ts");
       await checkPluginUpdates();
+    },
+  },
+  "ytdlp-update": {
+    queue: "maintenance",
+    label: "yt-dlp update",
+    description: "Downloads a newer yt-dlp when one is released.",
+    schedule: { everyMs: 6 * HOUR },
+    startup: { delayMs: 20_000, priority: -5 },
+    async run() {
+      const { getDownloadClient } = await import("../download/downloadClientSettings.ts");
+      if (!getDownloadClient("ytdlp").isEnabled()) return;
+      const { updateYtdlp } = await import("../ytdlpUpdate.ts");
+      await updateYtdlp();
+    },
+  },
+  "managed-slskd-update-check": {
+    queue: "maintenance",
+    label: "slskd update check",
+    description: "Checks GitHub for a newer managed slskd release.",
+    schedule: { everyMs: 12 * HOUR },
+    startup: { delayMs: 30_000, priority: -5 },
+    async run() {
+      const { dbOps } = await import("../../db/helpers/index.ts");
+      if (dbOps.getSettings().integrations.slskd?.mode !== "managed") return;
+      const { checkManagedSlskdUpdate, isManagedSlskdInstalled, isManagedSlskdSupported } =
+        await import("../managedSlskd.ts");
+      if (!isManagedSlskdSupported() || !isManagedSlskdInstalled()) return;
+      await checkManagedSlskdUpdate();
     },
   },
   "plugin-schedules": {
@@ -362,6 +421,16 @@ const SYSTEM_TASKS = {
     async run() {
       const { shareAllTopPlays } = await import("../hubFriends.ts");
       await shareAllTopPlays();
+    },
+  },
+  "friend-library-sync": {
+    queue: "system",
+    label: "Friend libraries sync",
+    description: "Refreshes connected friend libraries and hides offline servers from the Library.",
+    schedule: { everyMs: 5 * MINUTE },
+    async run() {
+      const { syncAllFriendLibraries } = await import("../friendLibraries/friendLibraryService.ts");
+      await syncAllFriendLibraries();
     },
   },
   "aurral-monitoring-reconcile": {
@@ -468,7 +537,6 @@ const QUEUES: Record<QueueKey, Queue<SystemTask>> = {
   system: systemTaskQueue,
   playback: playbackTaskQueue,
   maintenance: maintenanceTaskQueue,
-  inbox: inboxTaskQueue,
   releaseMetadata: releaseMetadataQueue,
 };
 

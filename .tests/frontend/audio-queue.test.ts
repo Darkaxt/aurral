@@ -5,15 +5,21 @@ import {
   AUTOPLAY_SOURCE,
   getUpcomingTracks,
   initialQueueState,
+  findPlaybackTrack,
+  canFinishDownloadPlayback,
+  downloadPlaybackAction,
+  playlistPlaybackSource,
   normalizePlaylistQueueTrack,
   normalizeQueueTrack,
   normalizePreviewTrack,
   queueReducer,
   resolveTrackStreamFormat,
   shouldRestartTrack,
+  trackEnded,
   withOrigin,
   withTrackParam,
 } from "../../frontend/src/utils/audioQueue.ts";
+import { getPlaylistTrackStreamUrl } from "../../frontend/src/utils/api/playlistUrls.ts";
 import { requireFixture } from "../playlists/fixtures.ts";
 
 const track = {
@@ -28,9 +34,89 @@ test("flow playback can opt out of listening history", () => {
   assert.equal(normalizePlaylistQueueTrack(track, { recordHistory: false }).recordHistory, false);
 });
 
-test("a Deezer preview in a playlist reaches the player as a preview", () => {
-  assert.equal(normalizePlaylistQueueTrack({ ...track, isPreview: true }).isPreview, true);
+test("playlist and saved Flow previews preserve the listening history preference", () => {
+  for (const sample of [
+    { ...track, isPreview: true },
+    { ...track, status: "saved" as const },
+  ]) {
+    const queued = normalizePlaylistQueueTrack(sample, { recordHistory: true });
+    assert.equal(queued.isPreview, true);
+    assert.equal(queued.recordHistory, true);
+    assert.equal(
+      normalizePlaylistQueueTrack(sample, { recordHistory: false }).recordHistory,
+      false,
+    );
+    assert.equal(findPlaybackTrack([sample], queued), sample);
+    assert.equal(findPlaybackTrack([track], queued), undefined);
+    assert.equal(findPlaybackTrack([queued], normalizePlaylistQueueTrack(track)), undefined);
+  }
   assert.equal(normalizePlaylistQueueTrack(track).isPreview, false);
+});
+
+test("playlist playback uses the Library file even if a refresh replaces the playlist entry", () => {
+  const job = { id: "membership", status: "done", libraryAlbumId: 7, libraryTrackId: 42 } as const;
+  assert.equal(getPlaylistTrackStreamUrl(job), "/api/library/stream/7/42");
+  assert.equal(
+    getPlaylistTrackStreamUrl({ ...job, status: "saved" }),
+    "/api/playlists/stream/membership",
+  );
+  assert.equal(
+    getPlaylistTrackStreamUrl({ id: "flow", status: "done" }),
+    "/api/playlists/stream/flow",
+  );
+  assert.equal(getPlaylistTrackStreamUrl({ ...job, status: "pending" }), null);
+});
+
+test("sync keeps the playing song attached to its playlist across the change of row IDs", () => {
+  const catalog = { provider: "deezer", id: "42" } as const;
+  const saved = { id: "local", name: "Mix" };
+  const playing = normalizePlaylistQueueTrack({ ...track, id: "12", libraryTrackId: 12 });
+  const row = { ...track, id: "job", libraryTrackId: 12 };
+  const synced = playlistPlaybackSource(saved, catalog);
+  assert.deepEqual(synced, playlistPlaybackSource({ ...catalog, name: "Mix" }));
+  assert.equal(synced.href, "/discover/playlists/deezer/42");
+  assert.equal(playlistPlaybackSource(saved).href, "/library/playlists/local");
+  assert.notEqual(synced.type, playlistPlaybackSource(saved).type);
+  assert.equal(findPlaybackTrack([row], playing), row);
+  assert.equal(findPlaybackTrack([row], { ...playing, libraryTrackId: "12" }), row);
+  const repeat = { ...row, id: "repeat" };
+  assert.equal(findPlaybackTrack([row, repeat], normalizePlaylistQueueTrack(repeat)), repeat);
+  assert.equal(findPlaybackTrack([row], { ...playing, libraryTrackId: 25 }), undefined);
+  const clip = normalizePlaylistQueueTrack({ ...track, isPreview: true });
+  const sample = { ...track, id: "queued", isPreview: true };
+  assert.equal(findPlaybackTrack([sample], clip), sample);
+  assert.equal(findPlaybackTrack([row], clip), undefined);
+  assert.equal(findPlaybackTrack([{ ...sample, artistName: "Someone else" }], clip), undefined);
+});
+
+test("download offers play while idle or previewing the song, and queue during music", () => {
+  const download = { ...track, trackMbid: "recording" };
+  const currentTrack = normalizeQueueTrack({ ...download, id: "library" });
+  const playing = { currentTrack, currentIndex: 0, isPlaying: true, isStarting: false };
+  assert.equal(
+    downloadPlaybackAction(download, {
+      ...playing,
+      currentTrack: null,
+      currentIndex: -1,
+      isPlaying: false,
+    }),
+    "play",
+  );
+  assert.equal(downloadPlaybackAction(download, { ...playing, isPlaying: false }), "play");
+  assert.equal(
+    downloadPlaybackAction(download, {
+      ...playing,
+      currentTrack: { ...currentTrack, isPreview: true },
+    }),
+    "play",
+  );
+  assert.equal(downloadPlaybackAction({ ...download, trackMbid: "other" }, playing), "queue");
+  assert.equal(
+    downloadPlaybackAction({ ...track, artistName: "Another artist" }, playing),
+    "queue",
+  );
+  assert.equal(downloadPlaybackAction(download, playing), null);
+  assert.equal(downloadPlaybackAction(track, playing), null);
 });
 
 test("previews and playlist tracks keep their cover so the player and album-art theme can show it", () => {
@@ -181,6 +267,21 @@ const remainingIds = (state: ReturnType<typeof queueReducer>) =>
     .map((index) => requireFixture(state.queue[index]).id);
 const allIds = queueTracks.map((track) => track.id);
 
+test("Play and Shuffle preserve mixed queues and advance through previews", () => {
+  const clip = normalizePreviewTrack({ id: "clip", preview_url: "/clip" }, "Artist");
+  const mixed = [clip, ...queueTracks, { ...clip, id: "other" }];
+  for (const shuffle of [false, true]) {
+    const state = startQueue({ tracks: mixed, startTrackId: "t4", shuffle });
+    assert.equal(currentId(state), "t4");
+    assert.deepEqual(
+      state.queue.map((entry) => entry.id),
+      mixed.map((entry) => entry.id),
+    );
+  }
+  const previews = startQueue({ tracks: [clip, { ...clip, id: "other" }] });
+  assert.equal(currentId(queueReducer(previews, { type: "NEXT" })), "other");
+});
+
 test("shuffle play starts with the chosen track and still plays every other track once", () => {
   for (const startTrack of queueTracks) {
     const state = startQueue({ startTrackId: startTrack.id, shuffle: true });
@@ -324,6 +425,23 @@ test("playback remembers the page it started from, except radio and autoplay, an
       href: "/library/playlists/p1",
     },
   );
+  assert.deepEqual(
+    withOrigin(
+      {
+        type: "mix-playlist",
+        id: "daily-1",
+        label: "Daily Mix 1",
+        href: "/discover/playlists/mix/daily-1",
+      },
+      "/discover",
+    ),
+    {
+      type: "mix-playlist",
+      id: "daily-1",
+      label: "Daily Mix 1",
+      href: "/discover/playlists/mix/daily-1",
+    },
+  );
   assert.equal(withOrigin(radio, "/library"), radio);
   assert.equal(withOrigin(AUTOPLAY_SOURCE, "/library"), AUTOPLAY_SOURCE);
   assert.equal(withTrackParam("/album/abc", 7), "/album/abc?track=7");
@@ -336,7 +454,16 @@ test("playback remembers the page it started from, except radio and autoplay, an
 
 test("play next goes right after the current track and add to queue goes last, without restarting it", () => {
   const playing = startQueue({ startTrackId: "t5" });
-  const queued = insert(insert(playing, ["x"], "next"), ["y"], "end");
+  const clip = normalizePreviewTrack({ id: "clip", preview_url: "/clip" }, "Artist");
+  let queued = playing;
+  for (const position of ["next", "end"] as const) {
+    const action = { type: "INSERT_TRACKS", position } as const;
+    assert.equal(queueReducer(queued, { ...action, tracks: [clip] }), queued);
+    queued = queueReducer(queued, {
+      ...action,
+      tracks: [clip, extra(position === "next" ? "x" : "y")],
+    });
+  }
   assert.equal(currentId(queued), "t5");
   assert.equal(queued.queueRevision, playing.queueRevision);
   assert.deepEqual(upcomingIds(queued), ["x", "t6", "t7", "y"]);
@@ -378,6 +505,29 @@ test("autoplay tracks stay after everything you queue and leave when autoplay or
   assert.ok(upcomingIds(shuffled).includes("y"));
 });
 
+test("turning repeat on drops prefetched autoplay tracks so the last track wraps to the playlist start", () => {
+  const onLast = startQueue({ startTrackId: "t7" });
+  const withAutoplay = queueReducer(onLast, {
+    type: "EXTEND_QUEUE",
+    tracks: ["a1", "a2"].map((id) => ({ ...extra(id), queueSource: AUTOPLAY_SOURCE })),
+  });
+  assert.deepEqual(upcomingIds(withAutoplay), ["a1", "a2"]);
+
+  const repeatAll = queueReducer(withAutoplay, { type: "TOGGLE_REPEAT" });
+  assert.equal(repeatAll.repeatMode, "all");
+  assert.deepEqual(upcomingIds(repeatAll), ["t0", "t1", "t2", "t3", "t4", "t5", "t6"]);
+
+  const ignoredExtension = queueReducer(repeatAll, {
+    type: "EXTEND_QUEUE",
+    tracks: ["a3"].map((id) => ({ ...extra(id), queueSource: AUTOPLAY_SOURCE })),
+  });
+  assert.equal(ignoredExtension, repeatAll);
+
+  const looped = queueReducer(repeatAll, { type: "NEXT" });
+  assert.equal(currentId(looped), "t0");
+  assert.equal(looped.autoplay, true);
+});
+
 test("clearing up next ends a radio station so autoplay takes over", () => {
   const station = { type: "radio", id: "r", label: "Tricky radio", seed: { trackIds: ["1"] } };
   const playing = queueReducer(
@@ -392,6 +542,65 @@ test("clearing up next ends a radio station so autoplay takes over", () => {
   assert.equal(cleared.source?.label, "Tricky radio");
   assert.equal(cleared.source?.seed, undefined);
   assert.ok(cleared.queue.every((entry) => entry.queueSource?.seed === undefined));
+});
+
+test("replacing upcoming library tracks keeps playback and manual queue items, and clear ends library refill", () => {
+  const librarySource = {
+    type: "native-library",
+    id: "library",
+    label: "Tracks",
+    href: "/library/tracks",
+    libraryQueue: { sort: "name", direction: "asc", nextOffset: 8, hasMore: true, partial: true },
+  };
+  const manualSource = { type: "native-library", id: "library", label: "Album", href: "/album/1" };
+  const playing = startQueue({ startTrackId: "t2", source: librarySource });
+  const withManual = queueReducer(playing, {
+    type: "INSERT_TRACKS",
+    tracks: [{ ...extra("manual"), queueSource: manualSource }],
+    position: "next",
+    source: manualSource,
+  });
+  const shuffled = queueReducer(withManual, { type: "SET_SHUFFLE", enabled: true });
+  const nextSource = {
+    ...librarySource,
+    libraryQueue: { partial: true, hasMore: true },
+  };
+  const replaced = queueReducer(shuffled, {
+    type: "REPLACE_LIBRARY_UPCOMING",
+    tracks: ["t2", "lib101", "lib250"].map((id) => ({ ...extra(id), queueSource: nextSource })),
+    source: nextSource,
+  });
+
+  assert.equal(currentId(replaced), "t2");
+  assert.equal(replaced.queueRevision, shuffled.queueRevision);
+  assert.deepEqual(upcomingIds(replaced), ["manual", "lib101", "lib250"]);
+  assert.equal(replaced.source?.libraryQueue?.nextOffset, undefined);
+
+  const cleared = queueReducer(replaced, { type: "CLEAR_UPCOMING" });
+  assert.deepEqual(upcomingIds(cleared), []);
+  assert.equal(cleared.source?.libraryQueue, undefined);
+  assert.equal(cleared.source?.href, "/library/tracks");
+  assert.ok(cleared.queue.every((entry) => entry.queueSource?.libraryQueue === undefined));
+
+  const restored = queueReducer(cleared, {
+    type: "RESTORE_ORDER",
+    queue: replaced.queue,
+    playbackOrder: replaced.playbackOrder,
+    isShuffleEnabled: replaced.isShuffleEnabled,
+    source: replaced.source,
+  });
+  assert.deepEqual(restored.source?.libraryQueue, nextSource.libraryQueue);
+
+  const extended = queueReducer(playing, {
+    type: "EXTEND_QUEUE",
+    tracks: [extra("lib101")],
+    source: {
+      ...librarySource,
+      libraryQueue: { ...librarySource.libraryQueue, nextOffset: 9, hasMore: false },
+    },
+  });
+  assert.equal(extended.source?.libraryQueue?.nextOffset, 9);
+  assert.equal(extended.source?.libraryQueue?.hasMore, false);
 });
 
 test("adding to an empty queue starts playing the added track", () => {
@@ -484,6 +693,41 @@ test("a missing track leaves the queue and the next one takes its place", () => 
   });
   assert.equal(empty.currentIndex, -1);
   assert.equal(empty.queue.length, 0);
+
+  const previews = queueReducer(initialQueueState, {
+    type: "PLAY_QUEUE",
+    tracks: queueTracks.slice(0, 4).map((track) => ({ ...track, isPreview: true })),
+  });
+  const firstMissing = queueReducer(previews, {
+    type: "REMOVE_MISSING",
+    entryId: entryOf(previews, "t0"),
+    autoplay: true,
+  });
+  assert.equal(currentId(firstMissing), "t1");
+  assert.equal(firstMissing.autoplay, true);
+  const secondMissing = queueReducer(firstMissing, {
+    type: "REMOVE_MISSING",
+    entryId: entryOf(firstMissing, "t1"),
+    autoplay: true,
+  });
+  assert.equal(currentId(secondMissing), "t2");
+  assert.equal(secondMissing.autoplay, false);
+  assert.equal(secondMissing.queue.length, 2);
+  const mixed = queueReducer(
+    {
+      ...firstMissing,
+      queue: firstMissing.queue.map((track) =>
+        track.id === "t2" ? { ...track, isPreview: false } : track,
+      ),
+    },
+    {
+      type: "REMOVE_MISSING",
+      entryId: entryOf(firstMissing, "t1"),
+      autoplay: true,
+    },
+  );
+  assert.equal(currentId(mixed), "t2");
+  assert.equal(mixed.autoplay, true);
 });
 
 test("clearing up next keeps the current track and undo brings the cleared tracks back", () => {
@@ -541,4 +785,282 @@ test("file names that match built-in object keys are not treated as known format
     resolveTrackStreamFormat({ finalPath: "/music/Artist/Album/01.constructor", quality: "FLAC" }),
     "flac",
   );
+});
+
+test("a resolved queue takes fresh streams and keeps its order, entry ids and source", () => {
+  const source = { type: "radio", id: "r", label: "Tricky radio", seed: { trackIds: ["1"] } };
+  let state = queueReducer(initialQueueState, {
+    type: "PLAY_QUEUE",
+    tracks: queueTracks.slice(0, 3),
+    startTrackId: "t1",
+    shuffle: true,
+    source,
+  });
+  state = queueReducer(state, {
+    type: "EXTEND_QUEUE",
+    tracks: [{ ...extra("x"), queueSource: source }],
+  });
+  state = queueReducer(state, { type: "TOGGLE_REPEAT" });
+  const currentEntry = requireFixture(state.queue[state.playbackOrder[state.currentIndex] ?? -1]);
+  const fresh = state.queue.map((entry) =>
+    normalizeQueueTrack({
+      ...entry,
+      src: (entry.src ?? "").replace("/stream/", "/fresh/"),
+      trackMbid: `${entry.id}-mbid`,
+    }),
+  );
+  const resolved = queueReducer(state, { type: "RESOLVE_QUEUE", tracks: fresh });
+
+  assert.ok(resolved.queueRevision > state.queueRevision);
+  assert.equal(currentId(resolved), currentEntry.id);
+  assert.equal(resolved.currentIndex, state.currentIndex);
+  assert.equal(resolved.repeatMode, state.repeatMode);
+  assert.equal(resolved.isShuffleEnabled, true);
+  assert.equal(resolved.source, state.source);
+  assert.equal("queueSource" in requireFixture(resolved.queue[0]), false);
+  assert.deepEqual(
+    resolved.playbackOrder.map((index) => resolved.queue[index]?.entryId),
+    state.playbackOrder.map((index) => state.queue[index]?.entryId),
+  );
+  resolved.queue.forEach((entry) => assert.match(entry.src ?? "", /^\/fresh\//));
+  const added = requireFixture(resolved.queue.find((entry) => entry.id === "x"));
+  assert.equal(added.queueSource?.label, "Tricky radio");
+  assert.equal(added.trackMbid, "x-mbid");
+
+  const unshuffled = queueReducer(resolved, { type: "SET_SHUFFLE", enabled: false });
+  assert.deepEqual(
+    unshuffled.queue.map((entry) => entry.id),
+    ["t0", "t1", "t2", "x"],
+  );
+});
+
+test("a resolved queue replaces streams in place and keeps previews and their entry ids", () => {
+  const tracks = [
+    normalizeQueueTrack({ id: "a", src: "/api/library/stream/1/11" }),
+    normalizeQueueTrack({ id: "b", src: "https://cdn.example/preview.mp3", isPreview: true }),
+    normalizeQueueTrack({ id: "c", src: "/api/library/stream/1/13" }),
+  ];
+  const state = queueReducer(initialQueueState, {
+    type: "RESTORE_QUEUE",
+    queue: tracks,
+    playbackOrder: [0, 1, 2],
+    currentIndex: 2,
+  });
+  const ids = state.queue.map((entry) => entry.entryId);
+  const resolved = queueReducer(state, {
+    type: "RESOLVE_QUEUE",
+    tracks: [
+      normalizeQueueTrack({ id: "a", src: "/api/library/stream/2/21" }),
+      undefined,
+      normalizeQueueTrack({ id: "c", src: "/api/library/stream/2/23" }),
+    ],
+  });
+
+  assert.deepEqual(
+    resolved.queue.map((entry) => entry.id),
+    ["a", "b", "c"],
+  );
+  assert.deepEqual(
+    resolved.queue.map((entry) => entry.entryId),
+    ids,
+  );
+  assert.equal(resolved.queue[0]?.src, "/api/library/stream/2/21");
+  assert.equal(resolved.queue[1]?.src, "https://cdn.example/preview.mp3");
+  assert.equal(resolved.queue[1]?.isPreview, true);
+  assert.equal(resolved.queue[2]?.src, "/api/library/stream/2/23");
+  assert.equal(resolved.currentIndex, 2);
+});
+
+test("a resolved queue drops every missing entry at once and keeps shuffle and the current track", () => {
+  const state = startQueue({ startTrackId: "t3", shuffle: true });
+  const missing = new Set(["t1", "t5"]);
+  const tracks = state.queue.map((entry) =>
+    missing.has(String(entry.id))
+      ? null
+      : normalizeQueueTrack({
+          ...entry,
+          src: (entry.src ?? "").replace("/stream/", "/fresh/"),
+        }),
+  );
+  const orderBefore = state.playbackOrder.map(
+    (index) => requireFixture(state.queue[index]).entryId,
+  );
+
+  const resolved = queueReducer(state, { type: "RESOLVE_QUEUE", tracks });
+
+  assert.deepEqual(
+    resolved.queue.map((entry) => String(entry.id)).sort(),
+    allIds
+      .filter((id) => id != null && !missing.has(String(id)))
+      .map(String)
+      .sort(),
+  );
+  assert.equal(currentId(resolved), "t3");
+  assert.equal(resolved.queueRevision, state.queueRevision + 1);
+  assert.deepEqual(
+    resolved.playbackOrder.map((index) => requireFixture(resolved.queue[index]).entryId),
+    orderBefore.filter((entryId) => resolved.queue.some((entry) => entry.entryId === entryId)),
+  );
+  resolved.queue.forEach((entry) => assert.match(entry.src ?? "", /^\/fresh\//));
+
+  const cleared = queueReducer(state, {
+    type: "RESOLVE_QUEUE",
+    tracks: state.queue.map(() => null),
+  });
+  assert.equal(cleared.queue.length, 0);
+  assert.equal(cleared.currentIndex, -1);
+});
+
+test("if the current song and earlier songs disappear, resume with the next surviving song in playback order", () => {
+  const state = queueReducer(initialQueueState, {
+    type: "RESTORE_QUEUE",
+    queue: queueTracks.slice(0, 5),
+    playbackOrder: [4, 1, 3, 0, 2],
+    currentIndex: 2,
+  });
+  const result = queueReducer(state, {
+    type: "RESOLVE_QUEUE",
+    tracks: state.queue.map((track, i) => (i === 4 || i === 3 ? null : track)),
+  });
+  assert.equal(currentId(result), "t0");
+  assert.equal(result.currentIndex, 1);
+});
+
+test("a queue request follows playback until the queue is cleared or the download plays", () => {
+  const track = { artistName: "Artist", trackName: "New song" };
+  const request = { mode: "queue", track } as const;
+  const start = { entryId: "first", playing: true };
+  const advanced = {
+    currentTrack: normalizeQueueTrack({ ...track, trackName: "Other", entryId: "second" }),
+    currentIndex: 1,
+    isPlaying: true,
+    isStarting: false,
+  };
+  assert.equal(canFinishDownloadPlayback(request, start, advanced), true);
+  assert.equal(canFinishDownloadPlayback(request, start, { ...advanced, isPlaying: false }), true);
+  assert.equal(canFinishDownloadPlayback({ ...request, mode: "play" }, start, advanced), false);
+  assert.equal(
+    canFinishDownloadPlayback(request, start, {
+      ...advanced,
+      currentTrack: null,
+      currentIndex: -1,
+    }),
+    false,
+  );
+  assert.equal(
+    canFinishDownloadPlayback(request, start, {
+      ...advanced,
+      currentTrack: normalizeQueueTrack(track),
+    }),
+    false,
+  );
+});
+
+test("a requested download can start once in the same listening session without losing upcoming songs", () => {
+  const track = extra("full");
+  const ready = { type: "PLAY_DOWNLOADED", track, fromEntryId: null } as const;
+  assert.equal(currentId(queueReducer(initialQueueState, ready)), "full");
+
+  const playing = startQueue({ shuffle: true, startTrackId: "t3" });
+  const current = requireFixture(playing.queue.find((entry) => entry.id === "t3"));
+  const request = { ...ready, fromEntryId: current.entryId };
+  const started = queueReducer(playing, request);
+  assert.equal(currentId(started), "full");
+  assert.deepEqual(upcomingIds(started), upcomingIds(playing));
+  assert.equal(queueReducer(started, request), started);
+  const skipped = queueReducer(playing, { type: "NEXT" });
+  assert.equal(queueReducer(skipped, request), skipped);
+
+  const firstClip = normalizePreviewTrack(
+    { id: "clip-1", title: "Clip 1", preview_url: "/clip-1" },
+    "Artist",
+  );
+  const secondClip = normalizePreviewTrack(
+    { id: "clip-2", title: "Clip 2", preview_url: "/clip-2" },
+    "Artist",
+  );
+  const previews = startQueue({ tracks: [firstClip, secondClip] });
+  const previewRequest = {
+    ...ready,
+    fromEntryId: requireFixture(previews.queue[0]).entryId,
+  };
+  const full = queueReducer(previews, previewRequest);
+  assert.deepEqual(remainingIds(full), ["full", "clip-2"]);
+  assert.equal(queueReducer(full, previewRequest), full);
+});
+
+test("promoting an owned preview updates metadata without restarting playback or duplicating Play when ready", () => {
+  const firstClip = normalizePreviewTrack(
+    { id: "clip-1", title: "Clip 1", preview_url: "/clip-1" },
+    "Artist",
+    { recordHistory: false },
+  );
+  const secondClip = normalizePreviewTrack(
+    { id: "clip-2", title: "Clip 2", preview_url: "/clip-2" },
+    "Artist",
+  );
+  const previews = startQueue({
+    tracks: [firstClip, secondClip],
+    source: { type: "album", id: "alb-1", label: "Album" },
+  });
+  const entry = requireFixture(previews.queue[0]);
+  const owned = normalizeQueueTrack({
+    id: "lib-9",
+    title: "Clip 1",
+    artist: "Artist",
+    album: "Album",
+    src: "/api/library/stream/3/9",
+    libraryTrackId: 9,
+    libraryAlbumId: 3,
+    libraryArtistId: 1,
+  });
+
+  const promoted = queueReducer(previews, {
+    type: "PROMOTE_PREVIEW",
+    entryId: entry.entryId,
+    track: owned,
+  });
+  assert.equal(promoted.queueRevision, previews.queueRevision);
+  assert.equal(requireFixture(promoted.queue[0]).entryId, entry.entryId);
+  assert.equal(requireFixture(promoted.queue[0]).isPreview, false);
+  assert.equal(requireFixture(promoted.queue[0]).libraryTrackId, 9);
+  assert.equal(requireFixture(promoted.queue[0]).recordHistory, false);
+  assert.equal(
+    queueReducer(promoted, { type: "PROMOTE_PREVIEW", entryId: entry.entryId, track: owned }),
+    promoted,
+  );
+
+  const started = queueReducer(promoted, {
+    type: "PLAY_DOWNLOADED",
+    track: owned,
+    fromEntryId: entry.entryId,
+  });
+  assert.equal(started.queueRevision, promoted.queueRevision + 1);
+  assert.deepEqual(remainingIds(started), ["lib-9", "clip-2"]);
+});
+
+test("smart repeat follows repeat one, holds the same track on end and allows manual skips", () => {
+  let state = startQueue({ startTrackId: "t3" });
+  const revision = state.queueRevision;
+  for (const mode of ["all", "one", "smart", "off"]) {
+    state = queueReducer(state, { type: "TOGGLE_REPEAT" });
+    assert.equal(state.repeatMode, mode);
+    assert.equal(state.queueRevision, revision);
+    const ended = queueReducer(state, { type: trackEnded(state.repeatMode) });
+    assert.equal(currentId(ended), mode === "one" || mode === "smart" ? "t3" : "t4");
+    assert.equal(currentId(queueReducer(state, { type: "NEXT" })), "t4");
+  }
+});
+
+test("a bridge starts in the chosen order even after a shuffled queue", () => {
+  const shuffled = queueReducer(startQueue(), { type: "SET_SHUFFLE", enabled: true });
+  const mix = queueReducer(shuffled, {
+    type: "PLAY_QUEUE",
+    tracks: queueTracks,
+    startTrackId: null,
+    shuffle: false,
+    source: { type: "song-bridge", id: "one" },
+  });
+  assert.equal(mix.isShuffleEnabled, false);
+  assert.deepEqual(remainingIds(mix), allIds);
 });

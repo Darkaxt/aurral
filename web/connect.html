@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#000000" />
+    <title>Aurral Connect · Aurral</title>
+    <meta
+      name="description"
+      content="Give your Aurral server its own address away from home, like home.aurral.dev, with no port forwarding and no reverse proxy. 14 days free, then $5/month or $50/year."
+    />
+    <link rel="canonical" href="https://aurral.org/connect" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://aurral.org/connect" />
+    <meta property="og:site_name" content="Aurral" />
+    <meta property="og:title" content="Aurral Connect" />
+    <meta
+      property="og:description"
+      content="Your Aurral server at its own address, like home.aurral.dev. Listen from anywhere with no router setup. 14 days free, then $5/month or $50/year."
+    />
+    <meta property="og:image" content="https://aurral.org/screenshots/discover.webp" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link
+      rel="preload"
+      as="font"
+      type="font/woff2"
+      crossorigin
+      href="/fonts/archivo-latin-wght-normal.woff2"
+    />
+    <link
+      rel="preload"
+      as="font"
+      type="font/woff2"
+      crossorigin
+      href="/fonts/plus-jakarta-sans-latin-wght-normal.woff2"
+    />
+    <link rel="stylesheet" href="/product.css" />
+    <script type="module" src="/product.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header>
+      <a class="brand" href="/" aria-label="Aurral home"
+        ><img src="/suite/aurral-on-dark.svg" alt="Aurral" width="1479" height="390"
+      /></a>
+      <button class="menu" aria-label="Menu" aria-expanded="false" aria-controls="nav">
+        <svg
+          viewBox="0 0 24 24"
+          aria-hidden="true"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+        >
+          <path d="M2 5h20M2 12h20M2 19h20" />
+        </svg>
+      </button>
+      <nav id="nav">
+        <a href="/features">Features</a><a href="/connect" aria-current="page">Connect</a
+        ><a href="https://docs.aurral.org/">Docs</a
+        ><a href="https://github.com/lklynet/aurral">GitHub <span aria-hidden="true">↗</span></a>
+      </nav>
+      <a class="get" href="/download">Get Aurral</a>
+    </header>
+    <main id="main">
+      <section class="world">
+        <h1>Your music.<br /><em>Anywhere.</em></h1>
+        <p>
+          Aurral Connect gives your server its own address. <br />Listen away from home without
+          touching your router.
+        </p>
+        <a class="go" href="#how-it-works">How it works <span aria-hidden="true">↓</span></a>
+        <small>14 days free, no card needed. Then $5/month or $50/year.</small>
+        <div class="sound"><img src="/art/address.webp" alt="" /></div>
+      </section>
+      <section id="how-it-works" class="how">
+        <h2>Take it with you.</h2>
+        <ol>
+          <li>
+            <h3>Link your account</h3>
+            <p>Open Settings → Connect on your server and link your Aurral account.</p>
+          </li>
+          <li>
+            <h3>Pick an address</h3>
+            <p>Choose a name for your server and start your free trial.</p>
+          </li>
+          <li>
+            <h3>Press play</h3>
+            <p>
+              Keep your server online. Use your address in a browser, Desktop, Pocket or a Subsonic
+              app.
+            </p>
+          </li>
+        </ol>
+      </section>
+      <section class="plan">
+        <div>
+          <h2>One server.<br />Everyone on it.</h2>
+          <p>
+            Aurral is free at home. Add Connect for remote access and everyone on your server can
+            use it at no extra cost.
+          </p>
+        </div>
+        <div class="prices">
+          <div class="toggle" role="group" aria-label="Billing period">
+            <button aria-pressed="true" aria-controls="monthly">Monthly</button
+            ><button aria-pressed="false" aria-controls="yearly">Yearly</button>
+          </div>
+          <div aria-live="polite">
+            <div id="monthly"><b>$5</b> / month<small>14 days free. No card needed.</small></div>
+            <div id="yearly" hidden>
+              <b>$50</b> / year<small>Save $10 a year. First 14 days free.</small>
+            </div>
+          </div>
+          <a class="go link" href="https://docs.aurral.org/using/connect/#set-it-up"
+            >Setup instructions</a
+          >
+        </div>
+      </section>
+      <section class="questions">
+        <h2>Good to know.</h2>
+        <details>
+          <summary>Do I need Connect to use Aurral?</summary>
+          <p>
+            No. Aurral is free at home. You can also listen away from home for free with your own
+            domain or Tailscale.
+          </p>
+        </details>
+        <details>
+          <summary>Where does my music live?</summary>
+          <p>
+            Your files stay on your server, which needs to be online while you listen. Connect
+            relays the stream without storing your music.
+          </p>
+        </details>
+        <details>
+          <summary>Can I use my favorite music player?</summary>
+          <p>
+            Yes. In a Subsonic app, use the address shown in Settings → Connect with your username
+            and local password.
+          </p>
+        </details>
+        <details>
+          <summary>How do I get started?</summary>
+          <p>
+            On your server, open Settings → Connect. Link your account, choose your address and
+            start your 14-day trial.
+          </p>
+        </details>
+        <details>
+          <summary>Can I share music with friends?</summary>
+          <p>
+            Listen links and friend libraries use your Connect address when it’s online. Sharing
+            also works without a subscription.
+          </p>
+        </details>
+        <details>
+          <summary>What if I cancel?</summary>
+          <p>
+            Manage your plan in <a href="/account">your Aurral account</a>. When it ends, your
+            Connect address goes offline. Your music keeps playing at home.
+          </p>
+        </details>
+      </section>
+    </main>
+    <footer>
+      <div>
+        <a class="brand" href="/" aria-label="Aurral home"
+          ><img src="/suite/aurral-on-dark.svg" alt="Aurral" width="1479" height="390" /></a
+        ><small>Music data from <a href="https://metabrainz.org/">MetaBrainz</a></small>
+      </div>
+      <div>
+        <b>Listen</b><a href="/features">Features</a><a href="/connect">Connect</a
+        ><a href="/download">Download</a><a href="https://music.aurral.org/">Web player</a>
+      </div>
+      <div>
+        <b>Get help</b><a href="https://docs.aurral.org/">Guides</a
+        ><a href="https://docs.aurral.org/faq/">FAQ</a
+        ><a href="https://discord.gg/cpPYfgVURJ">Discord</a
+        ><a href="https://github.com/lklynet/aurral/issues">Issues</a>
+      </div>
+      <div>
+        <b>Project</b><a href="https://github.com/lklynet/aurral">GitHub</a
+        ><a href="https://github.com/sponsors/lklynet/">Sponsor</a><a href="/about">About</a
+        ><a href="/privacy">Privacy</a><a href="/terms">Terms</a>
+      </div>
+    </footer>
+  </body>
+</html>

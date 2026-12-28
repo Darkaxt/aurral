@@ -6,8 +6,8 @@ import type { AppEnv } from "../../middleware/requestUser.ts";
 import { validate } from "../../middleware/validate.ts";
 import { libraryManager } from "../../services/libraryManager.ts";
 import { resolveLibraryTrackPath } from "../../services/libraryReadModel.ts";
-import { streamQuery, streamSubsonicAudio } from "../../services/subsonicTranscodeService.ts";
-import { sendViaNode } from "../shared/sendViaNode.ts";
+import { streamLibraryAudioPath } from "../../services/friendLibraries/peerClient.ts";
+import { playerStreamQuery, sendPlayerStream } from "../shared/playerStream.ts";
 
 const trackFileMissing = { error: "Track file missing" };
 
@@ -17,11 +17,12 @@ export default new Hono<AppEnv>()
     "/stream/:albumId/:trackId",
     noCache,
     requireStreamAuth,
-    validate("query", streamQuery),
+    validate("query", playerStreamQuery),
     async (c) => {
       const filePath = resolveLibraryTrackPath(c.req.param("albumId"), c.req.param("trackId"));
       const sent =
-        filePath && (await sendViaNode(c, streamSubsonicAudio, filePath, c.req.valid("query")));
+        filePath &&
+        (await sendPlayerStream(c, streamLibraryAudioPath, filePath, c.req.valid("query")));
       return sent || c.json(trackFileMissing, 404);
     },
   )
@@ -29,7 +30,7 @@ export default new Hono<AppEnv>()
     "/file-stream/:albumId/:trackId",
     noCache,
     requireStreamAuth,
-    validate("query", streamQuery),
+    validate("query", playerStreamQuery),
     async (c) => {
       const trackId = c.req.param("trackId");
       const tracks = await libraryManager.getTracks(c.req.param("albumId"));
@@ -37,7 +38,7 @@ export default new Hono<AppEnv>()
       const sent =
         track?.hasFile &&
         track.path &&
-        (await sendViaNode(c, streamSubsonicAudio, track.path, c.req.valid("query")));
+        (await sendPlayerStream(c, streamLibraryAudioPath, track.path, c.req.valid("query")));
       return sent || c.json(trackFileMissing, 404);
     },
   )

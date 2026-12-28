@@ -1,6 +1,8 @@
+import "../helpers/unpacedMetadata.ts";
 import assert from "node:assert/strict";
 import { beforeEach, test, vi } from "vite-plus/test";
 import { resetDatabase, setupIsolatedBackend } from "../helpers/backendTestHarness.ts";
+import { testUser } from "../helpers/userFixtures.ts";
 
 const ARTISTS = [
   { name: "Mogwai", mbid: "11111111-1111-4111-8111-111111111111" },
@@ -23,15 +25,25 @@ vi.mock("../../backend/services/discovery/freshReleases.ts", () => ({
     })),
 }));
 
-const [, { db }, store, { buildDiscoveryPlaylists, getDiscoveryPlaylist }, metadata, { http }] =
-  await setupIsolatedBackend(
-    "discovery-playlists",
-    () => import("../../backend/config/db-sqlite.ts"),
-    () => import("../../backend/services/libraryMediaStore.ts"),
-    () => import("../../backend/services/discovery/discoveryPlaylists.ts"),
-    () => import("../../backend/services/providers/metadataProvider.ts"),
-    () => import("../../lib/http.ts"),
-  );
+const [
+  ,
+  { db },
+  store,
+  { buildDiscoveryPlaylists, getDiscoveryPlaylist },
+  { hasStaleDiscoveryPlaylists },
+  metadata,
+  { http },
+  browse,
+] = await setupIsolatedBackend(
+  "discovery-playlists",
+  () => import("../../backend/config/db-sqlite.ts"),
+  () => import("../../backend/services/libraryMediaStore.ts"),
+  () => import("../../backend/services/discovery/discoveryPlaylists.ts"),
+  () => import("../../backend/services/discovery/userRefreshRequests.ts"),
+  () => import("../../backend/services/providers/metadataProvider.ts"),
+  () => import("../../lib/http.ts"),
+  () => import("../../backend/services/discovery/browsePlaylists.ts"),
+);
 
 const NOW = Date.UTC(2026, 10, 5, 12);
 
@@ -52,6 +64,23 @@ function stubMetadata(hosts: string[] = []) {
     if (url.hostname === "data.aurral.org" && url.pathname.startsWith("/v1/artist/")) {
       const mbid = url.pathname.slice("/v1/artist/".length);
       const artist = ARTISTS.find((entry) => entry.mbid === mbid);
+      if (mbid.startsWith("aaaa0000")) {
+        return ok({
+          id: mbid,
+          name: "Artist " + mbid,
+          topTracks: [{ recordingId: mbid, title: "Song " + mbid }],
+        });
+      }
+      if (mbid.startsWith("bbbb0000")) {
+        return ok({
+          id: mbid,
+          name: "Artist " + mbid,
+          topTracks: Array.from({ length: 5 }, (_, index) => ({
+            recordingId: `${mbid}-${index}`,
+            title: `Song ${mbid.slice(-3)} #${index}`,
+          })),
+        });
+      }
       if (artist) {
         const albumId = ALBUM_MBID(100 + ARTISTS.indexOf(artist));
         return ok({
@@ -147,6 +176,27 @@ beforeEach(() => {
   for (const artist of ARTISTS) insertPlay.run(userId, "Song", artist.name, NOW);
 });
 
+test("New to You waits for the listener’s recommendations and ignores chart picks", async () => {
+  const { dbOps } = await import("../../backend/db/helpers/index.ts");
+  stubMetadata();
+  const namespace = "user:" + userId;
+  for (const source of ["charts", "library", "local"]) {
+    const recommendations = Array.from({ length: 12 }, (_, i) => ({
+      name: "Artist " + ALBUM_MBID(i),
+      mbid: ALBUM_MBID(i),
+      sourceTypes: [i === 0 ? "charts" : source],
+    }));
+    dbOps.updateDiscoveryCache({ basedOn: [{ name: "Seed", source }], recommendations }, namespace);
+    await buildDiscoveryPlaylists(userId, NOW);
+    const tracks = getDiscoveryPlaylist(userId, "new-to-you")?.tracks;
+    if (source !== "local") assert.equal(tracks, undefined);
+    else {
+      assert.equal(tracks?.length, 11);
+      assert.ok(tracks.every((track) => track.artistMbid !== ALBUM_MBID(0)));
+    }
+  }
+});
+
 test("Deep Cuts and New Releases build from data.aurral.org with MBIDs and lazy previews", async () => {
   const hosts: string[] = [];
   stubMetadata(hosts);
@@ -189,5 +239,54 @@ test("a rebuild that can't reach metadata keeps last week's playlist", async () 
   assert.deepEqual(
     ["deep-cuts", "new-releases"].map((id) => getDiscoveryPlaylist(userId, id)),
     before,
+  );
+});
+
+test("New to You rotates artists and tracks across weekly rebuilds instead of locking to the top 30", async () => {
+  const { dbOps } = await import("../../backend/db/helpers/index.ts");
+  stubMetadata();
+  const poolMbid = (index: number) => `bbbb0000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+  const recommendations = Array.from({ length: 90 }, (_, index) => ({
+    name: "Artist " + poolMbid(index),
+    mbid: poolMbid(index),
+    sourceTypes: ["local"],
+  }));
+  dbOps.updateDiscoveryCache(
+    { basedOn: [{ name: "Seed", source: "local" }], recommendations },
+    "user:" + userId,
+  );
+
+  await buildDiscoveryPlaylists(userId, NOW);
+  const weekOne = getDiscoveryPlaylist(userId, "new-to-you");
+  assert.equal(weekOne?.tracks.length, 30);
+  assert.equal(hasStaleDiscoveryPlaylists(userId, NOW + 6 * 24 * 60 * 60 * 1000), false);
+  assert.equal(hasStaleDiscoveryPlaylists(userId, NOW + 7 * 24 * 60 * 60 * 1000), true);
+
+  const browsed = await browse.getBrowsePlaylist(testUser(userId), "discovery", "new-to-you");
+  assert.equal(browsed.updatedAt, new Date(NOW).toISOString());
+  assert.equal(browsed.updateCadence, "weekly");
+
+  await buildDiscoveryPlaylists(userId, NOW + 7 * 24 * 60 * 60 * 1000);
+  const weekTwo = getDiscoveryPlaylist(userId, "new-to-you");
+  assert.equal(weekTwo?.tracks.length, 30);
+
+  const weekOneArtists = new Set(weekOne.tracks.map((track) => track.artistMbid));
+  const weekTwoArtists = new Set(weekTwo.tracks.map((track) => track.artistMbid));
+  const sharedArtists = [...weekTwoArtists].filter((mbid) => weekOneArtists.has(mbid));
+  assert.ok(
+    sharedArtists.length <= 15,
+    `expected New to You to rotate artists week to week, got ${sharedArtists.length}/30 repeated`,
+  );
+
+  const weekOneSongs = new Set(
+    weekOne.tracks.map((track) => `${track.artistMbid}:${track.trackMbid}`),
+  );
+  const sharedSongs = weekTwo.tracks.filter((track) =>
+    weekOneSongs.has(`${track.artistMbid}:${track.trackMbid}`),
+  );
+  assert.equal(
+    sharedSongs.length,
+    0,
+    `expected repeated artists to pick a fresh track, got ${sharedSongs.length} identical songs`,
   );
 });

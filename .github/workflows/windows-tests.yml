@@ -1,0 +1,102 @@
+name: Windows Tests
+
+on:
+  pull_request:
+    paths:
+      - desktop/**
+      - .tests/desktop/**
+      - .tests/helpers/nodeExecutables.ts
+      - .tests/helpers/path-mappings.test.ts
+      - .tests/download/download-paths.test.ts
+      - .tests/download/managed-slskd.test.ts
+      - .tests/download/sabnzbd-cleanup.test.ts
+      - .tests/download/ytdlp*.test.ts
+      - .tests/library/library-file-scanner.test.ts
+      - .tests/track-pulse.test.ts
+      - backend/services/pathMappings.ts
+      - backend/services/libraryFileScanner.ts
+      - backend/services/downloadPaths.ts
+      - backend/services/ytdlp*.ts
+      - backend/services/managedSlskd.ts
+      - backend/services/sabnzbdClient.ts
+      - .github/workflows/windows-tests.yml
+  workflow_dispatch:
+    inputs:
+      files:
+        description: "Optional space-separated test files to run (empty runs the full unit suite)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.event.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test on Windows
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: voidzero-dev/setup-vp@18364cd6654b7cbd8e66ce9e864c858e19681f28 # v1.23.1
+        with:
+          node-version-file: .nvmrc
+          cache: false
+          run-install: false
+
+      - name: Resolve package cache path
+        id: package_cache_path
+        shell: pwsh
+        run: '"path=$(vp pm cache dir)" >> $env:GITHUB_OUTPUT'
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.package_cache_path.outputs.path }}
+          key: windows-tests-packages-v1-${{ hashFiles('pnpm-lock.yaml') }}
+
+      - name: Install
+        run: vp install --frozen-lockfile
+
+      - name: Install ffmpeg
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP/ffmpeg.zip"
+          Invoke-WebRequest https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') { throw 'ffmpeg checksum mismatch' }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP/ffmpeg"
+          "$env:RUNNER_TEMP/ffmpeg/ffmpeg-9.1-essentials_build/bin" >> $env:GITHUB_PATH
+
+      - name: Test Windows desktop, files and downloads
+        if: github.event_name == 'pull_request'
+        run: >-
+          pnpm exec vp test run --project unit
+          .tests/desktop/discord-presence.test.ts
+          .tests/desktop/lifecycle.test.ts
+          .tests/desktop/sign-in.test.ts
+          .tests/desktop/updates.test.ts
+          .tests/helpers/path-mappings.test.ts
+          .tests/download/download-paths.test.ts
+          .tests/download/managed-slskd.test.ts
+          .tests/download/sabnzbd-cleanup.test.ts
+          .tests/download/ytdlp
+          .tests/library/library-file-scanner.test.ts
+          .tests/track-pulse.test.ts
+
+      - name: Run requested tests
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          TEST_FILES: ${{ inputs.files }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TEST_FILES)) {
+            pnpm test
+          } else {
+            $files = $env:TEST_FILES -split '\s+'
+            pnpm exec vp test run --project unit @files
+          }

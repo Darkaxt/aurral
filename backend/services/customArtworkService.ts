@@ -5,7 +5,7 @@ import { db } from "../config/db-sqlite.ts";
 import { resolveAurralDataDir } from "../config/data-dir.ts";
 import type { CustomArtworkRow } from "../db/rows.ts";
 import { asAppError } from "../../lib/errors.ts";
-import { inspectImageBuffer, optimizeImageBuffer, warmImageProxy } from "./imageProxyService.ts";
+import { inspectAndOptimizeImageBuffer, warmImageProxy } from "./imageProxyService.ts";
 
 const ARTWORK_DIR = path.join(resolveAurralDataDir(), "custom-artwork");
 const ENTITY_KINDS = new Set(["album", "track", "playlist-track"]);
@@ -20,6 +20,14 @@ const listArtworkStmt = db.prepare<
 >(`
   SELECT entity_id, updated_at FROM custom_artwork
   WHERE entity_kind = ? AND entity_id IN (SELECT value FROM json_each(?))
+`);
+const listAlbumAndTrackArtworkStmt = db.prepare<
+  [string, string],
+  Pick<CustomArtworkRow, "entity_kind" | "entity_id" | "updated_at">
+>(`
+  SELECT entity_kind, entity_id, updated_at FROM custom_artwork
+  WHERE (entity_kind = 'album' AND entity_id IN (SELECT value FROM json_each(?)))
+     OR (entity_kind = 'track' AND entity_id IN (SELECT value FROM json_each(?)))
 `);
 const saveArtworkStmt = db.prepare<[string, string, string, string | null, number]>(`
   INSERT INTO custom_artwork (entity_kind, entity_id, content_type, source_url, updated_at)
@@ -110,7 +118,9 @@ async function writeArtwork(
   const updatedAt = Math.max(Date.now(), previousUpdatedAt + 1);
   saveArtworkStmt.run(target.entityKind, target.entityId, contentType, sourceUrl, updatedAt);
   advanceArtworkRevision(target.entityKind, updatedAt);
-  return getCustomArtwork(target.entityKind, target.entityId)!;
+  const saved = getCustomArtwork(target.entityKind, target.entityId);
+  if (!saved) throw new Error("Custom artwork disappeared after write");
+  return saved;
 }
 
 export async function saveCustomArtworkUpload(
@@ -123,8 +133,7 @@ export async function saveCustomArtworkUpload(
     const normalizedContentType = (String(contentType || "").split(";")[0] ?? "")
       .trim()
       .toLowerCase();
-    await inspectImageBuffer(buffer, normalizedContentType);
-    const optimized = await optimizeImageBuffer(buffer, normalizedContentType);
+    const optimized = await inspectAndOptimizeImageBuffer(buffer, normalizedContentType);
     return writeArtwork(target, optimized.buffer, optimized.contentType);
   });
 }
@@ -159,10 +168,35 @@ export function getCustomArtwork(kind: string, id: string | number) {
 
 export function getCustomArtworkMap(kind: string, ids: (string | number)[]) {
   const entityKind = normalizeTarget(kind, "placeholder").entityKind;
-  const entityIds = [...new Set((ids || []).map((id) => String(id || "").trim()).filter(Boolean))];
+  const entityIds = [...new Set(ids.map((id) => String(id || "").trim()).filter(Boolean))];
   if (!entityIds.length) return new Map<string, number>();
   const rows = listArtworkStmt.all(entityKind, JSON.stringify(entityIds));
   return new Map(rows.map((row) => [String(row.entity_id), Number(row.updated_at)]));
+}
+
+export function getLibraryCustomArtworkMaps(
+  albumIds: readonly (string | number)[],
+  trackIds: readonly (string | number)[],
+) {
+  const uniqueAlbums = [...new Set(albumIds.map((id) => String(id || "").trim()).filter(Boolean))];
+  const uniqueTracks = [...new Set(trackIds.map((id) => String(id || "").trim()).filter(Boolean))];
+  const albums = new Map<string, number>();
+  const tracks = new Map<string, number>();
+  if (!uniqueAlbums.length && !uniqueTracks.length) return { albums, tracks };
+  if (!uniqueTracks.length) {
+    return { albums: getCustomArtworkMap("album", uniqueAlbums), tracks };
+  }
+  if (!uniqueAlbums.length) {
+    return { albums, tracks: getCustomArtworkMap("track", uniqueTracks) };
+  }
+  for (const row of listAlbumAndTrackArtworkStmt.all(
+    JSON.stringify(uniqueAlbums),
+    JSON.stringify(uniqueTracks),
+  )) {
+    const target = row.entity_kind === "album" ? albums : tracks;
+    target.set(String(row.entity_id), Number(row.updated_at));
+  }
+  return { albums, tracks };
 }
 
 export function getCustomArtworkRevision(kind: string) {

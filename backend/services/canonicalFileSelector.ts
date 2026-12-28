@@ -4,8 +4,10 @@ type CanonicalFileCandidate = Partial<Omit<LibraryTrackFile, "available">> & {
   available?: unknown;
 };
 
-const sourceRank = (source: string | null | undefined, managed: boolean) =>
-  managed && source === "aurral" ? 0 : 1;
+const sourceRank = (source: string | null | undefined, managed: boolean) => {
+  if (source === "friend") return 2;
+  return managed && source === "aurral" ? 0 : 1;
+};
 
 export function selectCanonicalFile<T extends CanonicalFileCandidate>(
   files: T[] | null | undefined,
@@ -13,7 +15,7 @@ export function selectCanonicalFile<T extends CanonicalFileCandidate>(
   managed = false,
 ) {
   const candidates = (Array.isArray(files) ? files : [])
-    .filter((file) => file?.albumId == null || albumId == null || file.albumId == albumId)
+    .filter((file) => file.albumId == null || albumId == null || file.albumId == albumId)
     .map((file) => ({ file }))
     .sort((left, right) => {
       const available =

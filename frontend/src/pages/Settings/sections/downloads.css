@@ -70,3 +70,111 @@
   min-width: 0;
   padding: 0.75rem 1rem 0.75rem 0.25rem;
 }
+
+.settings-card:has(.downloads-add-source) > .search-empty-panel {
+  min-height: 9rem;
+}
+
+.downloads-connections > summary {
+  width: fit-content;
+  list-style: none;
+}
+
+.downloads-connections > summary::-webkit-details-marker {
+  display: none;
+}
+
+.downloads-connections[open] > summary svg {
+  transform: rotate(90deg);
+}
+
+.downloads-connections > .settings-group {
+  margin-top: 1rem;
+}
+
+.downloads-slskd-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4375rem;
+  font-size: var(--aurral-font-sm);
+  font-weight: 500;
+  color: var(--aurral-text);
+}
+
+.downloads-slskd-status--muted {
+  color: var(--aurral-text-muted);
+}
+
+.downloads-slskd-status--warning {
+  color: var(--aurral-warning);
+}
+
+.downloads-slskd-status--error {
+  color: var(--aurral-danger);
+}
+
+.downloads-slskd-dot {
+  width: 0.4375rem;
+  height: 0.4375rem;
+  flex-shrink: 0;
+  border-radius: var(--aurral-radius-round);
+  background: var(--aurral-success);
+}
+
+.downloads-slskd-dot--muted {
+  background: var(--aurral-text-subtle);
+}
+
+.downloads-slskd-dot--warning {
+  background: var(--aurral-warning);
+}
+
+.downloads-slskd-dot--error {
+  background: var(--aurral-danger);
+}
+
+.downloads-slskd-mono {
+  font-family: var(--font-mono);
+  font-size: var(--aurral-font-sm);
+  color: var(--aurral-text);
+}
+
+.btn.downloads-slskd-connection {
+  margin-inline-start: -0.4375rem;
+}
+
+.settings-row:has(.downloads-slskd-connection) .settings-row__control {
+  flex-wrap: nowrap;
+}
+
+@media (max-width: 767px) {
+  .settings-row__copy:has(.downloads-slskd-connection) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-basis: 100%;
+  }
+
+  .settings-row:has(.downloads-slskd-connection) .settings-row__control {
+    flex-basis: 100%;
+  }
+
+  .settings-row:has(.downloads-slskd-connection) .settings-code {
+    margin-inline-end: auto;
+  }
+}
+
+.downloads-slskd-switch {
+  align-self: flex-start;
+  padding: 0;
+  color: var(--aurral-text-subtle);
+  font-size: var(--aurral-font-sm);
+  text-decoration: underline;
+  text-underline-offset: 0.1875rem;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .downloads-slskd-switch:hover {
+    color: var(--aurral-text);
+  }
+}

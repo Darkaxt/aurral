@@ -1,3 +1,4 @@
+import { hiddenFromDiscover } from "../../../lib/discoveryFeedback.ts";
 import type { DiscoveryFeedbackEntry as BackendDiscoveryFeedbackEntry } from "../../../backend/services/discovery/feedback.ts";
 import {
   artistMatchKeys,
@@ -40,12 +41,6 @@ type DiscoveryFeedbackInput =
 
 const ARTIST_FEEDBACK_ACTIONS = new Set(["more_like_this", "less_like_this", "block_artist"]);
 
-export const DISCOVERY_FEEDBACK_LABELS: Partial<Record<string, string>> = {
-  more_like_this: "More like this",
-  less_like_this: "Less like this",
-  block_artist: "Block artist",
-};
-
 export const normalizeDiscoveryFeedbackList = (
   value: DiscoveryFeedbackInput,
 ): DiscoveryFeedbackEntry[] => {
@@ -65,13 +60,13 @@ const entryMatchesArtist = (
   artist: ArtistMatchFields | null | undefined,
 ) => isSameArtist(entryArtist(entry), artist);
 
-export const getOppositeRatingAction = (action: string | null | undefined) => {
+const getOppositeRatingAction = (action: string | null | undefined) => {
   if (action === "more_like_this") return "less_like_this";
   if (action === "less_like_this") return "more_like_this";
   return null;
 };
 
-export const findArtistFeedbackEntryId = (
+const findArtistFeedbackEntryId = (
   feedbackList: DiscoveryFeedbackInput,
   artist: ArtistMatchFields | null | undefined,
   action: string,
@@ -79,7 +74,7 @@ export const findArtistFeedbackEntryId = (
   for (const entry of normalizeDiscoveryFeedbackList(feedbackList)) {
     if (entry.action !== action) continue;
     if (!entryMatchesArtist(entry, artist)) continue;
-    const id = String(entry?.id || "").trim();
+    const id = String(entry.id || "").trim();
     if (id) return id;
   }
   return null;
@@ -88,8 +83,9 @@ export const findArtistFeedbackEntryId = (
 export const buildArtistFeedbackLookup = (feedbackList: DiscoveryFeedbackInput) => {
   const lookup = new Map<string, Set<string>>();
   for (const entry of normalizeDiscoveryFeedbackList(feedbackList)) {
-    const action = String(entry?.action || "").trim();
+    const action = String(entry.action || "").trim();
     if (!ARTIST_FEEDBACK_ACTIONS.has(action)) continue;
+    if (action === "less_like_this" && !hiddenFromDiscover(entry)) continue;
     const keys = lookup.get(action) ?? new Set<string>();
     for (const key of artistMatchKeys(entryArtist(entry))) keys.add(key);
     lookup.set(action, keys);
@@ -105,9 +101,6 @@ export const getArtistFeedbackFlags = (
   less_like_this: matchesArtistKeys(artist, lookup.get("less_like_this") ?? new Set()),
   block_artist: matchesArtistKeys(artist, lookup.get("block_artist") ?? new Set()),
 });
-
-export const getDiscoveryFeedbackLabel = (action: string) =>
-  DISCOVERY_FEEDBACK_LABELS[action] || "";
 
 export const applyArtistDiscoveryFeedback = async ({
   feedbackList,

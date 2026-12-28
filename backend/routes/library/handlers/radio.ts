@@ -4,8 +4,17 @@ import { noCache } from "../../../middleware/cacheHeaders.ts";
 import { requireAuth } from "../../../middleware/guards.ts";
 import type { AppEnv } from "../../../middleware/requestUser.ts";
 import { validate } from "../../../middleware/validate.ts";
+import { bridgeSongs, songBridge } from "../../../services/songBridge.ts";
 import { buildRadio } from "../../../services/radio.ts";
 import { toQueueTracks } from "../../../services/queueTracks.ts";
+
+const trackId = v.pipe(v.number(), v.safeInteger(), v.minValue(1));
+const bridgeInput = v.object({
+  from: trackId,
+  to: trackId,
+  avoid: v.optional(v.pipe(v.array(trackId), v.maxLength(18)), []),
+  length: v.optional(v.pipe(v.number(), v.safeInteger(), v.minValue(5), v.maxValue(20)), 5),
+});
 
 const refs = v.optional(v.pipe(v.array(v.string()), v.maxLength(500)));
 
@@ -28,11 +37,26 @@ const radioInput = v.object({
   limit: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(100))),
 });
 
+// Older players may still have the retired feature cached.
+const emptyStation = { tracks: [], links: [], remaining: 0 };
+
 export default new Hono<AppEnv>()
   .basePath("/library")
+  .post("/smart-shuffle", requireAuth, noCache, (c) => c.json(emptyStation))
+  .get("/smart-shuffle", requireAuth, noCache, (c) => c.json(emptyStation))
+  .get(
+    "/bridge",
+    requireAuth,
+    noCache,
+    validate("query", v.object({ q: v.pipe(v.string(), v.trim(), v.maxLength(180)) })),
+    (c) => c.json({ tracks: bridgeSongs(c.var.user.id, c.req.valid("query").q) }, 200),
+  )
+  .post("/bridge", requireAuth, noCache, validate("json", bridgeInput), (c) =>
+    c.json({ tracks: songBridge(c.var.user.id, c.req.valid("json")) }, 200),
+  )
   .post("/radio", requireAuth, noCache, validate("json", radioInput), async (c) => {
     const { exclude, limit, ...seed } = c.req.valid("json");
     const userId = c.var.user.id > 0 ? c.var.user.id : null;
-    const trackIds = await buildRadio({ userId, seed, exclude, limit });
+    const trackIds = await buildRadio({ userId, user: c.var.user, seed, exclude, limit });
     return c.json({ tracks: toQueueTracks(trackIds) }, 200);
   });

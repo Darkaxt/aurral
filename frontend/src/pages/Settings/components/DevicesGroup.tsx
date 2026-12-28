@@ -1,14 +1,16 @@
-import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { parseResponse } from "hono/client";
+import { useAuth } from "../../../contexts/AuthContext";
 import { useToast } from "../../../contexts/ToastContext";
 import { queryKeys } from "../../../queryClient.ts";
 import { authClient } from "../../../utils/api/clients/auth.ts";
 import { readApiError } from "../../../utils/api/errors.ts";
-import { formatRelativeTime, formatTime } from "../../../utils/dateTime.ts";
+import { formatRelativeTime } from "../../../utils/dateTime.ts";
 import { HOSTED, serverUrl } from "../../../utils/server.ts";
+import { SettingsLink } from "../../../navigation/settingsRoute";
 import { SettingsGroup, SettingsRow } from "../SettingsLayout";
-import { ConnectAddressRow } from "./ConnectAddressRow";
+import { AddressRow } from "./AddressRow";
+import { useMyIdentities } from "./ConnectedAccountsSection";
 
 const HTTPS_DOCS = "https://docs.aurral.org/using/music-aurral-org/";
 
@@ -37,104 +39,83 @@ const deviceName = (userAgent: string | null) => {
   return system ? `${app} on ${system}` : app;
 };
 
-export function DevicesGroup({ userId }: { userId: number }) {
-  const { showError } = useToast();
-  const queryClient = useQueryClient();
-  const queryKey = queryKeys.mySessions(userId);
-  const sessions = useQuery({
-    queryKey,
-    queryFn: ({ signal }) => parseResponse(authClient.sessions.$get({}, { init: { signal } })),
-  });
-  const signOut = useMutation({
-    mutationFn: (id: number) =>
-      parseResponse(authClient.sessions[":id"].$delete({ param: { id: String(id) } })),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey }),
-    onError: (error) => showError(readApiError(error).error || "Couldn't sign that device out"),
-  });
-  const [code, setCode] = useState<{ code: string; expiresAt: number } | null>(null);
-  const issueCode = () => parseResponse(authClient["pairing-codes"].$post());
-  const getCode = useMutation({
-    mutationFn: issueCode,
-    onSuccess: setCode,
-    onError: (error) => showError(readApiError(error).error || "Couldn't make a code"),
-  });
-  const rows = sessions.data?.sessions ?? [];
-  const appOrigin = sessions.data?.appOrigin;
-  const connectUrl = sessions.data?.connectUrl ?? null;
-  const onHttps = window.location.protocol === "https:";
-  const pairAddress = onHttps || !connectUrl ? serverUrl("") : connectUrl;
-  const reachable = onHttps || Boolean(connectUrl) || appOrigin?.startsWith("http:");
-  const openHosted = (appOrigin: string) => {
-    const popup = window.open("", "_blank");
-    issueCode().then(
-      (issued) => {
-        if (!popup) return;
-        popup.opener = null;
-        popup.location.href = `${appOrigin}/pair#${issued.code}.${pairAddress}`;
-      },
-      (error) => {
-        popup?.close();
-        showError(readApiError(error).error || "Couldn't make a code");
-      },
-    );
-  };
+function HostedAppRow({
+  appOrigin,
+  reachable,
+  onOpen,
+}: {
+  appOrigin: string;
+  reachable: boolean;
+  onOpen: (origin: string) => void;
+}) {
   return (
-    <SettingsGroup title="Devices">
-      {appOrigin && !HOSTED ? (
-        <SettingsRow
-          label={new URL(appOrigin).host}
-          help={
-            reachable ? (
-              "Use Aurral from any browser, signed in to this server."
-            ) : (
-              <>
-                Needs this server on an HTTPS address.{" "}
-                <a href={HTTPS_DOCS} target="_blank" rel="noopener noreferrer">
-                  How to get one
-                </a>
-              </>
-            )
-          }
-        >
-          {reachable ? (
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() => openHosted(appOrigin)}
-            >
-              Open
-            </button>
-          ) : null}
-        </SettingsRow>
-      ) : null}
-      {connectUrl ? (
-        <ConnectAddressRow
-          connectUrl={connectUrl}
-          help="For Subsonic apps away from home, with your username and password."
-        />
-      ) : null}
-      <SettingsRow
-        label="Pair a device"
-        help={
-          code ? (
-            <>
-              <span className="devices-code">{code.code}</span> works once, until{" "}
-              {formatTime(new Date(code.expiresAt), { hour: "numeric", minute: "2-digit" })}.
-            </>
-          ) : (
-            "A one-time code for another browser or app."
-          )
-        }
-      >
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm"
-          disabled={getCode.isPending}
-          onClick={() => getCode.mutate()}
-        >
-          {code ? "New code" : "Get code"}
+    <SettingsRow
+      label={new URL(appOrigin).host}
+      help={
+        reachable ? (
+          "Use Aurral from any browser, signed in to this server."
+        ) : (
+          <>
+            Needs this server on an HTTPS address.{" "}
+            <a href={HTTPS_DOCS} target="_blank" rel="noopener noreferrer">
+              How to get one
+            </a>
+          </>
+        )
+      }
+    >
+      {reachable ? (
+        <button type="button" className="btn btn-primary btn-sm" onClick={() => onOpen(appOrigin)}>
+          Open
         </button>
-      </SettingsRow>
+      ) : null}
+    </SettingsRow>
+  );
+}
+
+function ConnectAddressHelp({
+  needsPassword,
+  username,
+}: {
+  needsPassword: boolean;
+  username?: string;
+}) {
+  if (needsPassword) {
+    return (
+      <>
+        For Subsonic apps away from home
+        {username ? ` (username: ${username})` : ""}.{" "}
+        <SettingsLink to="profile/password" className="settings-link">
+          Set a password first
+        </SettingsLink>
+        .
+      </>
+    );
+  }
+  if (username) {
+    return `For Subsonic apps away from home. Username: ${username}, with your password.`;
+  }
+  return "For Subsonic apps away from home, with your username and password.";
+}
+
+type SessionRowItem = {
+  id: number;
+  userAgent: string | null;
+  current: boolean;
+  lastUsedAt: number | string;
+};
+
+function DeviceSessionRows({
+  rows,
+  signingOutId,
+  onSignOut,
+}: {
+  rows: SessionRowItem[];
+  signingOutId: number | null;
+  onSignOut: (id: number) => void;
+}) {
+  return (
+    <>
       {rows.map((session) => (
         <SettingsRow
           key={session.id}
@@ -149,14 +130,88 @@ export function DevicesGroup({ userId }: { userId: number }) {
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              disabled={signOut.isPending && signOut.variables === session.id}
-              onClick={() => signOut.mutate(session.id)}
+              disabled={signingOutId === session.id}
+              onClick={() => onSignOut(session.id)}
             >
               Sign out
             </button>
           )}
         </SettingsRow>
       ))}
+    </>
+  );
+}
+
+function resolvePairingDetails(
+  sessionsData: { appOrigin?: string | null; connectUrl?: string | null } | undefined,
+) {
+  const appOrigin = sessionsData?.appOrigin;
+  const connectUrl = sessionsData?.connectUrl ?? null;
+  const onHttps = window.location.protocol === "https:";
+  const pairAddress = onHttps || !connectUrl ? serverUrl("") : connectUrl;
+  const reachable = [onHttps, Boolean(connectUrl), Boolean(appOrigin?.startsWith("http:"))].some(
+    Boolean,
+  );
+  return { appOrigin, connectUrl, pairAddress, reachable };
+}
+
+export function DevicesGroup(rawProps: { userId: number; showTitle?: boolean }) {
+  const { userId, showTitle } = { showTitle: true, ...rawProps };
+  const { user } = useAuth();
+  const { showError } = useToast();
+  const identities = useMyIdentities();
+  const hasLocalPassword = identities.data?.hasLocalPassword !== false;
+  const queryClient = useQueryClient();
+  const queryKey = queryKeys.mySessions(userId);
+  const sessions = useQuery({
+    queryKey,
+    queryFn: ({ signal }) => parseResponse(authClient.sessions.$get({}, { init: { signal } })),
+  });
+  const signOut = useMutation({
+    mutationFn: (id: number) =>
+      parseResponse(authClient.sessions[":id"].$delete({ param: { id: String(id) } })),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey }),
+    onError: (error) => showError(readApiError(error).error || "Couldn't sign that device out"),
+  });
+  const issueCode = () => parseResponse(authClient["pairing-codes"].$post());
+  const rows = sessions.data?.sessions ?? [];
+  const { appOrigin, connectUrl, pairAddress, reachable } = resolvePairingDetails(sessions.data);
+  const openHosted = (origin: string) => {
+    const popup = window.open("", "_blank");
+    issueCode().then(
+      (issued) => {
+        if (!popup) return;
+        popup.opener = null;
+        popup.location.href = `${origin}/pair#${issued.code}.${pairAddress}`;
+      },
+      (error) => {
+        popup?.close();
+        showError(readApiError(error).error || "Couldn't make a code");
+      },
+    );
+  };
+  return (
+    <SettingsGroup title={showTitle ? "Devices" : undefined}>
+      {appOrigin && !HOSTED ? (
+        <HostedAppRow appOrigin={appOrigin} reachable={reachable} onOpen={openHosted} />
+      ) : null}
+      {connectUrl ? (
+        <AddressRow
+          label="Connect address"
+          address={connectUrl}
+          help={
+            <ConnectAddressHelp
+              needsPassword={!identities.isPending && !hasLocalPassword}
+              username={user?.username}
+            />
+          }
+        />
+      ) : null}
+      <DeviceSessionRows
+        rows={rows}
+        signingOutId={signOut.isPending ? signOut.variables : null}
+        onSignOut={(id) => signOut.mutate(id)}
+      />
     </SettingsGroup>
   );
 }

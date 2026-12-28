@@ -3,17 +3,19 @@ import {
   LISTENING_HISTORY_PRESET_ID,
 } from "../../config/discoverPlaylistPresets.ts";
 import { getUserDiscovery } from "../discovery/userDiscovery.ts";
+import { browseCoverKey, type BrowseCover } from "../discovery/browseCovers.ts";
+import { playlistCoverColorFor } from "../playlistCoverTemplates.ts";
 import type { RequestUser } from "../../middleware/requestUser.ts";
 
 export const getRecentListeningArtists = (userId: number) => {
   const { body } = getUserDiscovery(userId, 0, 0);
   const seen = new Set<string>();
   const artists: string[] = [];
-  for (const entry of body.basedOn || []) {
-    const source = String(entry?.source || "")
+  for (const entry of body.basedOn) {
+    const source = String(entry.source || "")
       .trim()
       .toLowerCase();
-    const name = String(entry?.name || entry?.artistName || "").trim();
+    const name = String(entry.name || entry.artistName || "").trim();
     if (!source || source === "library" || !name || seen.has(name.toLowerCase())) continue;
     seen.add(name.toLowerCase());
     artists.push(name);
@@ -22,13 +24,20 @@ export const getRecentListeningArtists = (userId: number) => {
   return artists;
 };
 
+export const flowTemplateCover = (template: { id: string; name: string }): BrowseCover => ({
+  title: template.name,
+  layout: "plain",
+  color: playlistCoverColorFor(`flow-template:${template.id}`),
+  artist: null,
+});
+
 export function listFlowTemplates(user: RequestUser) {
   const hasHistory = getRecentListeningArtists(user.id).length > 0;
   return DISCOVER_PLAYLIST_PRESETS.map((template) => ({
     id: template.id,
     name: template.name,
     description: template.description,
-    artworkUrl: `/api/playlists/flow-templates/${template.id}/cover?v=${template.cover}`,
+    artworkUrl: `/api/playlists/flow-templates/${template.id}/cover?v=${browseCoverKey(flowTemplateCover(template))}`,
     available: template.id !== LISTENING_HISTORY_PRESET_ID || hasHistory,
   }));
 }

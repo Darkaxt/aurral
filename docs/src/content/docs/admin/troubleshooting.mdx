@@ -3,17 +3,19 @@ title: Troubleshooting
 description: Fixes for common setup and runtime problems.
 ---
 
-Start with **Settings > Status > Storage > Run checks**. Most file problems show up there with the exact path and a suggested fix.
+Start with **Settings > System > Storage > Run checks**. Most file problems show up there with the exact path and a suggested fix.
 
 ## Read the log
 
-Open **Settings > Status > Logs**. **Problems** groups the warnings and errors from the last day, with how often each happened. Select one to see its lines. **Download** saves the last day of the log, and **Copy problems** copies its warnings and errors. Passwords, tokens, and API keys are masked before they are saved, so the log is safe to attach to an issue.
+Open **Settings > System > Logs**. **Problems** groups the warnings and errors from the last day, with how often each happened. Select one to see its lines. **Download** saves the last day of the log, and **Copy problems** copies its warnings and errors. Passwords, tokens, and API keys are masked before they are saved, so the log is safe to attach to an issue.
 
-Once you've dealt with the problems listed, **Start fresh** hides them so only new ones show, on this page and in the links an agent reads. Nothing is deleted, and **Show earlier** brings them back.
+Once you've dealt with the problems listed, **Start fresh** hides them so only new ones show, in the Problems view and the agent links. Nothing is deleted, and **Show earlier** brings them back.
 
 To see more detail, turn on **Debug logging**, reproduce the problem, and turn it off again.
 
-**Agent triage** copies a prompt for an AI agent with live links to the log and a playbook that helps it tell a setup problem from an Aurral bug, and file an issue when it finds one. Fill in what went wrong after you paste it. When it's done, it asks whether to start the log fresh for you. The links carry your admin API key, which gives full admin access, so only share them with an agent you trust. Rotate the key in **Settings > General** to revoke them.
+**Agent triage** creates a temporary key that only reads logs (and starts fresh after you say yes) and copies a prompt with live log links and the public troubleshooting playbook. Describe what went wrong after pasting it. Each key expires after 24 hours, and you can revoke active keys at any time on the same page.
+
+Older prompts included links with your admin API key. Rotate the key in **Settings > System** to revoke those links.
 
 The log lives in the `logs` folder of the data folder. In Docker that is `/config/logs/aurral.log`. It holds up to 50 MB, then drops the oldest lines. To download it from another machine, use the API key:
 
@@ -24,20 +26,20 @@ curl -H "X-Api-Key: YOUR_API_KEY" -o aurral-logs.txt \
 
 ## Discover is empty
 
-- Make sure that your Library has artists, or that you have listening history. Aurral picks seed artists from both.
-- Add your listening history in **Settings > Listening**.
-- Aurral finds similar artists only for seed artists that Deezer or ListenBrainz knows.
-- If the status next to the **Discover** title shows a refresh step, wait a minute. A user's first set can take a minute or two while Aurral matches new artists to MusicBrainz.
-- Start a refresh in **Settings > Discovery**. It refreshes trending artists and then rebuilds every user's recommendations. Discover and **Settings > Discovery** keep showing the refresh until your own recommendations are rebuilt, and they show **Refresh failed** if it stops.
+- Try playing a few artists you like or adding them to Favorites. Discover uses the shared Library or charts only until it has artists of your own to go on.
+- Add your listening history in **Settings > Listening > Bring your own history**.
+- Give **Discover > For you** a minute or two to find your first recommendations. If a later refresh fails, Aurral keeps showing your last picks.
+- Admins can check **Discovery refresh** in **Settings > System > Cache**. Select **Refresh discovery** to update trending artists and rebuild recommendations for everyone on the server.
 
 ## Playlists do not download
 
 - Configure one or more download sources in **Settings > Downloads**. For Usenet, also connect **Prowlarr** there.
 - For yt-dlp, select **Test connection**. Outside Docker, make sure that the host has `yt-dlp` and `ffmpeg`. The Docker image includes both.
 - If yt-dlp fails with "Sign in to confirm you're not a bot", give it a cookies file. See [YouTube sign-in](/integrations/ytdlp/#youtube-sign-in).
+- If yt-dlp says "YouTube is limiting downloads right now", leave it. Aurral continues by itself, usually within an hour.
 - For slskd, check the connection and the Soulseek sign-in status.
 - For Usenet, turn on the Prowlarr indexers, and make sure that Aurral can read the completed files.
-- If few FLAC files are found, check that MP3 and AAC tiers are on under **Advanced** in **Settings > Downloads > Quality**.
+- If few FLAC files are found, check that MP3 and AAC tiers are on in **Settings > Downloads > Advanced quality**.
 - Make sure that the cutoff and the tier order match the quality that you want.
 - Check the job states on the playlist page and in **Activity**.
 - For a single track that keeps failing, choose the download yourself. See [Choose a download yourself](/using/activity/#choose-a-download-yourself).
@@ -50,13 +52,19 @@ If a download client still shows work after the removal, check that client's que
 
 ## Albums are missing from the Library
 
-The Library lists albums that have a file you can play, plus albums that Aurral is downloading. Follow a download on the album page and in **Activity**. Albums of an artist's discography that you don't have are on the artist's Discover page.
+The Library lists albums with playable files and albums Aurral is downloading. Check the album page and [Activity](/using/activity/) for progress. To browse the full catalog, open the artist and switch from **In Library** to **Albums**.
 
-An album whose files all went missing from disk leaves the list. If that happened to many albums at once, check the folders in **Settings > Status > Storage**, then select **Refresh** in Library.
+An album whose files all went missing from disk leaves the list. If that happened to many albums at once, check the folders in **Settings > System > Storage**, then choose **Quick scan** in the three-dot menu beside the Library title.
+
+## A playlist lost tracks after a Library move
+
+Check **Settings > Library > Library folder > Path**. Changing `LIBRARY_FOLDER` after setup doesn't change your saved path. Run **Settings > System > Storage > Run checks** and make sure Aurral can see the destination.
+
+If a track is still missing, find it under **Open Activity > Missing**. Select **Choose a download > Library** to link a file you already have.
 
 ## Browse folders does not show my media folder
 
-By default, **Browse folders** opens only `/data`, the app data folder, and the Library folder. If your media mount is at another path, such as `/music`, set `FILE_BROWSE_ROOTS=/music` and recreate the container. See [Environment variables](/admin/environment/#mounts-and-permissions).
+Navigate up to `/` to see your container mounts. If you set `FILE_BROWSE_ROOTS`, add your media mount to it (for example `FILE_BROWSE_ROOTS=/music`) or remove the variable and recreate the container. See [Environment variables](/admin/environment/#mounts-and-permissions).
 
 ## Files or playlists do not appear in a media server
 
@@ -72,11 +80,10 @@ Completed slskd or Usenet files can stay in their download folders while the dow
 
 1. Mount the parent host folder that your download clients use into Aurral, for example `N:/ServerFolders/Music:/music`. Do not use separate mounts for the library and the downloads.
 2. Set **Library folder > Path** under that mount, for example `/music/Aurral`.
-3. Set `FILE_BROWSE_ROOTS=/music`, so that **Browse folders** can open the mount.
-4. After you change `volumes` or `environment` in the Compose file, recreate the container: `docker compose up -d --force-recreate`.
-5. Run **Settings > Status > Storage > Run checks**. A failed check shows the exact path that Aurral cannot read.
-6. If necessary, add a mapping in **Settings > Downloads > Remote path mappings**, or set `PATH_MAPPINGS=N:/ServerFolders/Music|/music`.
-7. For NZBGet on Windows, open **Settings > Downloads > NZBGet**. If Aurral cannot find the finished downloads, set **Completed download path**.
+3. After you change `volumes` or `environment` in the Compose file, recreate the container: `docker compose up -d --force-recreate`.
+4. Run **Settings > System > Storage > Run checks**. A failed check shows the exact path that Aurral cannot read.
+5. If necessary, add a mapping in **Settings > Downloads > Remote path mappings**, or set `PATH_MAPPINGS=N:/ServerFolders/Music|/music`.
+6. For NZBGet on Windows, open **Settings > Downloads > NZBGet**. If Aurral cannot find the finished downloads, set **Completed download path**.
 
 See [Windows and mixed Docker setups](/getting-started/storage/#windows-and-mixed-docker-setups).
 
@@ -95,10 +102,6 @@ See [Windows and mixed Docker setups](/getting-started/storage/#windows-and-mixe
 
 See [Navidrome and Subsonic](/integrations/navidrome/#connect-a-subsonic-client).
 
-## Google sign-in says the account is not linked
-
-Google sign-in works only for accounts that already linked it. Sign in another way, then link the account in **Settings > Profile > Sign-in methods**. See [Sign in with Google](/admin/users/#sign-in-with-google).
-
 ## Sign-in page or blank page behind a reverse proxy
 
 This section applies only when `AUTH_PROXY_ENABLED` or `AUTH_PROXY_HEADER` is set. It does not affect local password sign-in.
@@ -115,7 +118,7 @@ This section applies only when `AUTH_PROXY_ENABLED` or `AUTH_PROXY_HEADER` is se
 
 ## Listening history from a media server is missing
 
-- Open **Settings > Listening** and select the server. The page shows the last sync and any error.
+- Open **Settings > Listening > Bring your own history** and select the server. The page shows the last sync and any error.
 - For Jellyfin, install the Playback Reporting plugin. It records plays only from the day it is installed.
 - Select **Sync now** to import new plays at once. Aurral also checks every hour.
 
@@ -125,36 +128,26 @@ Android can stop a browser's audio in the background to save battery. If music c
 
 ## Docker memory rises while tasks run
 
-Library scans, discovery refreshes, playlist downloads, and other tasks run in their own background processes. Aurral starts each process when it has work and stops it about a minute after the work finishes, so `docker stats` rises during tasks and falls back when Aurral is idle. **Settings > Status > Tasks** shows a stopped process as **Standby**.
+Library scans, discovery refreshes, playlist downloads, and other tasks run in their own background processes. Aurral starts each process when it has work and stops it about a minute after the work finishes, so `docker stats` rises during tasks and falls back when Aurral is idle. **Settings > System > Tasks** shows a stopped process as **Standby**.
 
 ## A background task restarts after it runs out of memory
 
-Each background process stops when its JavaScript heap reaches 2 GB. The log then shows a line like `[BackgroundWorkers] library exited (SIGABRT); running ...; restarting`. It names the job that was running and the memory that the process used at its last check, and Aurral starts the process again.
+Background workers cap their JavaScript heap at 512 MB by default (256 MB for the media worker). If a large library hits that limit, the log notes which job was running and Aurral restarts the worker automatically.
 
-If a large library needs more memory, raise `AURRAL_WORKER_MAX_HEAP_MB`. See [Environment variables](/admin/environment/#resource-tuning).
+Raise `AURRAL_WORKER_MAX_HEAP_MB` if a very large library scan needs more headroom. See [Environment variables](/admin/environment/#resource-tuning).
 
-To capture a heap snapshot for a bug report, create a `diagnostics` folder in your app data folder, set this variable, and restart Aurral:
+To capture a heap snapshot for a bug report, create a `diagnostics` folder in `/config`, add this to your environment, and restart Aurral (remove it once you have the snapshot):
 
 ```yaml
 environment:
   - NODE_OPTIONS=--heapsnapshot-near-heap-limit=1 --diagnostic-dir=/config/diagnostics
 ```
 
-Node then writes one `.heapsnapshot` file to `/config/diagnostics` when a process nears its limit. Writing it pauses the process and needs about as much free memory as the heap again, so remove the variable after you have the file.
-
 ## Docker memory looks high after you view cover art
 
-The official image preloads jemalloc, so Sharp returns free memory to the system after it processes cover art.
+Aurral resizes cover art in a background worker that exits automatically once idle, and the Docker image uses `jemalloc` (`MALLOC_CONF`) so freed native memory returns to the OS quickly.
 
-Library artwork is stored once per album and artist as a 512 px WebP image in the `library-artwork` folder of the data directory. Aurral makes each copy the first time it is shown, in the web app or a Subsonic client, and serves it from disk after that. A copy is replaced when the album's files change and removed when the album or artist leaves the Library. When a Subsonic client asks for a smaller `size`, or the web app shows a playlist cover in a small slot, Aurral resizes the image on request, at most two at a time.
-
-Artwork outside the Library, such as Discover and Search, loads directly from the provider links, and the browser caches it. Fanart.tv and Deezer thumbnails use the smallest size the provider offers for the image's display size and screen density. Larger artwork uses the original image. If a preview is unavailable, Aurral retries the original before showing the existing fallback.
-
-A separate disk cache holds up to 256 MB of artwork outside the Library that Aurral serves itself, such as covers of playlist tracks you do not have, and removes the least recently used images first. Aurral downloads at most two covers at a time. Sharp does not retain an image-processing cache. To start from a clean memory baseline, restart Aurral.
-
-Aurral stores artwork links in SQLite, separately from the image files. When the cache removes an image, Aurral can fetch it again without a new metadata lookup.
-
-**Clear artwork cache** in **Settings > Discovery** removes the stored links, the cached image files, and the Library artwork copies. It keeps your recommendations. Aurral rebuilds the artwork when it needs it.
+Library artwork is cached on disk in `/config/library-artwork`, and external artwork uses a separate 256 MB disk cache. To clear cached artwork and metadata and let Aurral rebuild them on demand, select **Clear cache** in **Settings > System > Cache** (your recommendations stay intact).
 
 ## The container exits with code 137
 
@@ -188,7 +181,7 @@ docker stats --no-stream <container>
 
 ## Aurral 3 says it can't open the database
 
-Aurral 3 opens a database only after Aurral 2 has finished upgrading it. Aurral 3 stops before it changes anything.
+These steps apply only to an unfinished upgrade from Aurral 2. Aurral 3 stops before changing a database that still needs Aurral 2 to finish upgrading it.
 
 1. Change the image to `ghcr.io/lklynet/aurral:2` and start it with the same `./config`.
 2. Wait a few minutes after it starts.
@@ -196,10 +189,10 @@ Aurral 3 opens a database only after Aurral 2 has finished upgrading it. Aurral 
 
 ## Roll back to Aurral 2
 
-On its first start, Aurral 3 saves the database as `aurral.pre-job-queue.db` in `./config`. To go back to Aurral 2:
+Only use this procedure for an upgrade from Aurral 2. First check that the original `aurral.pre-job-queue.db` snapshot exists in your config folder. If it is missing, stop here and locate your pre-upgrade backup.
 
 1. Stop Aurral.
-2. Delete `aurral.db`, `aurral.db-wal`, and `aurral.db-shm`, then rename `aurral.pre-job-queue.db` to `aurral.db`.
+2. Save a separate copy of the entire config folder. Move `aurral.db` and any `aurral.db-wal` and `aurral.db-shm` files out of the original folder. Copy `aurral.pre-job-queue.db` to `aurral.db` there.
 3. Start a `2` image.
 
 Changes made in Aurral 3 are lost.

@@ -31,7 +31,7 @@ jobs:
             .tests/perf/judge.ts
           sparse-checkout-cone-mode: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
 
@@ -51,7 +51,7 @@ jobs:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           REPORT_DIR: ${{ runner.temp }}/perf-report
         run: |
-          if [ ! -f "$REPORT_DIR/comparison.json" ]; then
+          if [ ! -f "$REPORT_DIR/comparison.json" ] && [ ! -f "$REPORT_DIR/skipped" ]; then
             echo "The Perf run finished without a comparison"
             exit 0
           fi
@@ -62,9 +62,13 @@ jobs:
             exit 0
           fi
           marker='<!-- aurral-perf-report -->'
-          { echo "$marker"; node scripts/perf-report.mts "$REPORT_DIR/comparison.json"; } > "$RUNNER_TEMP/body.md"
           id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" --paginate \
             --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n 1)
+          if [ -f "$REPORT_DIR/skipped" ]; then
+            if [ -n "$id" ]; then gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/comments/$id"; fi
+            exit 0
+          fi
+          { echo "$marker"; node scripts/perf-report.mts "$REPORT_DIR/comparison.json"; } > "$RUNNER_TEMP/body.md"
           if [ -n "$id" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@"$RUNNER_TEMP/body.md" > /dev/null
           else

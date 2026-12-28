@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import * as v from "valibot";
+import { trackSearchArtist } from "../downloadJobs/trackSearchQueries.ts";
 import { resolveAurralDataDir } from "../../config/data-dir.ts";
 import type { PipelinePayload } from "../downloadPipeline.ts";
 import {
@@ -15,9 +17,10 @@ import {
   type PipelineStep,
 } from "../downloadJobs/downloadTracker.ts";
 import { deferForInactiveOwner } from "../downloadJobs/playlistOwnerStatus.ts";
-import { resolveDownloadRoot } from "../downloadPaths.ts";
+import { AURRAL_FLOWS_DIR, resolveDownloadRoot } from "../downloadPaths.ts";
 import { readOnlyFolderPaths } from "../libraryFolders.ts";
 import { isLibraryScanActive, scheduleLibraryScan } from "../libraryScanWorker.ts";
+import { writeAudioCover } from "../audioTags.ts";
 import {
   buildResolvedJobTrack as buildResolvedTrack,
   buildTrackFileName,
@@ -32,7 +35,7 @@ import {
   deniedAlbumSources,
   finishAlbumGrab,
 } from "../albumGrab.ts";
-import { selectSoulseekAlbumFolder } from "../albumReleaseSearch.ts";
+import { selectPartialAlbumFolder, selectSoulseekAlbumFolder } from "../albumReleaseSearch.ts";
 import { getQualityProfile } from "../qualityProfile.ts";
 import { isAudioFile } from "../downloadJobs/usenetReleaseSearch.ts";
 import { attemptRelease } from "../releaseResolver.ts";
@@ -46,11 +49,18 @@ import {
 } from "../pipelineHelpers.ts";
 import {
   buildSourceCandidates,
+  formatNoSuitableResultsReason,
   selectVerifiedDownloadedFile,
   toPipelineCandidate,
   usableEvaluationEntries,
   validateDownloadedTrackFile,
 } from "../trackMatching/index.ts";
+import {
+  normalizeMatchText,
+  parseListingTitle,
+  titleMatchText,
+} from "../trackMatching/nativeMatcher.ts";
+import { coreAlbumTitle, inOtherScript } from "../trackMatching/titleText.ts";
 import {
   DownloadFailedError,
   DownloadSourceError,
@@ -63,7 +73,8 @@ import {
   type TrackResult,
   type Upgrade,
 } from "./downloadSource.ts";
-import { filedAlbumFiles } from "./filedAlbum.ts";
+import { isSameCoreAlbum } from "../downloadJobs/deemixSearch.ts";
+import { getLibraryForArtistReferences } from "../libraryQueryService.ts";
 import { pluginIdFromSource } from "../plugins/pluginStore.ts";
 import {
   recordTrackJobSearching,
@@ -71,8 +82,8 @@ import {
   recordTrackJobMoving,
 } from "../aurralHistoryService.ts";
 
-const POLL_SECONDS = 15;
-const MAX_POLLS = (24 * 60 * 60) / POLL_SECONDS;
+export const POLL_SECONDS = 15;
+const POLL_LIMIT_MS = 24 * 60 * 60 * 1000;
 const MAX_ALBUM_CANDIDATES = 5;
 const FILED_FALLBACK_SCAN = 8;
 const FILED_GIVE_UP = 16;
@@ -95,6 +106,11 @@ const nativeIds: readonly string[] = NATIVE_SOURCE_IDS;
 export const isSourceContractId = (source: unknown): source is DownloadSource["id"] =>
   typeof source === "string" && (nativeIds.includes(source) || Boolean(pluginIdFromSource(source)));
 
+export const isSourceContractStep = (
+  payload: PipelinePayload,
+): payload is Extract<PipelinePayload, { source: SourcePayload["source"] }> =>
+  isSourceContractId(payload.source);
+
 export type SourcePayload = PipelineStep & {
   source: DownloadSource["id"];
   candidates?: SourceCandidate[];
@@ -105,10 +121,12 @@ export type SourcePayload = PipelineStep & {
   filedCount?: number | null;
   filedPolls?: number;
   fallbackScanned?: boolean;
+  pollingSince?: number | null;
   pollAttempts?: number;
   unreadPolls?: number;
   albumDownloads?: number;
   filesChecked?: boolean;
+  isrcRecordingMbid?: string | null;
 };
 export type SourceHelpers = {
   failOrTryNextSource: (
@@ -139,18 +157,26 @@ const fromAlbum = (payload: SourcePayload, source: DownloadSource) =>
 const hasNextTry = (payload: SourcePayload, source: DownloadSource) =>
   hasNextCandidate(payload) &&
   (!fromAlbum(payload, source) || Number(payload.albumDownloads || 0) < MAX_TRACK_ALBUM_DOWNLOADS);
-const NEXT_TRY = { downloadedPath: null, pendingId: null, unreadPolls: 0 };
+const NEXT_TRY = {
+  downloadedPath: null,
+  pendingId: null,
+  pollingSince: null,
+  unreadPolls: 0,
+  filesChecked: false,
+  isrcRecordingMbid: null,
+};
 
 const usesDownload = (job: DownloadJob, sourceId: string, pendingId: string) =>
-  job.status === "downloading" &&
   job.downloadSource === sourceId &&
   String(job.downloadClientId ?? "") === pendingId &&
   downloadTracker.hasPersistedJob(job.id) &&
-  !downloadTracker.isInActiveAlbumGrab(job.id);
+  (job.status === "done"
+    ? downloadTracker.leadsQueuedAlbumGrab(job.id)
+    : job.status === "downloading" && !downloadTracker.isAlbumGrabFollower(job.id));
 
 const otherUsers = (sourceId: string, pendingId: string, except: ReadonlySet<string>) =>
   downloadTracker
-    .getAll()
+    .getByDownloadClientId(pendingId)
     .some((job) => !except.has(job.id) && usesDownload(job, sourceId, pendingId));
 
 const deniedKey = (payload: SourcePayload, source: DownloadSource, id: string | undefined) =>
@@ -169,16 +195,22 @@ export const resolveTrack = (
   upgradeForJobId: payload.upgradeForJobId || null,
 });
 
-export function trackQuery(track: ResolvedTrack) {
+function trackQueryIds(track: ResolvedTrack) {
   return {
-    artist: track.artistName ?? null,
-    title: track.trackName ?? null,
-    album: track.albumName ?? null,
-    durationMs: track.durationMs ?? null,
     artistMbid: track.artistMbid ?? null,
     albumMbid: track.albumMbid ?? null,
     releaseMbid: track.releaseMbid ?? null,
     trackMbid: track.trackMbid ?? null,
+  };
+}
+
+export function trackQuery(track: ResolvedTrack) {
+  return {
+    artist: trackSearchArtist(track) || track.artistName || null,
+    title: track.trackName ?? null,
+    album: track.albumName ?? null,
+    durationMs: track.durationMs ?? null,
+    ...trackQueryIds(track),
     releaseYear: track.releaseYear ?? null,
     trackNumber: track.trackNumber ?? null,
     discNumber: track.discNumber ?? null,
@@ -189,17 +221,18 @@ export const albumQuery = async (payload: Parameters<typeof attemptRelease>[0], 
   albumOf(await attemptRelease(payload, job), job);
 
 export function albumOf(release: ReleaseManifest | null, job: DownloadJob) {
+  const tracks = (release?.tracks ?? []).map((track) => ({
+    title: track.title,
+    trackNumber: track.trackNumber,
+    discNumber: track.discNumber,
+    durationMs: track.durationMs ?? null,
+  }));
   return {
-    artist: release?.artistNames[0] ?? job.artistName ?? null,
+    artist: release?.artistNames[0] ?? job.artistName,
     title: release?.title || job.albumName || null,
     releaseMbid: release?.releaseMbid || null,
     releaseGroupMbid: release?.releaseGroupMbid ?? null,
-    tracks: (release?.tracks ?? []).map((track) => ({
-      title: track.title,
-      trackNumber: track.trackNumber,
-      discNumber: track.discNumber,
-      durationMs: track.durationMs ?? null,
-    })),
+    tracks,
   };
 }
 
@@ -252,7 +285,7 @@ function startSearch(job: DownloadJob, source: DownloadSource) {
     downloadSource: source.id,
     downloadClient: source.id,
   });
-  recordTrackJobSearching(job);
+  recordTrackJobSearching(downloadTracker.getJob(job.id));
 }
 
 async function handleAlbumSearch(
@@ -300,11 +333,15 @@ async function handleSearch(
   const denied = new Set(
     (job.deniedRemoteSources ?? [])
       .filter((entry) => Array.isArray(entry) && entry[0] === source.id)
-      .map((entry) => String(entry[1] ?? "")),
+      .map((entry) => String(entry[1])),
   );
   let results: TrackResult[];
   try {
-    results = await tracks.search(resolvedTrack, { upgrade: searchUpgrade(payload), denied });
+    results = await tracks.search(resolvedTrack, {
+      upgrade: searchUpgrade(payload),
+      denied,
+      ephemeral: String(payload.destination || "").startsWith(`${AURRAL_FLOWS_DIR}/`),
+    });
   } catch (error) {
     if (!(error instanceof DownloadSourceError)) throw error;
     return helpers.failOrTryNextSource(payload, job, `search failed: ${error.message}`);
@@ -316,10 +353,19 @@ async function handleSearch(
   });
   const candidates = usableEvaluationEntries(evaluation).map(toPipelineCandidate);
   if (candidates.length === 0)
-    return helpers.failOrTryNextSource(payload, job, "No suitable search results", {
-      rawResultCount: results.length,
-      rankedCount: evaluation.evaluations.length,
-    });
+    return helpers.failOrTryNextSource(
+      payload,
+      job,
+      formatNoSuitableResultsReason(
+        "No suitable search results",
+        evaluation,
+        resolvedTrack.durationMs,
+      ),
+      {
+        rawResultCount: results.length,
+        rankedCount: evaluation.evaluations.length,
+      },
+    );
   return {
     ...payload,
     phase: "download",
@@ -330,7 +376,14 @@ async function handleSearch(
   };
 }
 
-function trackDownloaded(payload: SourcePayload, source: DownloadSource, filePath: string) {
+function trackDownloaded(
+  payload: SourcePayload,
+  source: DownloadSource,
+  filePath: string,
+  isrc?: {
+    isrcRecordingMbid?: string | null;
+  },
+) {
   const job = downloadTracker.getJob(payload.jobId);
   const candidate = payload.candidates?.[Number(payload.candidateIndex || 0)];
   if (job && candidate)
@@ -347,6 +400,9 @@ function trackDownloaded(payload: SourcePayload, source: DownloadSource, filePat
     source: source.id,
     candidate,
     downloadedPath: filePath,
+    // A retry can reach finalize without ISRC context; the previous attempt's
+    // recording must not identify the new file.
+    isrcRecordingMbid: isrc?.isrcRecordingMbid ?? null,
   };
 }
 
@@ -388,34 +444,194 @@ async function albumTrackDownloaded(
     );
     throw new DownloadSourceError("downloaded an album without the track");
   }
-  return trackDownloaded(payload, source, found.filePath);
+  return trackDownloaded(payload, source, found.filePath, {
+    isrcRecordingMbid: found.isrcRecordingMbid,
+  });
 }
 
-// Once an album download lists its files, the source keeps only the ones
-// Aurral wants, matched by name like a Soulseek listing. An album attempt
-// keeps its tracks when the listing holds the whole release, which verifies
-// the release, and a single track keeps its file. Otherwise it keeps every
-// file, and the whole album downloads.
-async function keepFiles(payload: SourcePayload, source: DownloadSource, job: DownloadJob) {
-  const files = source.albums?.files;
-  const album = payload.albumGrab === true;
-  if (!files || (!album && !fromAlbum(payload, source)) || payload.filesChecked) return payload;
-  const id = payload.pendingId;
-  const listed = id ? await files.list(id) : null;
-  if (!id || !listed) return payload;
-  const results = listed.map((file) => ({ user: source.id, file: file.path, size: file.size }));
-  const checked = { ...payload, filesChecked: true };
-  const keepAll = async () => {
-    await files.keep({ id, paths: listed.map((file) => file.path) });
-    return checked;
-  };
-  if (album) {
-    const [folder] = selectSoulseekAlbumFolder(results, albumGrabJobs(payload), {
-      manifest: await attemptRelease(payload, job),
-      profile: getQualityProfile(),
-    }).candidates;
-    if (!folder) return keepAll();
-    await files.keep({ id, paths: folder.files.flatMap(({ file }) => file ?? []) });
+const PLACEHOLDER_TRACK_TITLE = /^(?:(?:audio\s*)?track|disc|cd|side|part)\s*[a-z0-9]{1,3}$/iu;
+const HASH_FILENAME = /^[0-9a-f]{12,}$/iu;
+const isTorrentPreflight = (source: DownloadSource) => source.id === "qbittorrent";
+
+function isOpaqueAudioFilename(
+  filePath: string,
+  requestedTitles: string[],
+  albumName: string | null | undefined,
+) {
+  const parsed = parseListingTitle(filePath, { album: albumName });
+  const rawTitle = parsed.title?.trim() ?? "";
+  if (!rawTitle) return true;
+  const normalized = titleMatchText(rawTitle);
+  const stem = normalized.replace(/^(?:\d{1,2}\s+)?\d{1,3}\s+/u, "");
+  if (
+    !stem ||
+    PLACEHOLDER_TRACK_TITLE.test(stem) ||
+    /^\d{1,3}$/u.test(stem) ||
+    HASH_FILENAME.test(stem)
+  ) {
+    return true;
+  }
+  return requestedTitles.some((title) => Boolean(title) && inOtherScript(rawTitle, title));
+}
+
+function hasOpaqueAudioFilenames(
+  audioFiles: { path: string }[],
+  requestedTitles: string[],
+  albumName: string | null | undefined,
+) {
+  return audioFiles.some((file) => isOpaqueAudioFilename(file.path, requestedTitles, albumName));
+}
+
+async function matchRequestedListingFiles(
+  payload: SourcePayload,
+  jobs: DownloadJob[],
+  results: { user: string; file: string; size?: number }[],
+) {
+  const matched = new Set<string>();
+  const unmatchedTitles: string[] = [];
+  for (const target of jobs) {
+    const request =
+      target.id === payload.jobId ? resolveTrack(payload, target) : buildResolvedTrack(target);
+    const evaluation = await buildSourceCandidates({ source: "soulseek", results, request });
+    const file = usableEvaluationEntries(evaluation)[0]?.candidate.raw.file;
+    if (typeof file === "string") matched.add(file);
+    else if (request.trackName) unmatchedTitles.push(request.trackName);
+  }
+  return { matched: [...matched], unmatchedTitles };
+}
+
+function assertTorrentHasAudio(audioFiles: { path: string }[], manual: boolean) {
+  if (audioFiles.length === 0 && !manual) {
+    throw new DownloadFailedError("The torrent has no audio files");
+  }
+}
+
+async function selectTorrentTrackPaths(
+  payload: SourcePayload,
+  job: DownloadJob,
+  listed: { path: string; size?: number }[],
+  results: { user: string; file: string; size?: number }[],
+) {
+  const allPaths = listed.map((file) => file.path);
+  const audioFiles = listed.filter((file) => isAudioFile(file.path));
+  const manual = payload.manualSelection === true;
+  assertTorrentHasAudio(audioFiles, manual);
+  if (audioFiles.length === 0) return allPaths;
+  const { matched, unmatchedTitles } = await matchRequestedListingFiles(payload, [job], results);
+  if (matched.length > 0) return matched;
+  if (!manual && !hasOpaqueAudioFilenames(audioFiles, unmatchedTitles, job.albumName)) {
+    throw new DownloadFailedError("torrent doesn't contain the requested track");
+  }
+  return allPaths;
+}
+
+async function rejectEmptyTorrentAlbum(
+  payload: SourcePayload,
+  jobs: DownloadJob[],
+  listed: { path: string; size?: number }[],
+  results: { user: string; file: string; size?: number }[],
+  albumName: string | null | undefined,
+) {
+  if (jobs.length === 0) return;
+  const audioFiles = listed.filter((file) => isAudioFile(file.path));
+  const manual = payload.manualSelection === true;
+  assertTorrentHasAudio(audioFiles, manual);
+  if (audioFiles.length === 0 || manual) return;
+  const { matched, unmatchedTitles } = await matchRequestedListingFiles(payload, jobs, results);
+  if (matched.length === 0 && !hasOpaqueAudioFilenames(audioFiles, unmatchedTitles, albumName)) {
+    throw new DownloadFailedError("torrent doesn't contain the requested tracks");
+  }
+}
+
+function folderContextPrefix(audioFiles: { path: string }[], manifest: ReleaseManifest | null) {
+  const artist = manifest?.artistNames[0]?.trim();
+  const album = manifest?.title.trim();
+  if (!artist || !album || audioFiles.length === 0) return null;
+  if (audioFiles.every((file) => !/[\\/]/u.test(file.path))) return `${artist} - ${album}`;
+  if (!audioFiles.every((file) => /[\\/]/u.test(file.path))) return null;
+  const roots = new Set(
+    audioFiles.map((file) => file.path.split(/[\\/]/u)[0]?.trim() ?? "").filter(Boolean),
+  );
+  if (roots.size !== 1) return null;
+  const [root] = roots;
+  const rootAlbum = normalizeMatchText(coreAlbumTitle(root));
+  const expectedAlbum = normalizeMatchText(coreAlbumTitle(album));
+  return rootAlbum && rootAlbum === expectedAlbum ? artist : null;
+}
+
+function matchTorrentFolderOption(
+  results: { user: string; file: string; size?: number }[],
+  jobs: DownloadJob[],
+  manifest: ReleaseManifest | null,
+  audioFiles: { path: string }[],
+  albumName: string | null | undefined,
+) {
+  const profile = getQualityProfile();
+  const exact = selectSoulseekAlbumFolder(results, jobs, { manifest, profile }).candidates[0];
+  if (exact) return exact;
+  const partial = selectPartialAlbumFolder(results, jobs, { manifest, profile });
+  if (!partial) return null;
+  const matchedIds = new Set(partial.files.map((file) => file.jobId));
+  const unmatchedTitles = jobs
+    .filter((entry) => !matchedIds.has(entry.id))
+    .map((entry) => entry.trackName)
+    .filter(Boolean);
+  if (
+    unmatchedTitles.length > 0 &&
+    hasOpaqueAudioFilenames(audioFiles, unmatchedTitles, albumName)
+  ) {
+    return null;
+  }
+  return partial;
+}
+
+function selectTorrentAlbumFolder(
+  listed: { path: string; size?: number }[],
+  results: { user: string; file: string; size?: number }[],
+  jobs: DownloadJob[],
+  manifest: ReleaseManifest | null,
+  sourceId: string,
+  albumName: string | null | undefined,
+) {
+  const audioFiles = listed.filter((file) => isAudioFile(file.path));
+  const direct = matchTorrentFolderOption(results, jobs, manifest, audioFiles, albumName);
+  if (direct) return direct.files.flatMap(({ file }) => file ?? []);
+  const prefix = folderContextPrefix(audioFiles, manifest);
+  if (!prefix) return null;
+  const unwrap = new Map<string, string>();
+  const wrapped = listed.map((file) => {
+    const virtual = `${prefix}/${file.path}`;
+    unwrap.set(virtual, file.path);
+    return { user: sourceId, file: virtual, size: file.size };
+  });
+  const matched = matchTorrentFolderOption(wrapped, jobs, manifest, audioFiles, albumName);
+  return matched
+    ? matched.files.flatMap(({ file }) => (file ? (unwrap.get(file) ?? file) : []))
+    : null;
+}
+
+async function keepAlbumFolderFiles(
+  payload: SourcePayload,
+  checked: SourcePayload,
+  source: DownloadSource,
+  job: DownloadJob,
+  id: string,
+  files: NonNullable<NonNullable<DownloadSource["albums"]>["files"]>,
+  listed: { path: string; size?: number }[],
+  results: { user: string; file: string; size?: number }[],
+  alone: boolean,
+) {
+  const jobs = albumGrabJobs(payload);
+  const manifest = await attemptRelease(payload, job);
+  const albumName = manifest?.title || job.albumName;
+  const pickedFolder = isTorrentPreflight(source)
+    ? selectTorrentAlbumFolder(listed, results, jobs, manifest, source.id, albumName)
+    : (selectSoulseekAlbumFolder(results, jobs, {
+        manifest,
+        profile: getQualityProfile(),
+      }).candidates[0]?.files.flatMap(({ file }) => file ?? []) ?? null);
+  if (pickedFolder) {
+    await files.keep({ id, paths: alone ? pickedFolder : listed.map((file) => file.path) });
     const index = Number(payload.candidateIndex || 0);
     return {
       ...checked,
@@ -424,15 +640,78 @@ async function keepFiles(payload: SourcePayload, source: DownloadSource, job: Do
       ),
     };
   }
+  if (isTorrentPreflight(source)) {
+    await rejectEmptyTorrentAlbum(payload, jobs, listed, results, albumName);
+  }
+  await files.keep({ id, paths: listed.map((file) => file.path) });
+  return checked;
+}
+
+const needsFileCheck = (payload: SourcePayload, source: DownloadSource) =>
+  Boolean(source.albums?.files) &&
+  (payload.albumGrab === true || fromAlbum(payload, source)) &&
+  !payload.filesChecked;
+
+// A download of a source that lists its downloads waits parked until it
+// leaves them or its day is up.
+export function pollDeadline(payload: SourcePayload, source: DownloadSource) {
+  if (payload.phase !== "poll" || !source.inFlight || !payload.pendingId || payload.filedCount)
+    return null;
+  return (Number(payload.pollingSince) || Date.now()) + POLL_LIMIT_MS;
+}
+
+// A poll queued before polls carried `pollingSince` has only counted its polls.
+const pollStartedAt = (payload: SourcePayload) =>
+  Number(payload.pollingSince) ||
+  Date.now() - Number(payload.pollAttempts || 0) * POLL_SECONDS * 1000;
+// Once an album download lists its files, the source keeps only the ones
+// Aurral wants, matched by name like a Soulseek listing. For qBittorrent,
+// when every audio file is clearly named and none matches any requested track,
+// the release is rejected before downloading; opaque names keep every file so
+// post-download tag checks can decide.
+async function keepSingleTrackFiles(
+  payload: SourcePayload,
+  checked: SourcePayload,
+  source: DownloadSource,
+  job: DownloadJob,
+  id: string,
+  files: NonNullable<NonNullable<DownloadSource["albums"]>["files"]>,
+  listed: { path: string; size?: number }[],
+  results: { user: string; file: string; size?: number }[],
+  alone: boolean,
+) {
+  const allPaths = listed.map((entry) => entry.path);
+  if (isTorrentPreflight(source)) {
+    const picked = await selectTorrentTrackPaths(payload, job, listed, results);
+    await files.keep({ id, paths: alone ? picked : allPaths });
+    return checked;
+  }
   const evaluation = await buildSourceCandidates({
     source: "soulseek",
     results,
     request: resolveTrack(payload, job),
   });
   const file = usableEvaluationEntries(evaluation)[0]?.candidate.raw.file;
-  if (typeof file !== "string") return keepAll();
-  await files.keep({ id, paths: [file] });
+  await files.keep({ id, paths: typeof file === "string" && alone ? [file] : allPaths });
   return checked;
+}
+
+async function keepFiles(payload: SourcePayload, source: DownloadSource, job: DownloadJob) {
+  const files = source.albums?.files;
+  if (!files || !needsFileCheck(payload, source)) return payload;
+  const id = payload.pendingId;
+  const listed = id ? await files.list(id) : null;
+  if (!id || !listed) return payload;
+  const results = listed.map((file) => ({ user: source.id, file: file.path, size: file.size }));
+  const checked: SourcePayload = {
+    ...payload,
+    filesChecked: true,
+    ...(isTorrentPreflight(source) && { albumDownloads: Number(payload.albumDownloads || 0) + 1 }),
+  };
+  const alone = !otherUsers(source.id, id, new Set([job.id]));
+  return payload.albumGrab === true
+    ? keepAlbumFolderFiles(payload, checked, source, job, id, files, listed, results, alone)
+    : keepSingleTrackFiles(payload, checked, source, job, id, files, listed, results, alone);
 }
 
 function denyFailedRelease(payload: SourcePayload, source: DownloadSource, job: DownloadJob) {
@@ -497,23 +776,36 @@ async function startDownload(
   return whileActive(payload, (signal) => albums.download({ result, album, directory, signal }));
 }
 
-// Track jobs that take one album from a source share its download. Finding
-// the download and claiming its start happen in one synchronous step, so
-// after a start fails, one waiting job starts it for the others.
+// Jobs that take the same release from a source share its download. An album
+// attempt joins only until the release is handed over, since attempts then
+// move its files. Finding the download and claiming its start happen in one
+// synchronous step, so after a start fails, one waiting job starts it for the
+// others.
 const starting = new Map<string, Promise<void>>();
 
-async function joinDownload(source: DownloadSource, job: DownloadJob, result: TrackResult) {
-  const key = `${source.id}\0${result.id}`;
-  const releaseGuid = `album:${result.id}`;
+async function joinDownload(
+  payload: SourcePayload,
+  source: DownloadSource,
+  job: DownloadJob,
+  result: TrackResult,
+) {
+  const releaseGuid = deniedKey(payload, source, result.id);
+  const key = `${source.id}\0${releaseGuid}`;
+  const joinable = (entry: DownloadJob) => {
+    const pendingId = String(entry.downloadClientId ?? "");
+    return (
+      entry.id !== job.id &&
+      usesDownload(entry, source.id, pendingId) &&
+      !(
+        payload.albumGrab === true &&
+        existsSync(path.join(handoverDir(source, pendingId), HANDED_OVER))
+      )
+    );
+  };
   for (;;) {
-    const running = downloadTracker
-      .getAll()
-      .find(
-        (entry) =>
-          entry.id !== job.id &&
-          entry.releaseGuid === releaseGuid &&
-          usesDownload(entry, source.id, String(entry.downloadClientId ?? "")),
-      );
+    const running = releaseGuid
+      ? downloadTracker.getByReleaseGuid(releaseGuid).find(joinable)
+      : undefined;
     if (running?.downloadClientId) return { pendingId: String(running.downloadClientId) };
     const waiting = starting.get(key);
     if (!waiting) {
@@ -552,11 +844,128 @@ const polling = (payload: SourcePayload, pendingId: string) => ({
   ...payload,
   phase: "poll",
   pendingId,
-  pollAttempts: 0,
+  pollingSince: Date.now(),
   unreadPolls: 0,
+  progress: null,
   filesChecked: false,
   delaySeconds: POLL_SECONDS,
 });
+
+async function finishImmediateDownload(
+  payload: SourcePayload,
+  counted: SourcePayload,
+  source: DownloadSource,
+  job: DownloadJob,
+  candidate: NonNullable<SourcePayload["candidates"]>[number] | undefined,
+  started: Awaited<ReturnType<typeof startDownload>>,
+) {
+  if (payload.albumGrab === true) {
+    return { ...payload, phase: "finalize", candidate, pendingId: null };
+  }
+  if (fromAlbum(payload, source)) return albumTrackDownloaded(counted, source, job);
+  if (!("path" in started) || !started.path) {
+    throw new DownloadSourceError("returned neither a path nor a pending download");
+  }
+  return trackDownloaded(
+    payload,
+    source,
+    await resolveDownloadedFile(stagingDir(source, job.id), started.path),
+  );
+}
+
+async function launchSourceDownload(
+  payload: SourcePayload,
+  counted: SourcePayload,
+  source: DownloadSource,
+  job: DownloadJob,
+  result: TrackResult,
+) {
+  const start = async () => {
+    const started = await startDownload(payload, source, job, result);
+    const pendingId = "pending" in started && started.pending ? started.pending : null;
+    if (pendingId) useDownload(counted, source, result, pendingId);
+    return { started, pendingId };
+  };
+  // A cancellation waits while a download is handed to its client, so it
+  // finds the download and removes it, or fails and can run again. A track
+  // source without a client downloads the file itself, which isn't waited on.
+  const locked = !source.tracks || Boolean(source.status) || payload.albumGrab === true;
+  const handed = locked
+    ? await withPipelineCommitLock(payload, start)
+    : { cancelled: false as const, result: await start() };
+  return { locked, handed };
+}
+
+async function handleInactiveDownloadStart(
+  payload: SourcePayload,
+  source: DownloadSource,
+  locked: boolean,
+  pendingId: string | null,
+) {
+  if (!locked || !pendingId || !isPipelinePayloadCancelled(payload)) {
+    await discardSourceWork({ ...payload, pendingId }, source);
+  }
+  return null;
+}
+
+async function keepInitialFiles(next: SourcePayload, source: DownloadSource, job: DownloadJob) {
+  try {
+    return await keepFiles(next, source, job);
+  } catch (error) {
+    if (isTorrentPreflight(source) && error instanceof DownloadFailedError) throw error;
+    return next;
+  }
+}
+
+const countAlbumDownload = (payload: SourcePayload, source: DownloadSource): SourcePayload =>
+  isTorrentPreflight(source)
+    ? payload
+    : { ...payload, albumDownloads: Number(payload.albumDownloads || 0) + 1 };
+
+async function executeSourceDownload(
+  payload: SourcePayload,
+  source: DownloadSource,
+  job: DownloadJob,
+  candidate: NonNullable<SourcePayload["candidates"]>[number],
+  result: TrackResult,
+  joined: Awaited<ReturnType<typeof joinDownload>> | null,
+  helpers: SourceHelpers,
+) {
+  let tried = payload;
+  try {
+    const counted = countAlbumDownload(payload, source);
+    const { locked, handed } = await launchSourceDownload(payload, counted, source, job, result);
+    if (handed.cancelled) return null;
+    const { started, pendingId } = handed.result;
+    tried = { ...counted, pendingId };
+    if (!isPipelinePayloadActive(payload)) {
+      return await handleInactiveDownloadStart(payload, source, locked, pendingId);
+    }
+    if (pendingId) {
+      joined?.settle?.();
+      return await keepInitialFiles(polling(counted, pendingId), source, job);
+    }
+    return await finishImmediateDownload(payload, counted, source, job, candidate, started);
+  } catch (error) {
+    if (!(error instanceof DownloadSourceError)) throw error;
+    return downloadFailed(tried, source, job, error, helpers);
+  } finally {
+    joined?.settle?.();
+  }
+}
+
+async function joinExistingSourceDownload(
+  payload: SourcePayload,
+  source: DownloadSource,
+  job: DownloadJob,
+  result: TrackResult,
+) {
+  const joined = source.tracks ? null : await joinDownload(payload, source, job, result);
+  if (!joined?.pendingId) return { joined, next: null };
+  if (!isPipelinePayloadActive(payload)) return { joined, next: null, stopped: true as const };
+  useDownload(payload, source, result, joined.pendingId);
+  return { joined, next: polling(payload, joined.pendingId) };
+}
 
 async function handleDownload(
   attempt: SourcePayload,
@@ -574,64 +983,66 @@ async function handleDownload(
   if (!job || job.status === "failed" || job.status === "done") return null;
   const candidate = payload.candidates?.[Number(payload.candidateIndex || 0)];
   const result = candidate?.raw;
-  if (!v.is(trackResult, result))
+  if (!candidate || !v.is(trackResult, result)) {
     return helpers.failOrTryNextSource(payload, job, "No search result to download");
+  }
   recordTrackJobDownloading(job);
-  const joined = fromAlbum(payload, source) ? await joinDownload(source, job, result) : null;
-  if (joined?.pendingId) {
-    if (!isPipelinePayloadActive(payload)) return null;
-    useDownload(payload, source, result, joined.pendingId);
-    return polling(payload, joined.pendingId);
-  }
-  let tried = payload;
-  try {
-    const counted = { ...payload, albumDownloads: Number(payload.albumDownloads || 0) + 1 };
-    const start = async () => {
-      const started = await startDownload(payload, source, job, result);
-      const pendingId = "pending" in started && started.pending ? started.pending : null;
-      if (pendingId) useDownload(counted, source, result, pendingId);
-      return { started, pendingId };
-    };
-    // A cancellation waits while a download is handed to its client, so it
-    // finds the download and removes it, or fails and can run again. A track
-    // source without a client downloads the file itself, which isn't waited on.
-    const locked = !source.tracks || Boolean(source.status) || payload.albumGrab === true;
-    const handed = locked
-      ? await withPipelineCommitLock(payload, start)
-      : { cancelled: false, result: await start() };
-    if (handed.cancelled) return null;
-    const { started, pendingId } = handed.result;
-    tried = counted;
-    if (!isPipelinePayloadActive(payload)) {
-      if (!locked || !pendingId || !isPipelinePayloadCancelled(payload))
-        await discardSourceWork({ ...payload, pendingId }, source);
-      return null;
-    }
-    if (pendingId) {
-      joined?.settle?.();
-      const next = polling(counted, pendingId);
-      return await keepFiles(next, source, job).catch(() => next);
-    }
-    if (payload.albumGrab === true)
-      return { ...payload, phase: "finalize", candidate, pendingId: null };
-    if (fromAlbum(payload, source)) return await albumTrackDownloaded(counted, source, job);
-    if (!("path" in started) || !started.path)
-      throw new DownloadSourceError("returned neither a path nor a pending download");
-    return trackDownloaded(
-      payload,
-      source,
-      await resolveDownloadedFile(stagingDir(source, job.id), started.path),
-    );
-  } catch (error) {
-    if (!(error instanceof DownloadSourceError)) throw error;
-    return downloadFailed(tried, source, job, error, helpers);
-  } finally {
-    joined?.settle?.();
-  }
+  const joinOutcome = await joinExistingSourceDownload(payload, source, job, result);
+  if (joinOutcome.stopped) return null;
+  if (joinOutcome.next) return joinOutcome.next;
+  return executeSourceDownload(
+    payload,
+    source,
+    job,
+    candidate,
+    result,
+    joinOutcome.joined,
+    helpers,
+  );
 }
 
 const FILED_NOT_FOUND =
   "finished, but Aurral didn't find the album in a read-only folder. Check that the folder it saves to is in Settings > Library and its files are tagged";
+
+async function finishFiledAlbum(
+  payload: SourcePayload,
+  source: DownloadSource,
+  job: DownloadJob,
+  files: string[],
+) {
+  if (files.length === 0) throw new DownloadSourceError(FILED_NOT_FOUND);
+  const finished = { ...payload, importedFiles: files };
+  if (finished.albumGrab === true) {
+    return {
+      ...finished,
+      phase: "finalize",
+      candidate: getPayloadCandidate(finished),
+      pendingId: null,
+    };
+  }
+  return albumTrackDownloaded(finished, source, job);
+}
+
+function nextFiledAlbumPoll(
+  payload: SourcePayload,
+  roots: string[],
+  scanning: boolean,
+  filedPolls: number,
+) {
+  if (Date.now() - Number(payload.pollingSince) >= POLL_LIMIT_MS) {
+    throw new DownloadSourceError(FILED_NOT_FOUND);
+  }
+  const counted = scanning ? filedPolls : filedPolls + 1;
+  const scan = !payload.fallbackScanned && counted >= FILED_FALLBACK_SCAN;
+  if (scan) scheduleLibraryScan({ changedPaths: roots });
+  return {
+    ...payload,
+    phase: "poll",
+    filedPolls: counted,
+    fallbackScanned: payload.fallbackScanned === true || scan,
+    delaySeconds: POLL_SECONDS,
+  };
+}
 
 // A client that files its own downloads names no files, so Aurral waits until
 // its Library index holds the album. A fallback scan covers shares that send
@@ -647,28 +1058,9 @@ async function waitForFiledAlbum(payload: SourcePayload, source: DownloadSource,
   const filedPolls = Number(payload.filedPolls || 0);
   const files = scanning ? [] : filedAlbumFiles(job);
   if (!scanning && (files.length >= Number(payload.filedCount) || filedPolls >= FILED_GIVE_UP)) {
-    if (files.length === 0) throw new DownloadSourceError(FILED_NOT_FOUND);
-    const finished = { ...payload, importedFiles: files };
-    if (finished.albumGrab === true)
-      return {
-        ...finished,
-        phase: "finalize",
-        candidate: getPayloadCandidate(finished),
-        pendingId: null,
-      };
-    return await albumTrackDownloaded(finished, source, job);
+    return finishFiledAlbum(payload, source, job, files);
   }
-  if (Number(payload.pollAttempts) >= MAX_POLLS) throw new DownloadSourceError(FILED_NOT_FOUND);
-  const counted = scanning ? filedPolls : filedPolls + 1;
-  const scan = !payload.fallbackScanned && counted >= FILED_FALLBACK_SCAN;
-  if (scan) scheduleLibraryScan({ changedPaths: roots });
-  return {
-    ...payload,
-    phase: "poll",
-    filedPolls: counted,
-    fallbackScanned: payload.fallbackScanned === true || scan,
-    delaySeconds: POLL_SECONDS,
-  };
+  return nextFiledAlbumPoll(payload, roots, scanning, filedPolls);
 }
 
 // Every job sharing a download reads it, but the source hands it over once,
@@ -722,56 +1114,83 @@ async function readStatus(
   }
 }
 
+async function handleCompletedPollStatus(
+  current: SourcePayload,
+  source: DownloadSource,
+  job: DownloadJob,
+  status: v.InferOutput<typeof statusResult>,
+  directory: string,
+  pollingSince: number,
+) {
+  if (status.filed) {
+    if (job.upgradeForJobId) {
+      throw new DownloadSourceError("filed an upgrade itself, and Aurral files its own upgrades");
+    }
+    if (current.albumGrab !== true && !fromAlbum(current, source)) {
+      throw new DownloadSourceError("finished a download without its path");
+    }
+    return waitForFiledAlbum(
+      {
+        ...current,
+        pollingSince,
+        filedCount: status.filed,
+        filedPolls: 0,
+        fallbackScanned: false,
+      },
+      source,
+      job,
+    );
+  }
+  const candidate = current.candidates?.[Number(current.candidateIndex || 0)];
+  if (current.albumGrab === true) return { ...current, phase: "finalize", candidate };
+  if (status.path) {
+    return trackDownloaded(current, source, await resolveDownloadedFile(directory, status.path));
+  }
+  if (fromAlbum(current, source)) return albumTrackDownloaded(current, source, job);
+  throw new DownloadSourceError("finished a download without its path");
+}
+
+async function pollPendingSource(
+  checked: SourcePayload,
+  source: DownloadSource,
+  job: DownloadJob,
+  directory: string,
+  pollingSince: number,
+) {
+  if (!source.status) throw new DownloadSourceError("can't report a pending download");
+  const status = await readStatus(checked, source, source.status, directory);
+  const expired = Date.now() - pollingSince >= POLL_LIMIT_MS;
+  if ("unreadPolls" in status) {
+    if (expired) throw new DownloadSourceError("didn't finish the download within a day");
+    return { ...checked, phase: "poll", pollingSince, ...status, delaySeconds: POLL_SECONDS };
+  }
+  const current = { ...checked, unreadPolls: 0 };
+  if (!isPipelinePayloadActive(current)) {
+    await discardSourceWork(current, source);
+    return null;
+  }
+  if (!status.done) {
+    if (expired) throw new DownloadSourceError("didn't finish the download within a day");
+    return { ...current, phase: "poll", pollingSince, delaySeconds: POLL_SECONDS };
+  }
+  return handleCompletedPollStatus(current, source, job, status, directory, pollingSince);
+}
+
 async function handlePoll(payload: SourcePayload, source: DownloadSource, helpers: SourceHelpers) {
   const job = downloadTracker.getJob(payload.jobId);
   if (!job || job.status === "failed" || job.status === "done") return null;
   const directory = filesDir(payload, source);
-  const pollAttempts = Number(payload.pollAttempts || 0) + 1;
+  const pollingSince = pollStartedAt(payload);
+  let latest = payload;
   try {
-    if (payload.filedCount)
-      return await waitForFiledAlbum({ ...payload, pollAttempts }, source, job);
-    const checked = await keepFiles(payload, source, job);
-    if (!source.status) throw new DownloadSourceError("can't report a pending download");
-    const status = await readStatus(checked, source, source.status, directory);
-    if ("unreadPolls" in status)
-      return { ...checked, phase: "poll", pollAttempts, ...status, delaySeconds: POLL_SECONDS };
-    const current = { ...checked, unreadPolls: 0 };
-    if (!isPipelinePayloadActive(current)) {
-      await discardSourceWork(current, source);
-      return null;
+    if (payload.filedCount) {
+      return await waitForFiledAlbum({ ...payload, pollingSince }, source, job);
     }
-    if (!status.done) {
-      if (pollAttempts >= MAX_POLLS)
-        throw new DownloadSourceError("didn't finish the download within a day");
-      return { ...current, phase: "poll", pollAttempts, delaySeconds: POLL_SECONDS };
-    }
-    if (status.filed) {
-      if (job.upgradeForJobId)
-        throw new DownloadSourceError("filed an upgrade itself, and Aurral files its own upgrades");
-      if (current.albumGrab !== true && !fromAlbum(current, source))
-        throw new DownloadSourceError("finished a download without its path");
-      return await waitForFiledAlbum(
-        {
-          ...current,
-          pollAttempts,
-          filedCount: status.filed,
-          filedPolls: 0,
-          fallbackScanned: false,
-        },
-        source,
-        job,
-      );
-    }
-    const candidate = current.candidates?.[Number(current.candidateIndex || 0)];
-    if (current.albumGrab === true)
-      return { ...current, phase: "finalize", candidate, pollAttempts };
-    if (status.path)
-      return trackDownloaded(current, source, await resolveDownloadedFile(directory, status.path));
-    if (fromAlbum(current, source)) return await albumTrackDownloaded(current, source, job);
-    throw new DownloadSourceError("finished a download without its path");
+    latest = await keepFiles(payload, source, job);
+    return await pollPendingSource(latest, source, job, directory, pollingSince);
   } catch (error) {
     if (!(error instanceof DownloadSourceError)) throw error;
-    return downloadFailed(payload, source, job, error, helpers);
+    return downloadFailed(latest, source, job, error, helpers);
   }
 }
 
@@ -785,14 +1204,18 @@ async function handleAlbumFinalize(payload: SourcePayload, source: DownloadSourc
   const next = await finishAlbumGrab(settled, {
     filePaths: await downloadedFiles(payload, source),
     inPlace: Boolean(payload.importedFiles),
+    preserveSource:
+      Boolean(payload.pendingId) &&
+      otherUsers(source.id, String(payload.pendingId), new Set([job.id])),
     source: source.id,
     album: getPayloadCandidate(payload)?.resolvedAlbumName ?? null,
     resetFields: {
-      pollAttempts: 0,
+      pollingSince: null,
       downloadedPath: null,
       filedCount: null,
       filedPolls: 0,
       fallbackScanned: false,
+      isrcRecordingMbid: null,
     },
     onImported: () => {
       imported = true;
@@ -802,83 +1225,137 @@ async function handleAlbumFinalize(payload: SourcePayload, source: DownloadSourc
   return next;
 }
 
-async function handleFinalize(
-  payload: SourcePayload,
-  source: DownloadSource,
-  helpers: SourceHelpers,
-) {
-  const job = downloadTracker.getJob(payload.jobId);
-  if (!job || job.status === "failed" || job.status === "done") return null;
-  const directory = stagingDir(source, job.id);
-  const candidate = getPayloadCandidate(payload);
-  const resolvedTrack = resolveTrack(payload, job);
-  const filePath = String(payload.downloadedPath || "").trim();
-  if (!filePath) {
-    await discardSourceWork(payload, source);
-    if (hasNextTry(payload, source)) return buildNextCandidatePayload(payload, NEXT_TRY);
-    return helpers.failOrTryNextSource(payload, job, "download is missing its file");
-  }
-  const shared = () =>
-    Boolean(payload.pendingId) &&
-    otherUsers(source.id, String(payload.pendingId), new Set([job.id]));
-  const validation = await validateDownloadedTrackFile({
-    request: resolvedTrack,
-    candidate: candidate?.candidate ?? candidate,
-    filePath,
-    source: source.id,
-    options: {
-      strict: candidate?.evaluation?.decision !== "accept",
-      manualSelection: payload.manualSelection === true,
-    },
+// Lidarr doesn't write MusicBrainz tags by default, so untagged albums match by title.
+function filedAlbumFiles(job: DownloadJob) {
+  const library = getLibraryForArtistReferences({
+    source: "readonly",
+    availableOnly: true,
+    references: [job.artistMbid, job.artistName],
   });
-  if (!isPipelinePayloadActive(payload)) {
-    await discardSourceWork(payload, source);
-    return null;
+  const mbids = new Set([job.albumMbid, job.releaseMbid].filter(Boolean));
+  const albumIds = new Set(
+    library.albums
+      .filter((album) =>
+        album.mbid || album.releaseGroupMbid
+          ? mbids.has(album.mbid) || mbids.has(album.releaseGroupMbid)
+          : isSameCoreAlbum(album.title, job.albumName),
+      )
+      .map((album) => album.id),
+  );
+  const files = library.tracks.flatMap((track) =>
+    track.files.filter(
+      (file) =>
+        file.source === "readonly" &&
+        file.available &&
+        (file.albumId === null
+          ? track.albums.some((entry) => albumIds.has(entry.albumId))
+          : albumIds.has(file.albumId)),
+    ),
+  );
+  return [...new Set(files.map((file) => file.path))];
+}
+
+function resolveTrackCover(
+  source: DownloadSource,
+  candidate: NonNullable<SourcePayload["candidates"]>[number] | null,
+) {
+  if (!source.tracks?.cover || !candidate || !v.is(trackResult, candidate.raw)) {
+    return Promise.resolve(null);
   }
-  const inPlace = Boolean(payload.importedFiles);
-  if (!validation.valid) {
-    if (validation.blocked && !payload.heldForReview && !inPlace) {
-      const heldPath = path.join(
-        path.dirname(directory),
-        `${job.id}-held${path.extname(filePath)}`,
-      );
-      if (shared()) await fs.link(filePath, heldPath).catch(() => fs.copyFile(filePath, heldPath));
-      else await fs.rename(filePath, heldPath);
-      await discardSourceWork(payload, source);
-      const heldPayload = {
-        ...payload,
-        pendingId: null,
-        downloadedPath: null,
-        heldForReview: holdForReview(job, {
-          source: source.id,
-          sourcePath: heldPath,
-          reason: validation.reason,
-        }),
-      };
-      return hasNextTry(payload, source)
-        ? buildNextCandidatePayload(heldPayload, NEXT_TRY)
-        : helpers.failOrTryNextSource(heldPayload, job, heldPayload.heldForReview.reason);
+  return source.tracks.cover(candidate.raw);
+}
+
+async function handleRejectedFinalizedFile({
+  payload,
+  source,
+  job,
+  helpers,
+  candidate,
+  directory,
+  filePath,
+  inPlace,
+  shared,
+  validation,
+}: {
+  payload: SourcePayload;
+  source: DownloadSource;
+  job: DownloadJob;
+  helpers: SourceHelpers;
+  candidate: NonNullable<SourcePayload["candidates"]>[number] | null;
+  directory: string;
+  filePath: string;
+  inPlace: boolean;
+  shared: () => boolean;
+  validation: Awaited<ReturnType<typeof validateDownloadedTrackFile>>;
+}) {
+  if (validation.blocked && !payload.heldForReview && !inPlace) {
+    const heldPath = path.join(path.dirname(directory), `${job.id}-held${path.extname(filePath)}`);
+    if (shared()) await fs.link(filePath, heldPath).catch(() => fs.copyFile(filePath, heldPath));
+    else await fs.rename(filePath, heldPath);
+    const cover = await resolveTrackCover(source, candidate);
+    if (cover) {
+      await writeAudioCover(heldPath, cover.data, cover.format).catch((error: unknown) => {
+        logger.info(source.id, "Could not add the cover to a held file", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
     }
-    downloadTracker.recordDeniedSource(
-      job.id,
-      source.id,
-      deniedKey(payload, source, candidate?.raw?.id),
-    );
     await discardSourceWork(payload, source);
-    const reason = validation.reason || "download failed track validation";
-    if (hasNextTry(payload, source)) return buildNextCandidatePayload(payload, NEXT_TRY);
-    return helpers.failOrTryNextSource(payload, job, reason);
+    const heldPayload = {
+      ...payload,
+      pendingId: null,
+      downloadedPath: null,
+      heldForReview: holdForReview(job, {
+        source: source.id,
+        sourcePath: heldPath,
+        reason: validation.reason,
+      }),
+    };
+    return hasNextTry(payload, source)
+      ? buildNextCandidatePayload(heldPayload, NEXT_TRY)
+      : helpers.failOrTryNextSource(heldPayload, job, heldPayload.heldForReview.reason);
   }
-  const inactiveOwner = deferForInactiveOwner(payload, job);
-  if (inactiveOwner) return inactiveOwner;
+  downloadTracker.recordDeniedSource(
+    job.id,
+    source.id,
+    deniedKey(payload, source, candidate?.raw.id),
+  );
+  await discardSourceWork(payload, source);
+  const reason = validation.reason || "download failed track validation";
+  if (hasNextTry(payload, source)) return buildNextCandidatePayload(payload, NEXT_TRY);
+  return helpers.failOrTryNextSource(payload, job, reason);
+}
+
+async function commitValidatedDownload({
+  payload,
+  source,
+  job,
+  candidate,
+  resolvedTrack,
+  filePath,
+  inPlace,
+  shared,
+  quality,
+}: {
+  payload: SourcePayload;
+  source: DownloadSource;
+  job: DownloadJob;
+  candidate: NonNullable<SourcePayload["candidates"]>[number] | null;
+  resolvedTrack: ResolvedTrack;
+  filePath: string;
+  inPlace: boolean;
+  shared: () => boolean;
+  quality: Awaited<ReturnType<typeof validateDownloadedTrackFile>>["quality"];
+}) {
   const finalDir = joinUnderRoot(resolveDownloadRoot(), String(payload.destination || "").trim());
   const finalPath = path.join(
     finalDir,
     buildTrackFileName(job, path.extname(filePath).toLowerCase() || ".flac"),
   );
+  const cover = inPlace ? null : await resolveTrackCover(source, candidate);
   const committed = await withPipelineCommitLock(payload, async () => {
     if (!inPlace) {
-      await writeAudioMetadata(filePath, resolvedTrack);
+      await writeAudioMetadata(filePath, resolvedTrack, { cover });
       recordTrackJobMoving(job);
     }
     const committedFinalPath = inPlace
@@ -891,7 +1368,7 @@ async function handleFinalize(
       committedFinalPath,
       inPlace,
       album: candidate?.resolvedAlbumName,
-      quality: validation.quality,
+      quality,
     });
   });
   if (committed.cancelled) {
@@ -899,6 +1376,120 @@ async function handleFinalize(
     return null;
   }
   return committed.result;
+}
+
+function validateSourceDownloadFile(
+  payload: SourcePayload,
+  source: DownloadSource,
+  resolvedTrack: ResolvedTrack,
+  candidate: NonNullable<SourcePayload["candidates"]>[number] | null,
+  filePath: string,
+) {
+  return validateDownloadedTrackFile({
+    request: resolvedTrack,
+    candidate: candidate?.candidate ?? candidate,
+    filePath,
+    source: source.id,
+    options: {
+      strict: candidate?.evaluation?.decision !== "accept",
+      manualSelection: payload.manualSelection === true,
+      isrcRecordingMbid: payload.isrcRecordingMbid ?? null,
+    },
+  });
+}
+
+async function handleFinalize(
+  payload: SourcePayload,
+  source: DownloadSource,
+  helpers: SourceHelpers,
+) {
+  const job = downloadTracker.getJob(payload.jobId);
+  if (!job || job.status === "failed" || job.status === "done") return null;
+  const directory = stagingDir(source, job.id);
+  const candidate = getPayloadCandidate(payload) ?? null;
+  const resolvedTrack = resolveTrack(payload, job);
+  const filePath = String(payload.downloadedPath || "").trim();
+  if (!filePath) {
+    await discardSourceWork(payload, source);
+    if (hasNextTry(payload, source)) return buildNextCandidatePayload(payload, NEXT_TRY);
+    return helpers.failOrTryNextSource(payload, job, "download is missing its file");
+  }
+  const shared = () =>
+    Boolean(payload.pendingId) &&
+    otherUsers(source.id, String(payload.pendingId), new Set([job.id]));
+  const validation = await validateSourceDownloadFile(
+    payload,
+    source,
+    resolvedTrack,
+    candidate,
+    filePath,
+  );
+  if (!isPipelinePayloadActive(payload)) {
+    await discardSourceWork(payload, source);
+    return null;
+  }
+  const inPlace = Boolean(payload.importedFiles);
+  if (!validation.valid) {
+    return handleRejectedFinalizedFile({
+      payload,
+      source,
+      job,
+      helpers,
+      candidate,
+      directory,
+      filePath,
+      inPlace,
+      shared,
+      validation,
+    });
+  }
+  const inactiveOwner = deferForInactiveOwner(payload, job);
+  if (inactiveOwner) return inactiveOwner;
+  return commitValidatedDownload({
+    payload,
+    source,
+    job,
+    candidate,
+    resolvedTrack,
+    filePath,
+    inPlace,
+    shared,
+    quality: validation.quality,
+  });
+}
+
+function handleSearchPhase(
+  payload: SourcePayload,
+  source: DownloadSource,
+  helpers: SourceHelpers,
+  job: DownloadJob | null | undefined,
+  album: boolean,
+) {
+  if (!album && source.tracks) return handleSearch(payload, source, source.tracks, helpers);
+  if (source.albums) return handleAlbumSearch(payload, source, source.albums, helpers);
+  return job
+    ? helpers.failOrTryNextSource(
+        payload,
+        job,
+        album ? "can't download albums" : "can't download tracks",
+      )
+    : null;
+}
+
+function dispatchSourcePhase(
+  payload: SourcePayload,
+  source: DownloadSource,
+  helpers: SourceHelpers,
+  job: DownloadJob | null | undefined,
+  album: boolean,
+) {
+  if (payload.phase === "search") return handleSearchPhase(payload, source, helpers, job, album);
+  if (payload.phase === "download") return handleDownload(payload, source, helpers);
+  if (payload.phase === "poll") return handlePoll(payload, source, helpers);
+  if (payload.phase === "finalize") {
+    return album ? handleAlbumFinalize(payload, source) : handleFinalize(payload, source, helpers);
+  }
+  throw new Error(`Unknown download source phase: ${payload.phase}`);
 }
 
 export async function processSourcePipelinePayload(
@@ -919,20 +1510,5 @@ export async function processSourcePipelinePayload(
     });
     return null;
   }
-  if (payload.phase === "search") {
-    if (!album && source.tracks) return handleSearch(payload, source, source.tracks, helpers);
-    if (source.albums) return handleAlbumSearch(payload, source, source.albums, helpers);
-    return job
-      ? helpers.failOrTryNextSource(
-          payload,
-          job,
-          album ? "can't download albums" : "can't download tracks",
-        )
-      : null;
-  }
-  if (payload.phase === "download") return handleDownload(payload, source, helpers);
-  if (payload.phase === "poll") return handlePoll(payload, source, helpers);
-  if (payload.phase === "finalize")
-    return album ? handleAlbumFinalize(payload, source) : handleFinalize(payload, source, helpers);
-  throw new Error(`Unknown download source phase: ${payload.phase}`);
+  return dispatchSourcePhase(payload, source, helpers, job, album);
 }

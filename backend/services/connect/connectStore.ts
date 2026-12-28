@@ -25,6 +25,16 @@ const DEFAULT_CONFIG: ConnectConfig = {
   hubOrigin: null,
 };
 
+let activeInstanceId: string | null = null;
+
+export function getActiveConnectInstanceId(): string | null {
+  return activeInstanceId;
+}
+
+export function setActiveConnectInstanceId(id: string | null) {
+  activeInstanceId = id;
+}
+
 export function getConnectConfig(): ConnectConfig {
   const stored = dbOps.getJSONSetting(SETTINGS_KEY, connectConfigSchema);
   return stored ? { ...DEFAULT_CONFIG, ...stored } : { ...DEFAULT_CONFIG };
@@ -36,6 +46,11 @@ export function setConnectConfig(update: Partial<ConnectConfig>): ConnectConfig 
   return next;
 }
 
+const isPrivateIpv4 = (address: string) =>
+  address.startsWith("10.") ||
+  address.startsWith("192.168.") ||
+  /^172\.(1[6-9]|2\d|3[01])\./.test(address);
+
 export function detectLanHints(port = Number(process.env.PORT || 3001)): string[] {
   let interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
   try {
@@ -46,14 +61,8 @@ export function detectLanHints(port = Number(process.env.PORT || 3001)): string[
   const candidates: string[] = [];
   for (const details of Object.values(interfaces)) {
     for (const detail of details ?? []) {
-      if (!detail || detail.internal || detail.family !== "IPv4") continue;
-      if (
-        detail.address.startsWith("10.") ||
-        detail.address.startsWith("192.168.") ||
-        /^172\.(1[6-9]|2\d|3[01])\./.test(detail.address)
-      ) {
-        candidates.push(`http://${detail.address}:${port}`);
-      }
+      if (detail.internal || detail.family !== "IPv4") continue;
+      if (isPrivateIpv4(detail.address)) candidates.push(`http://${detail.address}:${port}`);
     }
   }
   return normalizeLanHints(candidates);

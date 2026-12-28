@@ -12,6 +12,7 @@ import {
   remoteQueueFor,
   remoteQueueStep,
   serializeQueue,
+  stableQueueRef,
 } from "../../frontend/src/utils/queueStorage.ts";
 import { requireFixture } from "../playlists/fixtures.ts";
 
@@ -47,6 +48,18 @@ const restore = (
 const titles = (state: import("../../frontend/src/utils/audioQueue.ts").QueueState) =>
   state.playbackOrder.map((index) => requireFixture(state.queue[index]).title);
 
+test("reloading an old Smart Shuffle queue keeps the songs and Library link", () => {
+  const state = playing(makeTracks(4), {
+    source: { type: "smart-shuffle", id: "mix", href: "/library" },
+  });
+  const restored = restore(state, { owner: "u1", position: 42 });
+  assert.ok(restored);
+  assert.equal(restored.isShuffleEnabled, false);
+  assert.equal(restored.source?.type, "page");
+  assert.equal(restored.source?.href, "/library");
+  assert.deepEqual(titles(restored), titles(state));
+});
+
 test("a reload brings back the same queue, order, and place, paused", () => {
   let state = playing(makeTracks(6), { shuffle: true });
   state = queueReducer(state, { type: "NEXT" });
@@ -75,6 +88,43 @@ test("a reload brings back the same queue, order, and place, paused", () => {
     unshuffled.queue.map((track) => track.title),
     makeTracks(6).map((track) => track.title),
   );
+
+  const richTrack = {
+    id: "preview-1",
+    title: "Preview Song",
+    artist: "Artist",
+    album: "Album",
+    src: "https://cdn.example/preview.mp3",
+    isPreview: true,
+    quality: {
+      format: "FLAC",
+      bitrate: 960,
+      sampleRate: 44100,
+      bitsPerSample: 16,
+      audioFormat: "FLAC",
+      quality: { name: "FLAC" },
+    },
+    download: {
+      artistName: "Artist",
+      trackName: "Preview Song",
+      albumName: "Album",
+      artistMbid: "artist-mbid",
+      albumMbid: "album-mbid",
+      releaseMbid: "release-mbid",
+      trackMbid: "track-mbid",
+      releaseYear: "2024",
+      durationMs: 210_000,
+      trackNumber: 3,
+      discNumber: 1,
+      reason: null,
+      libraryTrackId: null,
+      libraryAlbumId: null,
+      artistAliases: [],
+    },
+  };
+  const restoredRich = restore(playing([richTrack]), { owner: "u1" });
+  assert.deepEqual(restoredRich?.queue[0]?.quality, richTrack.quality);
+  assert.deepEqual(restoredRich?.queue[0]?.download, richTrack.download);
 });
 
 test("the session token never reaches storage and the current one is used after a reload", () => {
@@ -198,8 +248,46 @@ test("another device's newer queue loads into an empty player and is offered ove
   );
 });
 
+test("a saved queue names library songs and playlist jobs for one restore request", () => {
+  assert.deepEqual(stableQueueRef({ src: "/api/library/stream/1/11", trackMbid: " MBID-A " }), {
+    songId: "song:recording:mbid-a",
+    albumId: 1,
+    trackId: 11,
+  });
+  assert.deepEqual(
+    stableQueueRef({
+      src: "/api/library/stream/1/11",
+      download: { trackMbid: "mbid-from-download" },
+    }),
+    { songId: "song:recording:mbid-from-download", albumId: 1, trackId: 11 },
+  );
+  assert.deepEqual(stableQueueRef({ src: "/api/playlists/stream/job%201", trackMbid: "mbid-a" }), {
+    jobId: "job 1",
+    songId: "song:recording:mbid-a",
+  });
+  assert.equal(
+    stableQueueRef({ src: "/api/library/stream/1/11", trackMbid: "mbid-a", isPreview: true }),
+    null,
+  );
+  assert.deepEqual(stableQueueRef({ src: "/api/library/stream/1/11" }), {
+    trackId: 11,
+    albumId: 1,
+  });
+  assert.equal(stableQueueRef({ src: "/api/library/file-stream/1/11" }), null);
+  assert.equal(
+    stableQueueRef({ src: "https://cdn.example/preview.mp3", trackMbid: "mbid-a" }),
+    null,
+  );
+});
+
 test("devices drop the tag that tells two Aurral players apart", () => {
   assert.equal(deviceName("Aurral web 80bf448e"), "Aurral web");
   assert.equal(deviceName("Aurral Pocket on iPhone 1a2b"), "Aurral Pocket on iPhone");
   assert.equal(deviceName("Feishin"), "Feishin");
+});
+
+test("smart repeat survives a queue restore", () => {
+  const state = playing(makeTracks(2));
+  const restored = restore({ ...state, repeatMode: "smart" }, { owner: "u1", position: 31 });
+  assert.equal(restored?.repeatMode, "smart");
 });

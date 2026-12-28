@@ -1,9 +1,9 @@
 import * as v from "valibot";
+import { DISCOVERY_FEEDBACK_LIMIT } from "../../../lib/discoveryFeedback.ts";
 import { dbOps } from "../../db/helpers/index.ts";
 import { normalizeTextList } from "./helpers.ts";
 import {
   buildArtistMatchKeySet,
-  isSameArtist,
   matchesArtistKeys,
   type ArtistMatchFields,
 } from "../../../lib/artistMatch.ts";
@@ -98,42 +98,59 @@ export type DiscoveryFeedbackInput = {
   seedContext?: string[] | null;
 };
 
+const trimOrNull = (value: unknown) => String(value || "").trim() || null;
+
+const createNormalizedFeedbackEntry = (
+  entry: Partial<DiscoveryFeedbackInput>,
+  action: string,
+  artistId: string | null,
+  artistName: string | null,
+) => ({
+  id: trimOrNull(entry.id) || `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+  artistId,
+  artistName,
+  action,
+  sourceContext: trimOrNull(entry.sourceContext),
+  tagContext: normalizeTextList(entry.tagContext).slice(0, 8),
+  seedContext: normalizeTextList(entry.seedContext).slice(0, 8),
+  createdAt: new Date().toISOString(),
+  expiresAt: null,
+});
+
+const saveFeedback = (
+  userId: DiscoveryFeedbackUserId,
+  action: string,
+  entries: DiscoveryFeedbackEntry[],
+) => {
+  const keys = buildArtistMatchKeySet(
+    entries.map(({ artistId, artistName }) => ({ id: artistId, name: artistName })),
+  );
+  const existing = getDiscoveryFeedback(userId).filter(
+    (item) =>
+      item.action !== action ||
+      !matchesArtistKeys({ id: item.artistId, name: item.artistName }, keys),
+  );
+  dbOps.setJSONSetting(
+    getDiscoveryFeedbackKey(userId),
+    [...entries, ...existing].slice(0, DISCOVERY_FEEDBACK_LIMIT),
+  );
+};
+
 export const addDiscoveryFeedback = (
   userId: DiscoveryFeedbackUserId = "global",
   entry: Partial<DiscoveryFeedbackInput> = {},
 ) => {
   const action = normalizeFeedbackAction(entry.action);
   if (!action) throw new Error("Invalid discovery feedback action");
-  const artistId = String(entry.artistId || "").trim() || null;
-  const artistName = String(entry.artistName || "").trim() || null;
+  const artistId = trimOrNull(entry.artistId);
+  const artistName = trimOrNull(entry.artistName);
   if (!artistId && !artistName) {
     throw new Error("artistId or artistName is required");
   }
 
-  const existing = getDiscoveryFeedback(userId);
-  const now = new Date();
-  const normalizedEntry = {
-    id: String(entry.id || "").trim() || `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
-    artistId,
-    artistName,
-    action,
-    sourceContext: String(entry.sourceContext || "").trim() || null,
-    tagContext: normalizeTextList(entry.tagContext).slice(0, 8),
-    seedContext: normalizeTextList(entry.seedContext).slice(0, 8),
-    createdAt: now.toISOString(),
-    expiresAt: null,
-  };
-  const deduped = existing.filter(
-    (item) =>
-      item.action !== action ||
-      !isSameArtist(
-        { id: artistId, name: artistName },
-        { id: item.artistId, name: item.artistName },
-      ),
-  );
-  deduped.unshift(normalizedEntry);
-  dbOps.setJSONSetting(getDiscoveryFeedbackKey(userId), deduped.slice(0, 200));
-  return normalizedEntry;
+  const feedback = createNormalizedFeedbackEntry(entry, action, artistId, artistName);
+  saveFeedback(userId, action, [feedback]);
+  return feedback;
 };
 
 export const removeDiscoveryFeedback = (
@@ -167,7 +184,7 @@ export const restoreDiscoveryFeedback = (
     const index = next.findIndex((existing) => feedbackTime(existing) <= feedbackTime(entry));
     next.splice(index < 0 ? next.length : index, 0, entry);
   }
-  dbOps.setJSONSetting(getDiscoveryFeedbackKey(userId), next.slice(0, 200));
+  dbOps.setJSONSetting(getDiscoveryFeedbackKey(userId), next.slice(0, DISCOVERY_FEEDBACK_LIMIT));
   return getDiscoveryFeedback(userId);
 };
 

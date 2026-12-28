@@ -1,0 +1,369 @@
+import { useHiddenPlaylistTracks } from "../contexts/PlaylistBulkActions";
+import { playableAlbumTracks } from "../pages/library/albumPlayback";
+import { mapPreviewTracks } from "../pages/deezerPreviewTracks";
+import { resolveAuthenticatedApiAssetUrl } from "../utils/api/core";
+import { playlistQueue, withSyncedPreviews } from "../utils/trackAvailability";
+import { playlistJobsQueryOptions } from "../utils/playlistQueryOptions";
+import { usePluginActions } from "./usePluginActions";
+import { useCatalogCollection, type PlayableCollection } from "./useCatalogCollection";
+import { useEffect, useId, useSyncExternalStore } from "react";
+import { useAudioQueue } from "../contexts/audioQueueContext";
+import { useLounge } from "../contexts/LoungeContext";
+import { useToast } from "../contexts/ToastContext";
+import { getArtistPreview, releaseTracksQueryOptions } from "../utils/api/endpoints/artists";
+import { parseResponse } from "hono/client";
+import { libraryArtistsClient } from "../utils/api/clients/libraryArtists";
+import {
+  normalizePreviewTrack,
+  playlistPlaybackSource,
+  type PlaylistOrigin,
+  type QueueSource,
+  normalizeStreamQueueTrack,
+  normalizePlaylistQueueTrack,
+} from "../utils/audioQueue";
+import type { CatalogFavorite } from "./useCatalogFavorites";
+import { queryClient } from "../queryClient";
+import { browsePlaylistQueryOptions } from "../queryOptions";
+import { useAuth } from "../contexts/AuthContext";
+import { catalogIdentity } from "../../../lib/catalogFavorite.ts";
+import { albumPath } from "../../../lib/albumPath.ts";
+import { UUID_REGEX } from "../../../lib/uuid.ts";
+import { flowPath } from "../navigation/playlistPaths";
+
+const previewId = (item: CatalogFavorite) =>
+  item.kind === "artist" ? item.id : "preview:" + catalogIdentity(item);
+
+type SampleItem = Exclude<CatalogFavorite, { kind: "playlist" }>;
+type BrowseItem = Extract<CatalogFavorite, { kind: "playlist" }> & { fullTrackCount?: number };
+
+function previewSource(item: SampleItem): QueueSource {
+  if (item.kind === "artist") {
+    return {
+      type: "artist-all",
+      id: item.id,
+      label: item.name,
+      href: `/artist/${encodeURIComponent(item.id)}`,
+    };
+  }
+  return {
+    type: "album",
+    id: item.id,
+    label: item.name,
+    href: albumPath(item.id),
+  };
+}
+
+async function loadPreview(item: SampleItem, signal: AbortSignal) {
+  const id = previewId(item);
+  if (item.kind === "artist") {
+    const { tracks } = await getArtistPreview(item.id, item.name, { signal });
+    const track = tracks.find((t) => t.preview_url) ?? tracks.find((t) => t.title);
+    return track && normalizePreviewTrack(track, item.name, { artistMbid: item.id });
+  }
+  const tracks = await queryClient.fetchQuery(releaseTracksQueryOptions(item.id));
+  const track = tracks.find((t) => t.preview_url);
+  return (
+    track &&
+    normalizePreviewTrack(
+      { id, title: track.title || track.trackName, preview_url: track.preview_url },
+      item.artistName,
+      {
+        artistMbid: item.artistId,
+        albumMbid: item.id,
+        album: item.name,
+        trackMbid: track.mbid,
+        durationMs: track.length,
+      },
+    )
+  );
+}
+
+async function loadBrowsePlayback(item: BrowseItem, userId: number | undefined) {
+  const playlist = await queryClient.fetchQuery(
+    browsePlaylistQueryOptions(userId, item.provider, item.id),
+  );
+  return playlistQueue(mapPreviewTracks(playlist.tracks, item.id)).map((track) =>
+    normalizePlaylistQueueTrack(track),
+  );
+}
+
+type PlayableItem =
+  | SampleItem
+  | BrowseItem
+  | {
+      kind: "library-artist";
+      id: string;
+      name: string;
+      href?: string;
+      load?: PlayableCollection["load"];
+    }
+  | {
+      kind: "library-album";
+      id: number;
+      name: string;
+      mbid?: string | null;
+      load?: PlayableCollection["load"];
+    }
+  | {
+      kind: "library-playlist";
+      id: string;
+      name: string;
+      recordHistory?: boolean;
+      catalog?: PlaylistOrigin | null;
+      flow?: boolean;
+      imported?: boolean;
+      previewOnly?: boolean;
+    }
+  | { kind: "chart"; id: string; name: string; resolve: () => Promise<SampleItem | null> };
+
+async function loadPlaylist(
+  item: Extract<PlayableItem, { kind: "library-playlist" }>,
+  removed?: ReadonlySet<string>,
+) {
+  const tracks = await queryClient.fetchQuery(playlistJobsQueryOptions(item.id));
+  const playable = item.imported
+    ? withSyncedPreviews(tracks, resolveAuthenticatedApiAssetUrl)
+    : tracks;
+  return playlistQueue(playable)
+    .filter((track) => !removed?.has(track.id))
+    .map((track) => normalizePlaylistQueueTrack(track, { recordHistory: item.recordHistory }));
+}
+
+function libraryArtistHref(item: Extract<PlayableItem, { kind: "library-artist" }>) {
+  if (item.href) return item.href;
+  return UUID_REGEX.test(item.id)
+    ? `/artist/${encodeURIComponent(item.id)}`
+    : `/library/artist/${encodeURIComponent(item.id)}`;
+}
+
+function collectionFor(
+  item: PlayableItem,
+  userId: number | undefined,
+  hidden: ReturnType<typeof useHiddenPlaylistTracks>,
+): PlayableCollection | null {
+  const { name: label } = item;
+  switch (item.kind) {
+    case "library-artist":
+      return {
+        source: {
+          type: "library-artist",
+          id: item.id,
+          label,
+          href: libraryArtistHref(item),
+        },
+        load:
+          item.load ??
+          (async (signal) => {
+            const { tracks } = await parseResponse(
+              libraryArtistsClient.artists[":mbid"].queue.$get(
+                { param: { mbid: item.id } },
+                { init: { signal } },
+              ),
+            );
+            return tracks.map(normalizeStreamQueueTrack);
+          }),
+      };
+    case "library-album":
+      return {
+        source: { type: "album", id: item.id, label, href: albumPath(item.mbid || item.id) },
+        load: item.load ?? (() => playableAlbumTracks(item.id, item.mbid)),
+      };
+    case "library-playlist":
+      return {
+        source: item.flow
+          ? { type: "flow", id: item.id, label, href: flowPath(item.id) }
+          : playlistPlaybackSource(item, item.catalog),
+        load: () => loadPlaylist(item, hidden.get(item.id)),
+      };
+    case "playlist":
+      return {
+        source: playlistPlaybackSource(item),
+        load: () => loadBrowsePlayback(item, userId),
+      };
+    case "album":
+    case "artist":
+    case "chart":
+      return null;
+  }
+}
+
+function playbackTarget(
+  item: PlayableItem,
+  userId: number | undefined,
+  hidden: ReturnType<typeof useHiddenPlaylistTracks>,
+) {
+  const collection = collectionFor(item, userId, hidden);
+  if (collection)
+    return {
+      collection,
+      sample: null,
+      id: collection.source.type + ":" + collection.source.id,
+      previewOnly:
+        item.kind === "playlist"
+          ? item.fullTrackCount === 0
+          : item.kind === "library-playlist" && item.previewOnly,
+    };
+  const sample = item.kind === "artist" || item.kind === "album" ? item : null;
+  return {
+    collection: null,
+    sample,
+    id: sample ? previewId(sample) : String(item.id),
+    previewOnly: true,
+  };
+}
+
+function canQueue(item: PlayableItem) {
+  if (item.kind === "playlist") return item.provider === "mix" || Boolean(item.fullTrackCount);
+  return item.kind !== "library-playlist" || !item.previewOnly;
+}
+
+function collectionPlugins(item: PlayableItem, plugins: ReturnType<typeof usePluginActions>) {
+  if (item.kind === "library-artist") return plugins("artist", { artistId: item.id });
+  if (item.kind === "library-album") return plugins("album", { albumId: item.id });
+  return [];
+}
+
+type PlaybackStart = { startTrackId?: number | string; shuffle?: boolean };
+
+type PlaybackRequest = { id: string; owner: string; controller: AbortController };
+let activeRequest: PlaybackRequest | null = null;
+const listeners = new Set<() => void>();
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function setRequest(request: PlaybackRequest | null) {
+  activeRequest = request;
+  for (const listener of listeners) listener();
+}
+
+export function useCatalogPlayback() {
+  const { user } = useAuth();
+  const { lounge } = useLounge();
+  const hidden = useHiddenPlaylistTracks();
+  const collectionItems = useCatalogCollection();
+  const plugins = usePluginActions();
+  const {
+    currentTrack,
+    matchesSource,
+    isPlaying,
+    isLoading,
+    playQueue,
+    playTrack,
+    togglePlayPause,
+  } = useAudioQueue();
+  const { showInfo, showError } = useToast();
+  const owner = useId();
+  const pendingId = useSyncExternalStore(subscribe, () => activeRequest?.id);
+  const canPreview = !lounge;
+  useEffect(
+    () => () => {
+      if (activeRequest?.owner !== owner) return;
+      activeRequest.controller.abort();
+      setRequest(null);
+    },
+    [owner, currentTrack?.entryId, canPreview],
+  );
+
+  function isCurrent(
+    item: PlayableItem,
+    collection: PlayableCollection | null,
+    sample: SampleItem | null,
+  ) {
+    if (collection) {
+      return (
+        matchesSource(collection.source) ||
+        Boolean(
+          item.kind === "library-album" &&
+          item.mbid &&
+          matchesSource({ type: "album", id: item.mbid }),
+        )
+      );
+    }
+    return sample ? matchesSource(previewSource(sample)) : false;
+  }
+
+  return function playbackFor(item: PlayableItem) {
+    const { name } = item;
+    const { collection, sample, id, previewOnly } = playbackTarget(item, user?.id, hidden);
+    if (!collection && !canPreview) return null;
+    const current = isCurrent(item, collection, sample);
+    const playing = Boolean(current && (isPlaying || isLoading));
+    const loading = pendingId === id;
+    const items = collection && canQueue(item) ? collectionItems(collection) : [];
+
+    async function start(signal: AbortSignal, options: PlaybackStart) {
+      if (collection) {
+        const tracks = await collection.load(signal);
+        signal.throwIfAborted();
+        if (!tracks.length) {
+          showInfo(`No playable tracks for ${name}`);
+          return;
+        }
+        if (
+          options.startTrackId != null &&
+          !tracks.some((track) => String(track.id) === String(options.startTrackId))
+        ) {
+          showInfo("This track is no longer available.");
+          return;
+        }
+        playQueue(tracks, { source: collection.source, ...options });
+      } else {
+        const resolved = item.kind === "chart" ? await item.resolve() : sample;
+        signal.throwIfAborted();
+        if (!resolved) return;
+        const track = await loadPreview(resolved, signal);
+        signal.throwIfAborted();
+        if (track) playTrack(track, { source: previewSource(resolved) });
+        else showInfo(`No preview found for ${name}`);
+      }
+    }
+
+    function toggle() {
+      if (activeRequest?.id === id) return;
+      if (!current) return request();
+      activeRequest?.controller.abort();
+      setRequest(null);
+      togglePlayPause();
+    }
+
+    async function request(options: PlaybackStart = {}) {
+      activeRequest?.controller.abort();
+      const controller = new AbortController();
+      setRequest({ id, owner, controller });
+      const { signal } = controller;
+      try {
+        await start(signal, options);
+      } catch {
+        if (!signal.aborted) showError(`Couldn’t play ${name}. Try again.`);
+      } finally {
+        if (activeRequest?.controller === controller) setRequest(null);
+      }
+    }
+
+    return {
+      playing,
+      loading,
+      toggle,
+      shuffle: () => request({ shuffle: true }),
+      track: (trackId: number | string) => {
+        const active = current && String(currentTrack?.libraryTrackId) === String(trackId);
+        return {
+          active,
+          playing: active && playing,
+          loading: active && isLoading,
+          onPlay: () => (active ? toggle() : request({ startTrackId: trackId })),
+        };
+      },
+      previewOnly,
+      items,
+      pluginItems: collectionPlugins(item, plugins),
+    };
+  };
+}
+
+export type CatalogPlayback = ReturnType<typeof useCatalogPlayback>;

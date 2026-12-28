@@ -3,7 +3,7 @@
     "target": "es2024",
     "module": "preserve",
     "moduleResolution": "bundler",
-    "lib": ["es2024", "dom", "dom.iterable"],
+    "lib": ["es2024", "es2025.promise", "dom", "dom.iterable"],
     "types": ["node"],
     "jsx": "react-jsx",
     "noEmit": true,
@@ -29,6 +29,8 @@
     "hub",
     "hosted",
     "relay",
+    "desktop/src",
+    "desktop/scripts",
     "*.config.ts"
   ],
   "exclude": ["**/node_modules", "**/dist", "backend/data*"]

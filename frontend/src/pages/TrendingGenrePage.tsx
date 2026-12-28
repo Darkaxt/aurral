@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { useQuery } from "@tanstack/react-query";
-import ArtworkImage from "../components/ArtworkImage";
+import { ReleaseCoverImage } from "../components/ReleaseCoverImage";
 import {
   CollectionHeader,
   CollectionPage,
@@ -22,12 +22,12 @@ import {
   PlaylistTracksPanel,
   usePlaylistTrackPlayback,
 } from "./playlists/components/playlistTrackComponents.tsx";
-import { formatTrackTotal } from "./playlists/playlistPageUtils";
+import { PlaylistTrackCount } from "./playlists/components/PlaylistTrackCount";
 import { useTrackSaveActions } from "../hooks/useTrackSaveActions";
 import "./TrendingPage.css";
 
 export default function TrendingGenrePage() {
-  const genreId = useParams().genreId!;
+  const genreId = useParams().genreId ?? "";
   const navigate = useNavigate();
   const { data: chart, error, isPending, refetch } = useQuery(trendingGenreQueryOptions(genreId));
   const title = chart ? `Top ${chart.name}` : "Genre chart";
@@ -38,7 +38,7 @@ export default function TrendingGenrePage() {
     [chart?.items, genreId],
   );
   const playbackSource = useMemo(
-    () => ({ type: "trending-genre", id: genreId, label: title, recordHistory: false }),
+    () => ({ type: "trending-genre", id: genreId, label: title, recordHistory: true }),
     [genreId, title],
   );
   const playback = usePlaylistTrackPlayback({ tracks, playbackSource });
@@ -114,24 +114,34 @@ export default function TrendingGenrePage() {
         cover={
           <div className="trending-genre-card__cover">
             {covers.map((cover) => (
-              <ArtworkImage key={cover} src={cover} alt="" loading="eager" />
+              <ReleaseCoverImage
+                placeholder={<span />}
+                key={cover}
+                src={cover}
+                alt=""
+                loading="eager"
+              />
             ))}
           </div>
         }
         title={title}
-        meta={formatTrackTotal(tracks.length)}
+        meta={<PlaylistTrackCount counts={playback.counts} />}
         actions={
           <CollectionPlayButtons
-            label={`${title} previews`}
+            label={title}
+            previewOnly={playback.previewOnly}
+            preview={playback.preview}
             disabled={playback.disabled}
             isPlaying={playback.isListPlaying}
             isShuffleEnabled={playback.isShuffleEnabled}
+            firstTrack={playback.firstTrack}
             onPlay={playback.handlePlayAll}
             onShuffle={playback.handleShufflePlay}
           />
         }
       />
       <PlaylistTracksPanel
+        key={genreId}
         label={`${title} tracks`}
         tracks={tracks}
         loading={false}

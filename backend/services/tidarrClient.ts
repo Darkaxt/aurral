@@ -1,60 +1,8 @@
 import * as v from "valibot";
-import { XMLParser } from "fast-xml-parser";
+import type { XMLParser } from "fast-xml-parser";
 import { http } from "../../lib/http.ts";
 import { SabnzbdClient } from "./sabnzbdClient.ts";
 import { readMany, readOne } from "./integrationData.ts";
-
-export const tidarrSettings = Object.freeze({
-  key: "tidarr",
-  label: "Tidarr",
-  subtitle: "Tidal",
-  enabledDefault: false,
-  testRequiresEnabled: true,
-  fields: Object.freeze([
-    Object.freeze({ key: "enabled", label: "Enable Tidarr", type: "toggle" }),
-    Object.freeze({
-      key: "url",
-      label: "Server URL",
-      type: "url",
-      required: true,
-      section: "Connection",
-      placeholder: "http://localhost:8484",
-    }),
-    Object.freeze({
-      key: "apiKey",
-      label: "API key",
-      type: "password",
-      required: true,
-      secret: true,
-      section: "Connection",
-    }),
-    Object.freeze({
-      key: "priority",
-      label: "Track priority",
-      type: "number",
-      min: 1,
-      max: 1000,
-      advanced: true,
-    }),
-    Object.freeze({
-      key: "albumPriority",
-      label: "Album priority",
-      type: "number",
-      min: 1,
-      max: 1000,
-      advanced: true,
-      hint: "Empty uses track priority.",
-    }),
-  ]),
-  defaults: Object.freeze({
-    enabled: false,
-    url: "",
-    apiKey: "",
-    priority: 20,
-  }),
-  validation: Object.freeze({ required: ["url", "apiKey"], url: ["url"] }),
-  testConnection: true,
-});
 
 const RELEASE_GUID = /^(\d+)-(hires_lossless|lossless|high|low)$/;
 const SEARCH_PATH = "/api/lidarr";
@@ -68,13 +16,18 @@ export function releaseIdentity(guid: string | null | undefined) {
   return tidalAlbum ? `tidarr:${tidalAlbum}` : id;
 }
 
-const feedParser = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: "",
-  parseTagValue: false,
-  parseAttributeValue: false,
-  isArray: (name) => name === "item" || name === "newznab:attr",
-});
+let feedParserReady: Promise<XMLParser> | undefined;
+const getFeedParser = () =>
+  (feedParserReady ??= import("fast-xml-parser").then(
+    ({ XMLParser: Parser }) =>
+      new Parser({
+        ignoreAttributes: false,
+        attributeNamePrefix: "",
+        parseTagValue: false,
+        parseAttributeValue: false,
+        isArray: (name) => name === "item" || name === "newznab:attr",
+      }),
+  ));
 
 const feedSchema = v.looseObject({
   rss: v.looseObject({
@@ -114,6 +67,7 @@ export class TidarrClient extends SabnzbdClient {
     const { url } = this._getSettings();
     const response = await this._get(SEARCH_PATH, { t: "search", q: query });
     const source = { service: "Tidarr", endpoint: SEARCH_PATH };
+    const feedParser = await getFeedParser();
     const feed = readOne(feedSchema, feedParser.parse(String(response.data ?? "")), source);
     return readMany(itemSchema, feed.rss.channel.item, source).flatMap((item) => {
       const guid = item.guid.trim();

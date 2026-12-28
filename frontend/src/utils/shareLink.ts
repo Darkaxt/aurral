@@ -1,4 +1,6 @@
+import type { ReleaseGroupTrack } from "./api/endpoints/artists.ts";
 import type { ShareManifest } from "../../../lib/shareManifest.ts";
+import { getClipboard } from "./browserCapabilities.ts";
 
 const PENDING_SHARE_KEY = "aurral:pending-share-import";
 
@@ -30,6 +32,28 @@ export function consumeShareImport() {
 
 export type ShareKind = ShareManifest["kind"];
 export type ShareItem = { kind: ShareKind } & Record<string, unknown>;
+
+export function albumShareItem(
+  album: Pick<ShareManifest, "title" | "artistName" | "artistMbid" | "albumMbid">,
+  tracks: ReleaseGroupTrack[],
+) {
+  return {
+    ...album,
+    kind: "album" as const,
+    tracks: tracks.map((track) => ({
+      title: track.title || track.trackName,
+      artistName: album.artistName,
+      albumTitle: album.title,
+      artistMbid: album.artistMbid,
+      albumMbid: album.albumMbid,
+      trackMbid: track.mbid,
+      releaseMbid: track.releaseMbid,
+      durationMs: track.length,
+      trackNumber: track.trackNumber,
+      discNumber: track.discNumber,
+    })),
+  };
+}
 
 const copyWithSelection = (text: string) => {
   if (typeof document === "undefined" || typeof document.execCommand !== "function") return false;
@@ -64,9 +88,10 @@ export async function shareLink(url: string, title: string) {
 }
 
 export async function copyText(text: string) {
-  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+  const clipboard = getClipboard();
+  if (clipboard && typeof clipboard.writeText === "function") {
     try {
-      await navigator.clipboard.writeText(text);
+      await clipboard.writeText(text);
       return true;
     } catch {}
   }

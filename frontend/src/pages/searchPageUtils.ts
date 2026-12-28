@@ -25,6 +25,7 @@ export const UNIFIED_FILTER_OPTIONS = [
   { value: "singles", label: "Singles and EPs" },
   { value: "artists", label: "Artists" },
   { value: "playlists", label: "Playlists" },
+  { value: "labels", label: "Labels" },
 ] as const;
 
 export type UnifiedFilter = (typeof UNIFIED_FILTER_OPTIONS)[number]["value"];
@@ -65,6 +66,7 @@ export function getSearchAlbumState(
 
 interface SearchAlbum {
   id?: string | number | null;
+  libraryId?: string | number | null;
   primaryType?: string | null;
   secondaryTypes?: string[] | null;
 }
@@ -75,7 +77,7 @@ interface SearchArtist {
   foreignArtistId?: string | null;
 }
 
-export function isAlbumCompilation(album: SearchAlbum | null | undefined) {
+function isAlbumCompilation(album: SearchAlbum | null | undefined) {
   return (
     album?.primaryType === "Compilation" || (album?.secondaryTypes || []).includes("Compilation")
   );
@@ -104,11 +106,18 @@ export function dedupeArtists<T extends SearchArtist>(artists: T[]): T[] {
   });
 }
 
+function albumDedupeKey(album: SearchAlbum) {
+  if (album.id) return `id:${album.id}`;
+  if (album.libraryId) return `library:${album.libraryId}`;
+  return null;
+}
+
 export function dedupeAlbums<T extends SearchAlbum>(albums: T[]): T[] {
-  const seen = new Set();
+  const seen = new Set<string>();
   return albums.filter((album) => {
-    if (!album?.id || seen.has(album.id)) return false;
-    seen.add(album.id);
+    const key = albumDedupeKey(album);
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
     return true;
   });
 }

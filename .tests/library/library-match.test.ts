@@ -1,3 +1,4 @@
+import "../helpers/unpacedMetadata.ts";
 import { signedInAs } from "../helpers/honoApp.ts";
 import { stubMissingMusicbrainz } from "../helpers/stubFetch.ts";
 import { testUser } from "../helpers/userFixtures.ts";
@@ -59,6 +60,36 @@ const REMATCHED_MBID = "55555555-5555-4555-8555-555555555559";
 const ADDED_GROUP = "66666666-6666-4666-8666-666666666665";
 const REMATCHED_GROUP = "66666666-6666-4666-8666-666666666666";
 
+const EDITION_GROUP = "66666666-6666-4666-8666-666666666668";
+const REPEAT_GROUP = "66666666-6666-4666-8666-666666666669";
+const RACE_GROUP = "66666666-6666-4666-8666-66666666666a";
+const OLD_EDITION = "77777777-7777-4777-8777-777777777772";
+const NEW_EDITION = "77777777-7777-4777-8777-777777777773";
+const REPEAT_OLD_EDITION = "77777777-7777-4777-8777-777777777774";
+const REPEAT_EDITION = "77777777-7777-4777-8777-777777777775";
+const RACE_OLD_EDITION = "77777777-7777-4777-8777-777777777776";
+const RACE_NEW_EDITION = "77777777-7777-4777-8777-777777777777";
+const KEPT_RECORDING = "88888888-8888-4888-8888-888888888883";
+const DROPPED_RECORDING = "88888888-8888-4888-8888-888888888884";
+const ADDED_RECORDING = "88888888-8888-4888-8888-888888888885";
+const NEW_RELEASE_TRACK = "99999999-9999-4999-8999-999999999991";
+const REPEAT_TRACK_1 = "99999999-9999-4999-8999-999999999992";
+const REPEAT_TRACK_2 = "99999999-9999-4999-8999-999999999993";
+
+const editionRelease = (id: string, tracks: (string | number)[][], extra: object = {}) => ({
+  id,
+  status: "Official",
+  tracks: tracks.map(([recordingId, title, trackId, mediumNumber, trackPosition], index) => ({
+    id: typeof trackId === "string" ? trackId : `${id}-${index + 1}`,
+    recordingId: String(recordingId),
+    title: String(title),
+    artistId: KNOWN_MBID,
+    durationMs: 200,
+    trackPosition: typeof trackPosition === "number" ? trackPosition : index + 1,
+    mediumNumber: typeof mediumNumber === "number" ? mediumNumber : 1,
+  })),
+  ...extra,
+});
 let providerAvailable = true;
 let server: { url: string; close: () => Promise<void> };
 let musicRoot: string;
@@ -110,6 +141,70 @@ beforeAll(async () => {
               mediumNumber: 1,
             })),
           },
+        ],
+      },
+      [EDITION_GROUP]: {
+        id: EDITION_GROUP,
+        title: "Edition Album",
+        artistId: KNOWN_MBID,
+        artists: [{ id: KNOWN_MBID, name: "Known Artist" }],
+        releases: [
+          editionRelease(OLD_EDITION, [
+            [KEPT_RECORDING, "Kept Song"],
+            [DROPPED_RECORDING, "Dropped Song"],
+          ]),
+          editionRelease(
+            NEW_EDITION,
+            [
+              [KEPT_RECORDING, "Kept Song", NEW_RELEASE_TRACK],
+              [ADDED_RECORDING, "Added Song"],
+            ],
+            {
+              country: ["JP"],
+              releaseDate: "2020-05-01",
+              media: [{ format: "CD", position: 1 }],
+            },
+          ),
+        ],
+      },
+      [REPEAT_GROUP]: {
+        id: REPEAT_GROUP,
+        title: "Repeat Album",
+        artistId: KNOWN_MBID,
+        artists: [{ id: KNOWN_MBID, name: "Known Artist" }],
+        releases: [
+          editionRelease(REPEAT_OLD_EDITION, [[KEPT_RECORDING, "Kept Song"]]),
+          editionRelease(
+            REPEAT_EDITION,
+            [
+              [KEPT_RECORDING, "Kept Song", REPEAT_TRACK_1, 1, 1],
+              [KEPT_RECORDING, "Kept Song (Bonus)", REPEAT_TRACK_2, 2, 1],
+            ],
+            {
+              country: ["GB"],
+              releaseDate: "2021-06-01",
+              media: [
+                { format: "CD", position: 1 },
+                { format: "CD", position: 2 },
+              ],
+            },
+          ),
+        ],
+      },
+      [RACE_GROUP]: {
+        id: RACE_GROUP,
+        title: "Race Album",
+        artistId: KNOWN_MBID,
+        artists: [{ id: KNOWN_MBID, name: "Known Artist" }],
+        releases: [
+          editionRelease(RACE_OLD_EDITION, [
+            [KEPT_RECORDING, "Kept Song"],
+            [DROPPED_RECORDING, "Dropped Song"],
+          ]),
+          editionRelease(RACE_NEW_EDITION, [
+            [KEPT_RECORDING, "Kept Song", NEW_RELEASE_TRACK],
+            [ADDED_RECORDING, "Added Song"],
+          ]),
         ],
       },
     };
@@ -290,7 +385,7 @@ test("linking to an MBID already in the library merges the albums into that arti
     db
       .prepare<unknown[], { artist_id: number }>(
         "SELECT artist_id FROM library_albums WHERE id = ?",
-      )!
+      )
       .get(duplicate.album.id)!.artist_id,
     existing.artist.id,
   );
@@ -318,7 +413,7 @@ test("removing an MBID never merges two artists that share a name", async () => 
     db
       .prepare<unknown[], { artist_id: number }>(
         "SELECT artist_id FROM library_albums WHERE id = ?",
-      )!
+      )
       .get(tagged.album.id)!.artist_id,
     tagged.artist.id,
   );
@@ -326,18 +421,20 @@ test("removing an MBID never merges two artists that share a name", async () => 
 
 test("clearing a wrong automatic match keeps the artist unmatched on later scans", async () => {
   const { artist } = createArtist("Wrongly Matched");
-  await indexService.scanConfiguredLibrary({
+  const matching = await indexService.scanConfiguredLibrary({
     musicRoot,
     includeReadOnly: false,
   });
   assert.equal(artistRow(artist.id).mbid, MATCHED_BY_NAME_MBID);
+  assert.equal(matching.metadataResolved, true);
 
   const response = await updateMbid(artist.id, null);
-  await indexService.scanConfiguredLibrary({
+  const later = await indexService.scanConfiguredLibrary({
     musicRoot,
     includeReadOnly: false,
   });
 
+  assert.equal(later.metadataResolved, false);
   assert.equal(response.status, 200);
   assert.equal(artistRow(artist.id).mbid, null);
 });
@@ -357,13 +454,40 @@ test("MBID edits are rejected without changing the artist when they cannot be ve
 
 test("the Discover lookup points to the library artist", () => {
   const indexed = createArtist("Indexed Only Artist", { mbid: LINKED_MBID });
+  const missingTrack = libraryStore.upsertLibraryTrack({
+    identityKey: "track-missing-file",
+    title: "Missing Track",
+    artistName: "Indexed Only Artist",
+  });
+  libraryStore.linkLibraryAlbumTrack({
+    albumId: indexed.album.id,
+    trackId: missingTrack.id,
+    trackNumber: 2,
+  });
 
   const indexedLookup = getArtistLibraryLookup(LINKED_MBID);
   const missingLookup = getArtistLibraryLookup(MISSING_MBID);
 
   assert.equal(indexedLookup.exists, true);
   assert.equal(indexedLookup.libraryArtistId, String(indexed.artist.id));
+  assert.deepEqual(
+    indexedLookup.ownedTracks.map(({ title, album, streamPath, libraryAlbumId }) => ({
+      title,
+      album,
+      streamPath,
+      libraryAlbumId,
+    })),
+    [
+      {
+        title: "Indexed Only Artist Track",
+        album: "Indexed Only Artist Album",
+        streamPath: `/library/stream/${indexed.album.id}/${indexedLookup.ownedTracks[0]?.libraryTrackId}`,
+        libraryAlbumId: indexed.album.id,
+      },
+    ],
+  );
   assert.equal(missingLookup.libraryArtistId, null);
+  assert.deepEqual(missingLookup.ownedTracks, []);
 });
 
 test("a hand-picked release group keeps an untagged album's files through full rescans, after merging into an album with another title", async () => {
@@ -689,4 +813,232 @@ test("a track match that cannot be applied leaves the file as it was", async () 
 
   assert.deepEqual(statuses, [404, 409, 400, 409]);
   assert.deepEqual(await readFile(filePath), before);
+});
+
+test("choosing another edition retags only Aurral's files of songs on it", async () => {
+  const root = resolveDownloadRoot();
+  const oldTags = (recordingId: string, title: string, track: string) => ({
+    artist: "Known Artist",
+    album: "Edition Album",
+    title,
+    track,
+    MUSICBRAINZ_RELEASEGROUPID: EDITION_GROUP,
+    MUSICBRAINZ_ALBUMID: OLD_EDITION,
+    MUSICBRAINZ_TRACKID: recordingId,
+    RELEASECOUNTRY: "US",
+    LABEL: "Old Label",
+    BARCODE: "0123456789012",
+    CATALOGNUMBER: "OLD-1",
+    DISCSUBTITLE: "Old Bonus Disc",
+  });
+  const folder = path.join(root, "Known Artist", "Edition Album");
+  const kept = await writeFlacFixture(
+    path.join(folder, "01 Kept Song.flac"),
+    oldTags(KEPT_RECORDING, "Kept Song", "1"),
+  );
+  const dropped = await writeFlacFixture(
+    path.join(folder, "02 Dropped Song.flac"),
+    oldTags(DROPPED_RECORDING, "Dropped Song", "2"),
+  );
+  const scan = () =>
+    indexService.scanConfiguredLibrary({ musicRoot: root, includeReadOnly: false });
+  await scan();
+  const file = db.prepare<[string], { album_id: number; track_id: number }>(
+    "SELECT album_id, track_id FROM library_media_files WHERE path = ?",
+  );
+  const { album_id: albumId, track_id: trackId } = file.get(kept)!;
+  const readOnly = await writeFlacFixture(
+    path.join(musicRoot, "01 Kept Song.flac"),
+    oldTags(KEPT_RECORDING, "Kept Song", "1"),
+  );
+  libraryStore.upsertLibraryMediaFile({
+    trackId,
+    albumId,
+    source: "readonly",
+    path: readOnly,
+    available: true,
+  });
+  const before = await Promise.all([dropped, readOnly].map((entry) => readFile(entry)));
+  const identityKey = db
+    .prepare("SELECT identity_key FROM library_tracks WHERE id = ?")
+    .pluck()
+    .get(trackId);
+  db.prepare(
+    "INSERT OR IGNORE INTO users (id, username, password_hash) VALUES (1, 'fan', 'x')",
+  ).run();
+  db.prepare(
+    "INSERT INTO subsonic_stars (user_id, entity_kind, entity_key, created_at) VALUES (1, 'song', ?, 1)",
+  ).run(identityKey);
+
+  const response = await app.request(`/library/albums/${albumId}/edition`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ releaseMbid: NEW_EDITION }),
+  });
+
+  const body: unknown = await response.json();
+  assert.deepEqual(body, {
+    success: true,
+    releaseMbid: NEW_EDITION,
+    retag: { updated: 1, unchanged: ["Dropped Song", "Kept Song"], failed: [] },
+  });
+  const { common } = await parseFile(kept);
+  assert.deepEqual(
+    [
+      common.mbReleaseId,
+      common.mbReleaseTrackId,
+      common.trackTotal,
+      common.releaseCountry,
+      common.media,
+      common.date,
+      common.labels,
+      common.barcode,
+      common.catalogNumber,
+      common.discSubtitle,
+    ],
+    [
+      NEW_EDITION,
+      NEW_RELEASE_TRACK,
+      2,
+      "JP",
+      "CD",
+      "2020-05-01",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ],
+  );
+  assert.deepEqual(await Promise.all([dropped, readOnly].map((entry) => readFile(entry))), before);
+  const state = () => [
+    file.get(kept),
+    db
+      .prepare(
+        "SELECT entity_key FROM subsonic_stars WHERE entity_kind = 'song' AND entity_key = ?",
+      )
+      .pluck()
+      .get(identityKey),
+    db
+      .prepare(
+        "SELECT json_extract(metadata_json, '$.requestedRelease') FROM library_albums WHERE id = ?",
+      )
+      .pluck()
+      .get(albumId),
+    db
+      .prepare(
+        `SELECT track.title FROM library_album_tracks AS link
+         JOIN library_tracks AS track ON track.id = link.track_id
+         WHERE link.album_id = ? ORDER BY track.title`,
+      )
+      .pluck()
+      .all(albumId),
+  ];
+  const expected = [
+    { album_id: albumId, track_id: trackId },
+    identityKey,
+    NEW_EDITION,
+    ["Added Song", "Dropped Song", "Kept Song"],
+  ];
+  assert.deepEqual(state(), expected);
+  await scan();
+  assert.deepEqual(state(), expected);
+});
+
+test("choosing an edition that lists a recording twice retags each file once at its own position", async () => {
+  const root = resolveDownloadRoot();
+  const folder = path.join(root, "Known Artist", "Repeat Album");
+  const disc1 = await writeFlacFixture(path.join(folder, "01 Kept Song.flac"), {
+    artist: "Known Artist",
+    album: "Repeat Album",
+    title: "Kept Song",
+    track: "1",
+    disc: "1",
+    MUSICBRAINZ_RELEASEGROUPID: REPEAT_GROUP,
+    MUSICBRAINZ_ALBUMID: REPEAT_OLD_EDITION,
+    MUSICBRAINZ_TRACKID: KEPT_RECORDING,
+  });
+  await indexService.scanConfiguredLibrary({ musicRoot: root, includeReadOnly: false });
+  const { album_id: albumId } = db
+    .prepare<[string], { album_id: number }>(
+      "SELECT album_id FROM library_media_files WHERE path = ?",
+    )
+    .get(disc1)!;
+
+  const response = await app.request(`/library/albums/${albumId}/edition`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ releaseMbid: REPEAT_EDITION }),
+  });
+
+  assert.deepEqual(await response.json(), {
+    success: true,
+    releaseMbid: REPEAT_EDITION,
+    retag: { updated: 1, unchanged: [], failed: [] },
+  });
+  const { common } = await parseFile(disc1);
+  assert.deepEqual(
+    [
+      common.mbReleaseId,
+      common.mbReleaseTrackId,
+      common.title,
+      common.discNumber,
+      common.trackNumber,
+    ],
+    [REPEAT_EDITION, REPEAT_TRACK_1, "Kept Song", 1, 1],
+  );
+});
+
+test("concurrent edition switches serialize so files match the saved edition", async () => {
+  const root = resolveDownloadRoot();
+  const folder = path.join(root, "Known Artist", "Race Album");
+  const kept = await writeFlacFixture(path.join(folder, "01 Kept Song.flac"), {
+    artist: "Known Artist",
+    album: "Race Album",
+    title: "Kept Song",
+    track: "1",
+    MUSICBRAINZ_RELEASEGROUPID: RACE_GROUP,
+    MUSICBRAINZ_ALBUMID: RACE_OLD_EDITION,
+    MUSICBRAINZ_TRACKID: KEPT_RECORDING,
+  });
+  const dropped = await writeFlacFixture(path.join(folder, "02 Dropped Song.flac"), {
+    artist: "Known Artist",
+    album: "Race Album",
+    title: "Dropped Song",
+    track: "2",
+    MUSICBRAINZ_RELEASEGROUPID: RACE_GROUP,
+    MUSICBRAINZ_ALBUMID: RACE_OLD_EDITION,
+    MUSICBRAINZ_TRACKID: DROPPED_RECORDING,
+  });
+  await indexService.scanConfiguredLibrary({ musicRoot: root, includeReadOnly: false });
+  const { album_id: albumId } = db
+    .prepare<[string], { album_id: number }>(
+      "SELECT album_id FROM library_media_files WHERE path = ?",
+    )
+    .get(kept)!;
+
+  const switchTo = (releaseMbid: string) =>
+    app.request(`/library/albums/${albumId}/edition`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ releaseMbid }),
+    });
+
+  const [first, second] = await Promise.all([
+    switchTo(RACE_OLD_EDITION),
+    switchTo(RACE_NEW_EDITION),
+  ]);
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+
+  const savedRelease = db
+    .prepare(
+      "SELECT json_extract(metadata_json, '$.requestedRelease') FROM library_albums WHERE id = ?",
+    )
+    .pluck()
+    .get(albumId);
+  assert.equal(savedRelease, RACE_NEW_EDITION);
+  const keptTags = (await parseFile(kept)).common;
+  assert.equal(keptTags.mbReleaseId, RACE_NEW_EDITION);
+  const droppedTags = (await parseFile(dropped)).common;
+  assert.equal(droppedTags.mbReleaseId, RACE_OLD_EDITION);
 });

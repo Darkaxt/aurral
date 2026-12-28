@@ -1,16 +1,16 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { parseResponse } from "hono/client";
 import { downloadClientSettingsClient } from "../../../../utils/api/clients/downloadClientSettings.ts";
 import { DotLoader } from "../../../../components/DotLoader";
 import { SettingsAdapterFields } from "../../components/SettingsAdapterFields";
-import { useServerSettings } from "../../SettingsProviders";
-import { useSettingsRoute } from "../../../../navigation/settingsRoute";
+import { useServerSettings, useSettingsForm } from "../../SettingsProviders";
+import StatePanel from "../../../../components/StatePanel";
 import {
   SettingsActions,
   SettingsGroup,
   SettingsNote,
   SettingsPage,
-  SettingsRow,
+  SettingsServiceRow,
 } from "../../SettingsLayout";
 import { readApiError } from "../../../../utils/api/errors.ts";
 
@@ -27,7 +27,7 @@ type TestStatus =
 export const clientConfig = (
   settings: ServerSettings["settings"],
   definition: DownloadClientDefinition,
-): Record<string, unknown> => settings.integrations?.[definition.key] || {};
+): Record<string, unknown> => settings.integrations[definition.key];
 
 export function isClientEnabled(
   definition: DownloadClientDefinition,
@@ -42,75 +42,89 @@ export function isClientConfigured(
   health: ServerSettings["health"],
 ) {
   if (definition.healthKey) return health?.[definition.healthKey] === true;
-  return (definition.validation?.required || []).every((key) => String(config[key] || "").trim());
+  return definition.validation.required.every((key) => String(config[key] || "").trim());
 }
 
 function missingRequiredFields(
   definition: DownloadClientDefinition,
   config: Record<string, unknown>,
 ) {
-  return (definition.validation?.required || [])
+  return definition.validation.required
     .filter((key) => !String(config[key] || "").trim())
     .map((key) => definition.fields.find((field) => field.key === key)?.label || key);
 }
 
-export function DownloadClientDetail({ definition }: { definition: DownloadClientDefinition }) {
-  const { settings, updateSettings, handleSaveSettings, showSuccess, showError, showInfo } =
-    useServerSettings();
+function validateClient(
+  definition: DownloadClientDefinition,
+  config: Record<string, unknown>,
+): string | null {
+  if (definition.testRequiresEnabled && !isClientEnabled(definition, config)) {
+    return `Enable ${definition.label} and enter its required settings first.`;
+  }
+  const missing = missingRequiredFields(definition, config);
+  if (missing.length > 0) {
+    return `Enter ${missing.join(" and ")} first.`;
+  }
+  return null;
+}
+
+export function DownloadClientDetail({
+  definition,
+  footer,
+}: {
+  definition: DownloadClientDefinition;
+  footer?: ReactNode;
+}) {
+  const { settings, updateSettings } = useServerSettings();
   const [testing, setTesting] = useState(false);
   const [testStatus, setTestStatus] = useState<TestStatus | null>(null);
-  const config = clientConfig(settings, definition);
+  const form = useSettingsForm();
+  const saved = clientConfig(settings, definition);
+  const [draft, setDraft] = useState<Record<string, unknown> | null>(() =>
+    isClientEnabled(definition, saved) ? null : { ...saved, enabled: true },
+  );
+  const config = draft ?? saved;
+  const withConfig = (next: Record<string, unknown>) => ({
+    ...settings,
+    integrations: { ...settings.integrations, [definition.key]: next },
+  });
 
   const update = (patch: Record<string, unknown>) => {
+    if (form.error) form.reset();
     setTestStatus(null);
-    updateSettings({
-      ...settings,
-      integrations: {
-        ...settings.integrations,
-        [definition.key]: { ...config, ...patch },
-      },
-    });
+    if (draft) setDraft({ ...draft, ...patch });
+    else updateSettings(withConfig({ ...saved, ...patch }));
   };
 
   const fail = (message: string) => {
     setTestStatus({ tone: "error", message });
-    showError(message);
   };
 
   const test = async () => {
-    const missing = missingRequiredFields(definition, config);
-    if (definition.testRequiresEnabled && !isClientEnabled(definition, config)) {
-      fail(`Enable ${definition.label} and enter its required settings first.`);
-      return;
-    }
-    if (missing.length > 0) {
-      fail(`Enter ${missing.join(" and ")} first.`);
+    if (form.error) form.reset();
+    const validationError = validateClient(definition, config);
+    if (validationError) {
+      fail(validationError);
       return;
     }
 
     setTestStatus(null);
     setTesting(true);
     try {
-      if ((await handleSaveSettings()) === false) return;
       const result = await parseResponse(
         downloadClientSettingsClient["download-clients"][":key"].test.$post({
           param: { key: encodeURIComponent(definition.key) },
           json: config,
         }),
       );
-      if (!(result.success || result.ok)) {
-        fail(result.message || `${definition.label} connection failed`);
-      } else if (
-        result.warning ||
-        ("soulseekConnected" in result && result.soulseekConnected === false)
-      ) {
-        const warning =
-          result.message || `${definition.label} is reachable, but its service is not connected`;
-        setTestStatus({ tone: "warning", message: warning });
-        showInfo(warning);
+      if (result.warning) {
+        setTestStatus({
+          tone: "warning",
+          message:
+            result.message || `${definition.label} is reachable, but its service is not connected.`,
+        });
       } else {
-        setTestStatus({ tone: "success", message: "Connected." });
-        showSuccess(result.message || `${definition.label} connection OK`);
+        setTestStatus({ tone: "success", message: result.message || "Connected." });
       }
     } catch (error) {
       const failure = readApiError(error);
@@ -122,63 +136,85 @@ export function DownloadClientDetail({ definition }: { definition: DownloadClien
     }
   };
 
+  const status = form.error ?? testStatus;
+  const fields = draft
+    ? { ...definition, fields: definition.fields.filter((field) => field.key !== "enabled") }
+    : definition;
   return (
     <SettingsPage title={definition.label} back="Downloads">
-      <SettingsAdapterFields definition={definition} settings={config} onChange={update} />
-      <SettingsGroup>
-        <SettingsActions status={testStatus?.tone === "warning" ? null : testStatus}>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={testing}
-            onClick={test}
-          >
-            {testing ? <DotLoader size="xs" label={null} /> : null}
-            {testing ? "Testing…" : "Test connection"}
-          </button>
-        </SettingsActions>
-        {testStatus?.tone === "warning" ? (
-          <SettingsNote tone="warning">{testStatus.message}</SettingsNote>
-        ) : null}
-      </SettingsGroup>
+      <form
+        inert={form.saving || testing}
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!draft) return;
+          const error = validateClient(definition, draft);
+          if (error) fail(error);
+          else form.save(withConfig(draft));
+        }}
+      >
+        <SettingsAdapterFields definition={fields} settings={config} onChange={update} />
+        <ClientActions adding={draft !== null} testing={testing} status={status} onTest={test} />
+      </form>
+      {footer}
     </SettingsPage>
   );
 }
 
-export function AddDownloadClient({ available }: { available: DownloadClientDefinition[] }) {
-  const { settings, updateSettings } = useServerSettings();
-  const route = useSettingsRoute();
-
-  const add = (definition: DownloadClientDefinition) => {
-    updateSettings({
-      ...settings,
-      integrations: {
-        ...settings.integrations,
-        [definition.key]: { ...clientConfig(settings, definition), enabled: true },
-      },
-    });
-    route.open(`downloads/${definition.key}`);
-  };
-
+function ClientActions({
+  adding,
+  testing,
+  status,
+  onTest,
+}: {
+  adding: boolean;
+  testing: boolean;
+  status: TestStatus | null;
+  onTest: () => void;
+}) {
   return (
-    <SettingsPage title="Add client" back="Downloads">
-      <SettingsGroup>
-        {available.length === 0 ? (
-          <p className="settings-group__note">Every download client is already on.</p>
-        ) : (
-          available.map((definition) => (
-            <SettingsRow key={definition.key} label={definition.label} help={definition.subtitle}>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => add(definition)}
-              >
-                Add
-              </button>
-            </SettingsRow>
-          ))
-        )}
-      </SettingsGroup>
+    <SettingsGroup note={adding ? "This source stays off until you add it." : undefined}>
+      <SettingsActions status={status?.tone === "warning" ? null : status}>
+        {adding ? (
+          <button type="submit" className="btn btn-primary btn-sm">
+            Add source
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          disabled={testing}
+          onClick={onTest}
+        >
+          {testing ? <DotLoader size="xs" label={null} /> : null}
+          {testing ? "Testing…" : "Test connection"}
+        </button>
+      </SettingsActions>
+      {status?.tone === "warning" ? (
+        <SettingsNote tone="warning">{status.message}</SettingsNote>
+      ) : null}
+    </SettingsGroup>
+  );
+}
+
+export const ytdlpDetail = "YouTube Music · Tracks only";
+
+export function AddDownloadClient({ available }: { available: DownloadClientDefinition[] }) {
+  return (
+    <SettingsPage title="Add source" back="Downloads">
+      {available.length ? (
+        <SettingsGroup>
+          {available.map((definition) => (
+            <SettingsServiceRow
+              key={definition.key}
+              name={definition.label}
+              detail={definition.key === "ytdlp" ? ytdlpDetail : definition.subtitle}
+              to={`downloads/${definition.key}`}
+            />
+          ))}
+        </SettingsGroup>
+      ) : (
+        <StatePanel title="All download sources are on" />
+      )}
     </SettingsPage>
   );
 }

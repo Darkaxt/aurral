@@ -286,6 +286,8 @@ test("keeps type, tracking, and radius on the Aurral scale", () => {
       border-radius: 50%;
       border-radius: 10px;
       border-top-left-radius: 0.5rem;
+      font-weight: var(--aurral-weight-title);
+      font-weight: var(--aurral-weight-display);
     }
   `,
     { filePath: "card.css", tokenNames },
@@ -327,4 +329,23 @@ test("lets Wrapped posters set their own type but not loop motion", () => {
   );
 
   assert.deepEqual(ruleFindings(findings, "aurral/design-scale"), [8]);
+});
+
+test("rejects backdrop blur and uppercase text-transform in stylesheets", () => {
+  const findings = lintCss(
+    `
+    .popover {
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(8px);
+      backdrop-filter: none;
+      text-transform: uppercase;
+      text-transform: none;
+      text-transform: capitalize;
+    }
+  `,
+    { filePath: "popover.css", tokenNames },
+  );
+
+  assert.deepEqual(ruleFindings(findings, "aurral/no-backdrop-blur"), [3, 4]);
+  assert.deepEqual(ruleFindings(findings, "aurral/no-uppercase-label"), [6]);
 });

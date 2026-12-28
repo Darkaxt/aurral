@@ -4,15 +4,13 @@ import {
   fetchRemoteImage,
   warmPublicImageUrl,
 } from "./imageProxyService.ts";
-import { resolveDeezerAlbumForPreview } from "./apiClients/deezer.ts";
+import { findItunesAlbumCover } from "./apiClients/itunes.ts";
 import { getAlbumByMbid, isMetadataNotFoundError } from "./providers/metadataProvider.ts";
-import { getLinkedDeezerArtistId } from "./providers/metadataMappers.ts";
 import { selectAlbumCover } from "./imageRanking.ts";
 import { logger, safeLogDiagnostic } from "./logger.ts";
 
 export const LEGACY_COVER_HOST_PATTERN = /https?:\/\/(?:archive\.org|[\w-]+\.ca\.archive\.org)\//i;
 
-type DeezerArtistId = string | number | null;
 type ListedAlbum = { artistName: string; albumTitle: string };
 type ReleaseGroupCoverOptions = {
   artistName?: string;
@@ -68,6 +66,18 @@ const getCachedUrl = (cacheKey: string) => {
 export const savedReleaseGroupCoverUrl = (releaseGroupMbid: string) =>
   getCachedUrl(`${RG_CACHE_PREFIX}${releaseGroupMbid}`) || null;
 
+export const rememberReleaseGroupCoverUrl = (
+  releaseGroupMbid: string,
+  fallbackUrl: string | null | undefined,
+) => {
+  const saved = savedReleaseGroupCoverUrl(releaseGroupMbid);
+  if (saved) return saved;
+  const proxied = toPublicCoverUrl(fallbackUrl ?? null);
+  if (!proxied) return null;
+  dbOps.setImage(`${RG_CACHE_PREFIX}${releaseGroupMbid}`, proxied);
+  return proxied;
+};
+
 const foundCover = (imageUrl: string | null | undefined) => {
   const proxiedUrl = toPublicCoverUrl(imageUrl ?? null);
   return proxiedUrl
@@ -81,59 +91,26 @@ const isDeadLink = (imageUrl: string) =>
     () => true,
   );
 
-const fetchDeezerAlbumCover = async ({
+const fetchItunesAlbumCover = async ({
   artistName = "",
-  deezerArtistId = null,
   albumTitle = "",
-}: { artistName?: string; deezerArtistId?: DeezerArtistId; albumTitle?: string } = {}) => {
+}: { artistName?: string; albumTitle?: string } = {}) => {
   if (!albumTitle) return null;
-  const album = await resolveDeezerAlbumForPreview({
+  const coverUrl = await findItunesAlbumCover({
     artistName,
-    deezerArtistId,
     albumTitle,
     throwOnError: true,
   });
-  return foundCover(album?._coverUrl);
+  return foundCover(coverUrl);
 };
 
-const fetchReleaseGroupCoverUncached = async (
+async function fetchAlbumMetadataForCover(
   releaseGroupMbid: string,
-  {
-    artistName = "",
-    albumTitle = "",
-    bypassCache = false,
-    listedWithoutCover = false,
-  }: ReleaseGroupCoverOptions = {},
-) => {
-  const cacheKey = `${RG_CACHE_PREFIX}${releaseGroupMbid}`;
-  const cached = bypassCache ? undefined : getCachedUrl(cacheKey);
-  if (cached !== undefined) {
-    return {
-      imageUrl: cached,
-      notFound: cached === null,
-      transientError: false,
-    };
-  }
-  let sawTransientError = false;
-  const findDeezerCover = (options: Parameters<typeof fetchDeezerAlbumCover>[0]) =>
-    fetchDeezerAlbumCover(options).catch(() => {
-      sawTransientError = true;
-      return null;
-    });
-  let deadCover: ReturnType<typeof foundCover> = null;
-  let deezerArtistId = null;
-  let deezerArtistName = artistName.trim();
-  let deezerAlbumTitle = albumTitle.trim();
-  if (listedWithoutCover) {
-    const listedCover = await findDeezerCover({
-      artistName: deezerArtistName,
-      albumTitle: deezerAlbumTitle,
-    });
-    if (listedCover) return listedCover;
-  }
-  const album = await getAlbumByMbid(releaseGroupMbid).catch((error: unknown) => {
+  state: { sawTransientError: boolean },
+) {
+  return getAlbumByMbid(releaseGroupMbid).catch((error: unknown) => {
     if (!isMetadataNotFoundError(error)) {
-      sawTransientError = true;
+      state.sawTransientError = true;
       logger.warn("images", "Release-group cover metadata lookup failed", {
         releaseGroupMbid,
         reason: safeLogDiagnostic(error),
@@ -141,33 +118,102 @@ const fetchReleaseGroupCoverUncached = async (
     }
     return null;
   });
-  if (album) {
-    deezerArtistId = getLinkedDeezerArtistId(album.artists[0]?.links);
-    deezerArtistName ||= album.artists[0]?.name || "";
-    deezerAlbumTitle ||= album.title;
-    const cover = foundCover(album.cover || selectAlbumCover(album.images)?.url);
-    if (cover && bypassCache && (await isDeadLink(cover.imageUrl))) {
-      deadCover = cover;
-    } else if (cover) {
-      dbOps.setImage(cacheKey, cover.imageUrl);
-      return cover;
-    }
+}
+
+const trimOption = (value: string | undefined) => (value ?? "").trim();
+
+async function classifyMetadataCover(
+  cover: ReturnType<typeof foundCover>,
+  cacheKey: string,
+  bypassCache: boolean,
+) {
+  if (!cover) return { found: null, deadCover: null };
+  if (bypassCache && (await isDeadLink(cover.imageUrl))) return { found: null, deadCover: cover };
+  dbOps.setImage(cacheKey, cover.imageUrl);
+  return { found: cover, deadCover: null };
+}
+
+async function resolveMetadataAlbumCover(
+  releaseGroupMbid: string,
+  cacheKey: string,
+  bypassCache: boolean,
+  state: { sawTransientError: boolean },
+) {
+  const album = await fetchAlbumMetadataForCover(releaseGroupMbid, state);
+  if (!album) {
+    return { found: null, deadCover: null, artistName: "", albumTitle: "" };
   }
-  const deezerCover = await findDeezerCover({
-    artistName: deezerArtistName,
-    deezerArtistId,
-    albumTitle: deezerAlbumTitle,
-  });
-  if (deezerCover) {
-    if (deadCover) dbOps.setImage(cacheKey, deezerCover.imageUrl);
-    return deezerCover;
-  }
+  const leadArtist = album.artists[0];
+  const cover = foundCover(album.cover || selectAlbumCover(album.images)?.url);
+  const { found, deadCover } = await classifyMetadataCover(cover, cacheKey, bypassCache);
+  return {
+    found,
+    deadCover,
+    artistName: leadArtist?.name || "",
+    albumTitle: album.title,
+  };
+}
+
+function finalizeMissingReleaseGroupCover(
+  cacheKey: string,
+  deadCover: ReturnType<typeof foundCover>,
+  sawTransientError: boolean,
+) {
   if (deadCover) return deadCover;
   if (sawTransientError) {
     return { imageUrl: null, types: [], notFound: false, transientError: true };
   }
   dbOps.setImage(cacheKey, "NOT_FOUND");
   return { imageUrl: null, types: [], notFound: true, transientError: false };
+}
+
+const fetchReleaseGroupCoverUncached = async (
+  releaseGroupMbid: string,
+  options: ReleaseGroupCoverOptions = {},
+) => {
+  const bypassCache = options.bypassCache === true;
+  const cacheKey = `${RG_CACHE_PREFIX}${releaseGroupMbid}`;
+  const cached = bypassCache ? undefined : getCachedUrl(cacheKey);
+  if (cached !== undefined) {
+    return {
+      imageUrl: cached,
+      types: cached ? ["Front"] : [],
+      notFound: cached === null,
+      transientError: false,
+    };
+  }
+  const state = { sawTransientError: false };
+  const findItunesCover = (params: Parameters<typeof fetchItunesAlbumCover>[0]) =>
+    fetchItunesAlbumCover(params).catch(() => {
+      state.sawTransientError = true;
+      return null;
+    });
+  const initialArtistName = trimOption(options.artistName);
+  const initialAlbumTitle = trimOption(options.albumTitle);
+  const listedCover = options.listedWithoutCover
+    ? await findItunesCover({ artistName: initialArtistName, albumTitle: initialAlbumTitle })
+    : null;
+  if (listedCover) return listedCover;
+  const fromMetadata = await resolveMetadataAlbumCover(
+    releaseGroupMbid,
+    cacheKey,
+    bypassCache,
+    state,
+  );
+  if (fromMetadata.found) return fromMetadata.found;
+  const itunesCover = await findItunesCover({
+    artistName: initialArtistName || fromMetadata.artistName,
+    albumTitle: initialAlbumTitle || fromMetadata.albumTitle,
+  });
+  if (itunesCover) {
+    if (fromMetadata.deadCover) dbOps.setImage(cacheKey, itunesCover.imageUrl);
+    return itunesCover;
+  }
+  return finalizeMissingReleaseGroupCover(
+    cacheKey,
+    fromMetadata.deadCover,
+    state.sawTransientError,
+  );
 };
 
 export const fetchReleaseGroupCoverUrl = (

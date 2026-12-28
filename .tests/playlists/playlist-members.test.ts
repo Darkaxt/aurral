@@ -23,6 +23,8 @@ const [
   subsonic,
   { trackAdders },
   playlistOperations,
+  media,
+  { playlistsAwaitingAudio },
 ] = await setupIsolatedBackend(
   "playlist-members",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -36,6 +38,8 @@ const [
   () => import("../../backend/services/subsonicLibraryService.ts"),
   () => import("../../backend/services/playlists/playlistMembers.ts"),
   () => import("../../backend/services/playlists/playlistOperations.ts"),
+  () => import("../../backend/services/libraryMediaStore.ts"),
+  () => import("../../backend/services/playlists/smartOrganize.ts"),
 );
 
 const createUser = (username: string, role = "user", accessPlaylists = true): RequestUser => {
@@ -96,13 +100,44 @@ afterAll(async () => {
   await cleanupIsolatedState(state);
 });
 
+test("playlist details carry through creation, editing and clearing across clients", async () => {
+  const base = "/playlists/static-playlists";
+  vi.mocked(playlistOperationQueue.enqueuePayload).mockImplementation(async (payload) => {
+    await playlistOperations.processPlaylistOperation(payload);
+    return { queued: true, operationId: 1 };
+  });
+  const created = await request(lee, base, "POST", {
+    name: "Night Drive",
+    description: "  After dark  ",
+  });
+  assert.equal(created.status, 200);
+  const snapshot = () =>
+    requireFixture(getPlaylistStatusSnapshot({ user: lee }).staticPlaylists[0]);
+  const playlist = snapshot();
+  assert.equal(playlist.description, "After dark");
+  const path = `${base}/${playlist.id}`;
+  assert.equal(
+    (await request(lee, path, "PUT", { description: "For the drive home", recordHistory: false }))
+      .status,
+    200,
+  );
+  assert.equal(snapshot().recordHistory, false);
+  assert.equal(
+    subsonic.getSubsonicPlaylists(lee).find((entry) => entry.name === playlist.name)?.comment,
+    "For the drive home",
+  );
+  assert.equal((await request(lee, path, "PUT", { description: null })).status, 200);
+  assert.equal(snapshot().description ?? null, null);
+  assert.equal(snapshot().recordHistory, false);
+});
+
 test("members edit tracks and only the owner or an admin changes the playlist", async () => {
   const base = "/playlists/static-playlists";
   const cases = [
-    ["owner", () => lee, [200, 200, 200, 200, 200, 200]],
-    ["member", () => mia, [200, 200, 200, 403, 403, 403]],
-    ["stranger", () => kit, [404, 404, 404, 404, 404, 404]],
-    ["admin", () => root, [200, 200, 200, 200, 200, 200]],
+    ["owner", () => lee, [200, 200, 200, 200, 200, 200, 200]],
+    ["member", () => mia, [200, 200, 200, 403, 403, 403, 403]],
+    ["stranger", () => kit, [404, 404, 404, 404, 404, 404, 404]],
+    ["admin", () => root, [200, 200, 200, 200, 200, 200, 200]],
   ] as const;
   for (const [actor, user, expected] of cases) {
     const { id } = sharedPlaylist({ name: `Shared by ${actor}` });
@@ -114,8 +149,15 @@ test("members edit tracks and only the owner or an admin changes the playlist", 
           tracks: [{ artistName: "Artist", trackName: "Song" }],
         })
       ).status,
+      (await request(user(), `${base}/${id}/track-order`, "PUT", { smartOrganize: true })).status,
       (await request(user(), `${base}/${id}/record-history`, "PUT", { enabled: false })).status,
-      (await request(user(), `${base}/${id}`, "PUT", { name: "Renamed" })).status,
+      (
+        await request(user(), `${base}/${id}`, "PUT", {
+          name: "Renamed",
+          description: "Shared",
+          recordHistory: false,
+        })
+      ).status,
       (await request(user(), `${base}/${id}/members`, "POST", { username: "kit" })).status,
     ];
     assert.deepEqual(statuses, expected, actor);
@@ -259,7 +301,13 @@ test("tracks remember who added them, and copies start fresh", async () => {
   assert.deepEqual(
     v
       .parse(
-        v.array(v.looseObject({ trackName: v.string(), addedBy: v.nullable(v.string()) })),
+        v.array(
+          v.looseObject({
+            trackName: v.string(),
+            addedBy: v.nullable(v.string()),
+            releaseTitle: v.nullable(v.string()),
+          }),
+        ),
         jobs.body,
       )
       .map((job) => [job.trackName, job.addedBy]),
@@ -268,6 +316,9 @@ test("tracks remember who added them, and copies start fresh", async () => {
       ["Owner pick", "lee"],
     ],
   );
+  db.prepare("UPDATE playlist_tracks SET added_at = 1 WHERE playlist_id = ?").run(playlist.id);
+  invalidateFlowPlaylistConfigCache();
+  const copiedAt = Date.now();
   const copy = flowPlaylistConfig.createStaticPlaylist({
     name: "Copy",
     ownerUserId: kit.id,
@@ -277,6 +328,7 @@ test("tracks remember who added them, and copies start fresh", async () => {
     copy.tracks.map((track) => track.addedByUserId),
     [undefined, undefined],
   );
+  assert.ok(copy.tracks.every((track) => Number(track.addedAt) >= copiedAt));
 });
 
 test("deleting the owner hands the playlist to its first member", async () => {
@@ -309,5 +361,180 @@ test("Subsonic lists collaborators and keeps the owner's edits to the owner", as
       playlistId: `shared:${playlist.id}`,
       name: playlist.name,
     }),
+  );
+});
+
+test("synced playlists reject track edits until detached permanently", async () => {
+  const base = "/playlists/static-playlists";
+  const jobId = requireFixture(
+    downloadTracker.addJob({ artistName: "Artist", trackName: "Song" }, "library"),
+  );
+  const synced = flowPlaylistConfig.createStaticPlaylist({
+    name: "Synced Mix",
+    ownerUserId: lee.id,
+    tracks: [{ artistName: "Artist", trackName: "Song", canonicalJobId: jobId }],
+    importSource: {
+      provider: "spotify-playlist",
+      externalId: "sp-1",
+      syncEnabled: true,
+      syncIntervalHours: 24,
+    },
+  });
+  const editable = flowPlaylistConfig.createStaticPlaylist({
+    name: "Editable Mix",
+    ownerUserId: lee.id,
+    tracks: [{ artistName: "Artist", trackName: "Song", canonicalJobId: jobId }],
+  });
+
+  const refusals = [
+    await request(lee, `${base}/${synced.id}/tracks`, "POST", {
+      tracks: [{ artistName: "Other", trackName: "Track" }],
+    }),
+    await request(lee, `${base}/${synced.id}/tracks/${jobId}`, "DELETE"),
+    await request(lee, `${base}/${synced.id}/track-order`, "PUT", { jobIds: [jobId] }),
+    await request(lee, `${base}/${synced.id}/track-order`, "PUT", { smartOrganize: true }),
+    await request(lee, `${base}/${synced.id}/track-removals`, "POST", { jobIds: [jobId] }),
+    await request(lee, `${base}/${synced.id}/track-moves`, "POST", {
+      jobIds: [jobId],
+      target: { playlistId: editable.id },
+    }),
+    await request(lee, `${base}/${editable.id}/track-moves`, "POST", {
+      jobIds: [jobId],
+      target: { playlistId: synced.id },
+    }),
+    await request(lee, `${base}/${synced.id}`, "PUT", { tracks: [] }),
+  ];
+  assert.deepEqual(
+    refusals.map((response) => response.status),
+    [409, 409, 409, 409, 409, 409, 409, 409],
+  );
+  assert.equal(
+    (await request(lee, `${base}/${synced.id}`, "PUT", { name: "Renamed" })).status,
+    200,
+  );
+
+  const detach = await request(lee, `${base}/${synced.id}`, "PUT", { importSource: null });
+  assert.equal(detach.status, 200);
+  const detachPayload = vi.mocked(playlistOperationQueue.enqueuePayload).mock.calls.at(-1)?.[0];
+  assert.equal(detachPayload?.kind, "static-playlist-update");
+  await playlistOperations.updateStaticPlaylist(detachPayload);
+
+  assert.equal(flowPlaylistConfig.getStaticPlaylist(synced.id)?.importSource, null);
+  assert.equal((await request(lee, `${base}/${synced.id}/sync`, "POST")).status, 409);
+  assert.equal(
+    (
+      await request(lee, `${base}/${synced.id}/tracks`, "POST", {
+        tracks: [{ artistName: "Other", trackName: "Track" }],
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (await request(lee, `${base}/${synced.id}/track-order`, "PUT", { jobIds: [jobId] })).status,
+    200,
+  );
+  assert.equal(
+    (await request(lee, `${base}/${synced.id}/members`, "POST", { username: "mia" })).status,
+    200,
+  );
+});
+
+function song(bpm: number, analyzed = true) {
+  const name = String(bpm);
+  const track = media.upsertLibraryTrack({ identityKey: name, title: name, artistName: name });
+  const file = media.upsertLibraryMediaFile({
+    trackId: track.id,
+    source: "readonly",
+    path: `/music/${name}.flac`,
+  });
+  assert.ok(file);
+  const analyze = () =>
+    db
+      .prepare("UPDATE audio_profiles SET bpm=?, features=zeroblob(192) WHERE file_id=?")
+      .run(bpm, file.id);
+  if (analyzed) analyze();
+  return {
+    track: { artistName: name, trackName: name, libraryTrackId: track.id },
+    analyze,
+    fileId: file.id,
+  };
+}
+
+test("Smart organize saves the order, fits new tracks around manual edits and stops when disabled", async () => {
+  const { id } = sharedPlaylist({
+    name: "Pace",
+    tracks: [90, 126, 98, 117].map((n) => song(n).track),
+  });
+  const path = `/playlists/static-playlists/${id}/track-order`;
+  const playlist = () => requireFixture(flowPlaylistConfig.getStaticPlaylist(id));
+  const order = () => playlist().tracks.map((track) => Number(track.trackName));
+  const enabled = await request(lee, path, "PUT", { smartOrganize: true });
+  assert.equal(enabled.status, 200);
+  invalidateFlowPlaylistConfigCache();
+  assert.equal(playlist().smartOrganize, true);
+  assert.deepEqual(order(), [90, 98, 117, 126]);
+  const { undo } = v.parse(v.object({ undo: v.unknown() }), enabled.body);
+  assert.equal((await request(lee, path, "PUT", { smartOrganize: false, undo })).status, 200);
+  assert.deepEqual(order(), [90, 126, 98, 117]);
+  assert.equal(playlist().smartOrganize, false);
+  const again = await request(lee, path, "PUT", { smartOrganize: true });
+  const jobIds = playlist()
+    .tracks.map((track) => track.membershipId)
+    .reverse();
+  assert.equal((await request(mia, path, "PUT", { jobIds })).status, 200);
+  flowPlaylistConfig.appendStaticPlaylistTracks(id, [song(106).track], mia.id);
+  assert.deepEqual(order(), [126, 117, 106, 98, 90]);
+  assert.equal(playlist().tracks[2]?.addedByUserId, mia.id);
+  const stale = v.parse(v.object({ undo: v.unknown() }), again.body);
+  assert.equal(
+    (await request(lee, path, "PUT", { smartOrganize: false, undo: stale.undo })).status,
+    409,
+  );
+  assert.equal((await request(lee, path, "PUT", { smartOrganize: false })).status, 200);
+  flowPlaylistConfig.appendStaticPlaylistTracks(id, [song(110).track]);
+  assert.deepEqual(order(), [126, 117, 106, 98, 90, 110]);
+});
+
+test("a pending track moves once when analysis finishes after a cache reload", async () => {
+  const pending = song(106, false);
+  const { id } = sharedPlaylist({
+    name: "Later",
+    tracks: [song(90).track, song(120).track, pending.track],
+  });
+  await playlistOperations.setSmartOrganize(id, true);
+  invalidateFlowPlaylistConfigCache();
+  const order = () =>
+    flowPlaylistConfig.getStaticPlaylist(id)?.tracks.map((track) => Number(track.trackName));
+  assert.deepEqual(order(), [90, 120, 106]);
+  pending.analyze();
+  const entityIds = playlistsAwaitingAudio([pending.fileId]);
+  assert.deepEqual(entityIds, [id]);
+  await playlistManager.syncPlaylists({ entityIds });
+  assert.deepEqual(order(), [90, 106, 120]);
+  assert.deepEqual(playlistsAwaitingAudio([pending.fileId]), []);
+});
+
+test("sound groups songs at the same tempo without moving an unavailable track", async () => {
+  const tracks = [1, 2, 3, 4].map((n) => {
+    const { fileId, track } = song(n, false);
+    const features = new Float32Array(48).fill(n % 2);
+    db.prepare("UPDATE audio_profiles SET bpm=110, features=? WHERE file_id=?").run(
+      Buffer.from(features.buffer),
+      fileId,
+    );
+    return track;
+  });
+  const { id } = sharedPlaylist({
+    name: "Same pace",
+    tracks: [
+      ...tracks.slice(0, 2),
+      { artistName: "Waiting", trackName: "Pending" },
+      ...tracks.slice(2),
+    ],
+  });
+  await playlistOperations.setSmartOrganize(id, true);
+  assert.deepEqual(
+    flowPlaylistConfig.getStaticPlaylist(id)?.tracks.map((track) => track.trackName),
+    ["1", "3", "Pending", "2", "4"],
   );
 });

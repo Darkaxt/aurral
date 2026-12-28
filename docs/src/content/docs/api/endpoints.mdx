@@ -22,7 +22,6 @@ can change Aurral, files, users, or external services.
 | `GET`    | `/api/health/live`            | Minimal liveness response                                                                        |
 | `GET`    | `/api/health/bootstrap`       | Startup and authentication state                                                                 |
 | `GET`    | `/api/health`                 | Detailed application health                                                                      |
-| `GET`    | `/api/health/ws`              | WebSocket connection statistics                                                                  |
 | `POST`   | `/api/health/stream-token`    | Issue a short-lived token for media streams                                                      |
 | `POST`   | `/api/auth/login`             | Create a password-login session                                                                  |
 | `POST`   | `/api/auth/logout`            | End a login session                                                                              |
@@ -62,7 +61,10 @@ credential.
 The WebSocket accepts `subscribe`, `unsubscribe`, and `ping` JSON messages.
 Subscriptions use the `status`, `downloads`, `discovery`, `library`, and
 `playlists` channels. The `library` channel sends a `library_scan_completed` message after Aurral
-refreshes the Library.
+refreshes the Library. It carries `albumMbids` and `artistMbids`, the albums and artists of the
+files the scan added. Both are empty when nothing changed, and `null` when clients should refresh
+everything. It also sends `library_downloads_changed` when a Library download enters or finishes,
+so clients can refetch `/api/library/downloads/active` instead of polling it.
 
 For local password authentication, connect with the session token as
 `/ws?token=SESSION_TOKEN`. Aurral also accepts reverse-proxy identity and LAN
@@ -99,13 +101,14 @@ WebSocket connections.
 | `PUT`    | `/api/library/albums/:albumId`                           | Monitor or stop monitoring an album and all of its tracks with `{ "monitored": true \| false }`                                                                                                                                                        |
 | `GET`    | `/api/library/albums/:albumId/status`                    | Get the download status of an album                                                                                                                                                                                                                    |
 | `POST`   | `/api/library/albums/:albumId/cancel`                    | Cancel queued and active downloads for an album                                                                                                                                                                                                        |
-| `PUT`    | `/api/library/albums/:albumId/edition`                   | Make an edition the Library album's                                                                                                                                                                                                                    |
+| `PUT`    | `/api/library/albums/:albumId/edition`                   | Make an edition the Library album's and retag the files Aurral owns                                                                                                                                                                                    |
 | `DELETE` | `/api/library/albums/:albumId?deleteFiles=true\|false`   | Remove an album                                                                                                                                                                                                                                        |
 | `GET`    | `/api/library/tracks`                                    | List album tracks                                                                                                                                                                                                                                      |
+| `GET`    | `/api/library/tracks/:id/usage`                          | Get playlist and Favorites counts for the delete confirmation. Requires permission to delete tracks or albums                                                                                                                                          |
 | `DELETE` | `/api/library/tracks/:id`                                | Delete a library track file and prune Library records when no media remains. Returns `409` when its only file is in a read-only folder                                                                                                                 |
 | `PUT`    | `/api/library/tracks/:trackId`                           | Monitor or stop monitoring a track with `{ "monitored": true \| false }`. Stopping cancels an upgrade in progress                                                                                                                                      |
-| `POST`   | `/api/library/refresh`                                   | Queue a library scan. `mode` is `quick`, the default, or `full` to read every file again                                                                                                                                                               |
-| `GET`    | `/api/library/refresh`                                   | Read the ID and status of the scheduled library scan                                                                                                                                                                                                   |
+| `POST`   | `/api/library/refresh`                                   | Queue a library scan. `mode` is `quick`, the default, or `full` to read every file again. A full scan resumes one that stopped partway; send `fresh: true` to start over                                                                               |
+| `GET`    | `/api/library/refresh`                                   | Read the ID and status of the scheduled library scan, and `unfinishedFullScan`, the `percent` read by a full scan that stopped partway                                                                                                                 |
 | `GET`    | `/api/library/refresh/:jobId`                            | Read the status of a library scan                                                                                                                                                                                                                      |
 | `GET`    | `/api/library/files`                                     | Read the latest ingest or clean up operation. Admin only                                                                                                                                                                                               |
 | `GET`    | `/api/library/files/read-only-folders`                   | List read-only folders with each one's track count and whether Aurral can read it, and whether a library scan is running. Admin only                                                                                                                   |
@@ -120,9 +123,17 @@ WebSocket connections.
 | `POST`   | `/api/library/files/operations/:id/dismiss`              | Clear a finished operation, so `GET /api/library/files` returns no operation until the next one starts                                                                                                                                                 |
 | `POST`   | `/api/library/files/operations/:id/remove-sources`       | Remove the files a Move ingest kept because the Library has their track, or the duplicate copies a clean up found. Each is checked again first. Returns `400` for a Copy or Hardlink ingest and `409` while another operation runs                     |
 | `GET`    | `/api/library`                                           | Read one page of Library items. Requires a supported `kind`, and `pageSize` from 1 to 100                                                                                                                                                              |
+| `GET`    | `/api/library/home`                                      | Read the Library overview                                                                                                                                                                                                                              |
+| `GET`    | `/api/library/favorites/page`                            | Page through Library and catalog favorites by `type` and `direction`                                                                                                                                                                                   |
+| `GET`    | `/api/library/favorites/tracks`                          | Check favorite status for Library track IDs                                                                                                                                                                                                            |
+| `POST`   | `/api/library/favorites/restore`                         | Restore removed favorites with their original timestamps                                                                                                                                                                                               |
 | `GET`    | `/api/library/favorites`                                 | Read the current user's library favorites                                                                                                                                                                                                              |
 | `POST`   | `/api/library/favorites`                                 | Add or remove a library favorite. Requires a user session                                                                                                                                                                                              |
 | `GET`    | `/api/library/playback-queue`                            | Build one page of a playback queue. Optional `page`, and `pageSize` from 1 to 100                                                                                                                                                                      |
+| `POST`   | `/api/library/tracks/queue`                              | Build a filtered or shuffled Library queue. Returns `tracks` and `hasMore`                                                                                                                                                                             |
+| `POST`   | `/api/library/radio`                                     | Build a radio queue from a seed, optionally excluding tracks                                                                                                                                                                                           |
+| `GET`    | `/api/library/smart-shuffle`                             | Retired. Returns an empty station for older clients                                                                                                                                                                                                    |
+| `POST`   | `/api/library/smart-shuffle`                             | Retired. Returns an empty station for older clients                                                                                                                                                                                                    |
 | `GET`    | `/api/library/stream/:albumId/:trackId`                  | Stream a Library track. Optional `format`, `maxBitRate`, and `timeOffset` convert it, as in Subsonic `stream`                                                                                                                                          |
 | `GET`    | `/api/library/file-stream/:albumId/:trackId`             | Stream an album track file. Optional `format`, `maxBitRate`, and `timeOffset` convert it, as in Subsonic `stream`                                                                                                                                      |
 | `GET`    | `/api/library/lookup/:mbid`                              | Check whether an artist is in the library                                                                                                                                                                                                              |
@@ -132,6 +143,9 @@ WebSocket connections.
 | `GET`    | `/api/library/recent-releases`                           | List recent missing releases                                                                                                                                                                                                                           |
 | `GET`    | `/api/library/releases`                                  | One page of missing releases. Required `when` of `released` or `upcoming`. Optional `offset`, and `limit` from 1 to 100                                                                                                                                |
 | `GET`    | `/api/library/downloads/status`                          | Get the statuses for the Library album IDs in the required `albumIds` query                                                                                                                                                                            |
+| `GET`    | `/api/library/downloads/track`                           | Check for an owned recording using `artistName`, `trackName` and optional release and recording details                                                                                                                                                |
+| `GET`    | `/api/library/downloads/active`                          | List active album, artist and track downloads                                                                                                                                                                                                          |
+| `GET`    | `/api/library/downloads/state`                           | Get active downloads and issues visible to the signed-in listener                                                                                                                                                                                      |
 | `POST`   | `/api/library/downloads/track`                           | Download or request a track                                                                                                                                                                                                                            |
 | `POST`   | `/api/library/downloads/tracks/:trackId/research`        | Search for a replacement of a library track. Send the `albumId`. Returns `409` when a search for the track is already running                                                                                                                          |
 | `POST`   | `/api/library/downloads/tracks/:trackId/replacement-job` | Get the download job to use for a manual replacement search of a library track. Send the `albumId`. Returns `409` when a search for the track is already running                                                                                       |
@@ -147,8 +161,7 @@ An album status is one of `complete`, `downloading`, `queued`, `blocked`,
 a `message`. Album add and request responses include the same status as
 `albumStatus`.
 
-`PUT /api/library/artists/:mbid` sets an artist's monitoring. It adds the
-artist when needed, which requires the `addArtist` permission. Send
+`PUT /api/library/artists/:mbid` requires `changeMonitoring` to set an artist's monitoring. Adding a new artist also requires `addArtist`. Send
 `{ "monitoring": { "monitored": true, "useDefault": true } }`,
 `{ "monitoring": { "monitored": true, "useDefault": false, "rules": … } }`, or
 `{ "monitoring": { "monitored": false } }`. Rules have these fields, and a
@@ -205,38 +218,51 @@ album, and responds with `monitored: true`.
 
 ## Artist metadata
 
-| Method | Path                                        | Purpose                                                           |
-| ------ | ------------------------------------------- | ----------------------------------------------------------------- |
-| `GET`  | `/api/artists/:mbid`                        | Artist details and releases                                       |
-| `GET`  | `/api/artists/:mbid/overrides`              | Get metadata-provider overrides                                   |
-| `PUT`  | `/api/artists/:mbid/overrides`              | Set metadata-provider overrides                                   |
-| `GET`  | `/api/artists/:mbid/similar`                | Similar artists                                                   |
-| `GET`  | `/api/artists/:mbid/video`                  | Find a video for a named artist and track                         |
-| `GET`  | `/api/artists/:mbid/cover`                  | Artist image metadata; `refresh=true` retries a stale link        |
-| `GET`  | `/api/artists/:mbid/image`                  | Artist image: Library art, or a redirect; `w` picks a width       |
-| `GET`  | `/api/artists/:mbid/preview`                | An artist's top tracks and preview URLs                           |
-| `GET`  | `/api/deezer/preview/:trackId.mp3`          | Redirect to a current Deezer preview for a track                  |
-| `POST` | `/api/artists/:mbid/appears-on`             | Find releases that include an artist                              |
-| `GET`  | `/api/artists/release-group/:mbid`          | Release-group details                                             |
-| `GET`  | `/api/artists/release-group/:mbid/cover`    | Release-group cover metadata; `refresh=true` retries a stale link |
-| `GET`  | `/api/artists/release-group/:mbid/tracks`   | Release-group tracks; `release=` picks an edition                 |
-| `GET`  | `/api/artists/release-group/:mbid/editions` | The album's editions and the one the Library lists                |
+| Method | Path                                        | Purpose                                                             |
+| ------ | ------------------------------------------- | ------------------------------------------------------------------- |
+| `GET`  | `/api/artists/:mbid`                        | Artist details and releases                                         |
+| `GET`  | `/api/artists/:mbid/archive`                | Search live releases, soundtracks, and other releases               |
+| `GET`  | `/api/artists/:mbid/overrides`              | Get metadata-provider overrides                                     |
+| `PUT`  | `/api/artists/:mbid/overrides`              | Set metadata-provider overrides                                     |
+| `GET`  | `/api/artists/:mbid/similar`                | Similar artists                                                     |
+| `GET`  | `/api/artists/:mbid/video`                  | Find a music video for a named artist and track                     |
+| `GET`  | `/api/artists/:mbid/videos`                 | Curated music videos for an artist; `trackTitle` puts a track first |
+| `GET`  | `/api/artists/:mbid/cover`                  | Artist image metadata; `refresh=true` retries a stale link          |
+| `GET`  | `/api/artists/:mbid/image`                  | Artist image: Library art, or a redirect; `w` picks a width         |
+| `GET`  | `/api/artists/:mbid/preview`                | An artist's top tracks and preview URLs                             |
+| `GET`  | `/api/deezer/preview/:trackId.mp3`          | Redirect to a current Deezer preview for a track                    |
+| `POST` | `/api/artists/:mbid/appears-on`             | Find releases that include an artist                                |
+| `GET`  | `/api/artists/release-group/:mbid`          | Release-group details                                               |
+| `GET`  | `/api/artists/release-group/:mbid/cover`    | Release-group cover metadata; `refresh=true` retries a stale link   |
+| `GET`  | `/api/artists/release-group/:mbid/tracks`   | Release-group tracks; `release=` picks an edition                   |
+| `GET`  | `/api/artists/release-group/:mbid/editions` | The album's editions and the one the Library lists                  |
 
 `GET /api/artists` returns `404`. Use `/api/search` or an artist
 detail route instead.
 
+With the `artistReleaseArchive` feature, `GET /api/artists/:mbid?mode=discography` returns the regular discography and a `hasArchive` flag. Get live releases, soundtracks, and other releases together from `GET /api/artists/:mbid/archive`. It accepts `q` to search by title or date, `page` for pages of 24, and `sort` and `dir` to change the order. Servers with `artistArchivePageSize` also accept `size` from 1 to 100. Omit `size` on older servers.
+
 ## Search and requests
 
-| Method | Path                  | Purpose                                                                    |
-| ------ | --------------------- | -------------------------------------------------------------------------- |
-| `GET`  | `/api/search`         | Search artists, albums, or tags                                            |
-| `GET`  | `/api/search/unified` | Unified search suggestions or results                                      |
-| `GET`  | `/api/search/link`    | Find the MusicBrainz artist, album, and track for a streaming-service link |
-| `GET`  | `/api/requests`       | List current artist and album requests                                     |
+| Method | Path                         | Purpose                                                                             |
+| ------ | ---------------------------- | ----------------------------------------------------------------------------------- |
+| `GET`  | `/api/search`                | Search artists, albums, or tags                                                     |
+| `GET`  | `/api/search/unified`        | Unified search suggestions or results                                               |
+| `GET`  | `/api/search/link`           | Find the MusicBrainz artist, album, and track for a streaming-service link          |
+| `GET`  | `/api/requests/snapshot`     | Preview Activity or use `counts=1` to omit track rows                               |
+| `GET`  | `/api/requests/overview`     | Preview active downloads, reviews and recent activity                               |
+| `GET`  | `/api/requests/groups`       | Browse active groups                                                                |
+| `GET`  | `/api/requests/items`        | List by `view` (`queue`, `recent`, `review`, `search`, or `group` with a group key) |
+| `GET`  | `/api/requests/controls`     | Get the pause state and counts of downloads the user can cancel or retry            |
+| `GET`  | `/api/playlists/wanted/page` | List monitored tracks by `view` (`missing` or `upgrades`)                           |
+| `GET`  | `/api/requests`              | List current artist and album requests                                              |
 
 `GET /api/search` requires `q`. Its optional `scope` is `artist` (default),
 `album`, or `tag`. The route also accepts `limit` and `offset`. Album searches
-accept `releaseTypes` and `sort`. `GET /api/search/link` requires an encoded `url`. It accepts album, track, and
+accept `releaseTypes`, `sort`, and `musicbrainz=1` to merge MusicBrainz release groups.
+`GET /api/search/unified` accepts optional `musicbrainz` (`all`, `tracks`, or `albums`)
+to merge cached MusicBrainz recordings and release groups alongside AurralBrainz results.
+`GET /api/search/link` requires an encoded `url`. It accepts album, track, and
 artist links from `open.spotify.com`, `music.apple.com`, `music.youtube.com`,
 `tidal.com`, `deezer.com`, `song.link`, and `album.link`. It returns:
 
@@ -258,62 +284,70 @@ song.link. Other links return `400`. A link the service cannot find returns
 `404`, and an unreachable service returns `502`. Aurral caches each link's names
 for a day.
 
+Activity groups, items and wanted pages take optional `q` and `offset` parameters. They return `items` (up to 25) and `total`. For group items, pass `group` from the group’s `key` and optionally `remaining=1` to see only active tracks.
+
 `GET /api/requests` accepts `refresh=true` to
 rebuild the list. Items include
 `libraryAlbumId` and `requestGroupId` when they're known, and album downloads
 include `albumGrab.libraryAlbumId`.
 
+## Playback queue
+
+These routes require a signed-in user. The [app API contract](/api/app-contract/) describes queue resolution and Smart Repeat.
+
+| Method   | Path                      | Purpose                                                                                  |
+| -------- | ------------------------- | ---------------------------------------------------------------------------------------- |
+| `GET`    | `/api/play-queue`         | Read the user's shared queue and position. Returns `queue: null` if nothing is playable  |
+| `PUT`    | `/api/play-queue`         | Save up to 1,000 `streamPaths`, the current index (`current`), `positionMs` and `device` |
+| `DELETE` | `/api/play-queue`         | Clear the shared queue with `device` and optional `changed`                              |
+| `POST`   | `/api/play-queue/resolve` | Resolve up to 1,000 saved `refs` in order without changing the shared queue              |
+
 ## Discovery
 
-| Method   | Path                                          | Purpose                                                                                                          |
-| -------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `GET`    | `/api/discover`                               | Discovery sections, with the current user's recommendations                                                      |
-| `GET`    | `/api/discover/status`                        | Whether the current user's discovery is refreshing, the current step, the last update time, and the last failure |
-| `GET`    | `/api/discover/tags`                          | Discovery tags                                                                                                   |
-| `GET`    | `/api/discover/by-tag`                        | Recommendations for a tag                                                                                        |
-| `GET`    | `/api/discover/nearby-shows`                  | Nearby events                                                                                                    |
-| `GET`    | `/api/discover/editorial`                     | Deezer editorial playlists: matches for the user's top genres and tags, and playlists grouped by genre           |
-| `GET`    | `/api/discover/editorial/:playlistId`         | A Deezer editorial playlist with track previews                                                                  |
-| `GET`    | `/api/discover/editorial/links`               | Find the MusicBrainz artist and album for a Deezer track                                                         |
-| `POST`   | `/api/discover/editorial/:playlistId/library` | Add a Deezer editorial playlist to your library as a synced playlist                                             |
-| `GET`    | `/api/discover/feedback`                      | Discovery feedback                                                                                               |
-| `POST`   | `/api/discover/feedback`                      | Record discovery feedback                                                                                        |
-| `DELETE` | `/api/discover/feedback/:id`                  | Delete discovery feedback                                                                                        |
-| `POST`   | `/api/discover/feedback/reset`                | Reset discovery feedback                                                                                         |
-| `GET`    | `/api/discover/blocked-tags`                  | Genres the current user blocked                                                                                  |
-| `POST`   | `/api/discover/blocked-tags`                  | Block a genre with `{ tag }`. Rejects tags that are not genres                                                   |
-| `DELETE` | `/api/discover/blocked-tags`                  | Unblock the genre in the `tag` query parameter                                                                   |
-| `GET`    | `/api/discover/spotify-import`                | The current user's imported Spotify history summary, or `null`                                                   |
-| `PUT`    | `/api/discover/spotify-import`                | Replace the current user's imported Spotify history with `{ artists }` totals                                    |
-| `DELETE` | `/api/discover/spotify-import`                | Remove the current user's imported Spotify history                                                               |
-| `GET`    | `/api/discover/preferences`                   | Your discovery mode and the server's local show preferences                                                      |
-| `POST`   | `/api/discover/preferences`                   | Update the fields you send: your discovery mode, or the local show preferences                                   |
-| `POST`   | `/api/discover/preferences/reset`             | Reset discovery preferences                                                                                      |
-| `POST`   | `/api/discover/refresh`                       | Refresh discovery data                                                                                           |
-| `POST`   | `/api/discover/clear`                         | Clear artwork links, cached image files, Library artwork copies, and metadata-provider caches                    |
-| `POST`   | `/api/discover/clear-discovery`               | Clear the discovery cache                                                                                        |
-
-## News
-
-| Method | Path                      | Purpose                                         |
-| ------ | ------------------------- | ----------------------------------------------- |
-| `GET`  | `/api/news`               | Read recent news for the current user's library |
-| `POST` | `/api/news/feeds/disable` | Disable a news feed for everyone (admin only)   |
-
-`/api/news` accepts optional `mode`, `limit`, and `offset` query parameters.
-`mode=matched` (the default) returns only stories that mention a library or
-recommended artist. `mode=top` returns every recent story. Each article lists
-the matched artists in `artists`. The response includes `refresh.warning` when
-no feed could be refreshed.
-
-## Inbox
-
-| Method  | Path                  | Purpose                                              |
-| ------- | --------------------- | ---------------------------------------------------- |
-| `GET`   | `/api/inbox`          | Read the current user's Inbox items and unread count |
-| `POST`  | `/api/inbox/refresh`  | Manually refresh the current user's Inbox            |
-| `POST`  | `/api/inbox/read-all` | Mark the current user's Inbox items as read          |
-| `PATCH` | `/api/inbox/:id`      | Read, save, unsave, dismiss, or add an Inbox item    |
+| Method   | Path                                                    | Purpose                                                                                                               |
+| -------- | ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `GET`    | `/api/discover`                                         | Personal recommendations that broaden as the listener scrolls                                                         |
+| `GET`    | `/api/discover/home`                                    | Get recommendations, feedback, recently added artists, recent releases and Library matches                            |
+| `GET`    | `/api/discover/favorites`                               | Read the listener’s catalog favorites                                                                                 |
+| `PUT`    | `/api/discover/favorites`                               | Save or remove a catalog favorite with `item` and `starred`                                                           |
+| `GET`    | `/api/discover/explore`                                 | Related artists for up to 12 comma-separated artist IDs in `seeds`. Optional `position` counts artists already shown. |
+| `GET`    | `/api/discover/status`                                  | Whether the current user's discovery is refreshing, the current step, the last update time, and the last failure      |
+| `GET`    | `/api/discover/tags`                                    | Discovery tags                                                                                                        |
+| `GET`    | `/api/discover/by-tag`                                  | Recommendations for a tag                                                                                             |
+| `GET`    | `/api/discover/nearby-shows`                            | Nearby events                                                                                                         |
+| `PUT`    | `/api/discover/nearby-shows/location`                   | Set the listener’s location using `mode` of `zip`, `ip` or `none` to clear it                                         |
+| `GET`    | `/api/discover/trending`                                | Get trending charts                                                                                                   |
+| `PUT`    | `/api/discover/trending/region`                         | Change the chart region. Requires an admin                                                                            |
+| `GET`    | `/api/discover/trending/genres/:genreId`                | Get a genre chart                                                                                                     |
+| `GET`    | `/api/discover/playlists`                               | Browse playlist shelves. Use `catalog=aurral` for Aurral playlists                                                    |
+| `GET`    | `/api/discover/playlists/explore`                       | Browse Explore by category or section                                                                                 |
+| `GET`    | `/api/discover/playlists/directory`                     | List genres and their available decades                                                                               |
+| `GET`    | `/api/discover/playlists/made-for-you`                  | Get personal mixes. Optional `timeZone`                                                                               |
+| `GET`    | `/api/discover/playlists/listenbrainz`                  | Get weekly mixes for the current user’s public ListenBrainz profile                                                   |
+| `GET`    | `/api/discover/music-neighbor`                          | Get a similar ListenBrainz listener and up to 12 tracks missing from the current user’s play history                  |
+| `GET`    | `/api/discover/playlists/community`                     | Get community playlists                                                                                               |
+| `GET`    | `/api/discover/playlists/links`                         | Find artist and album links for a playlist track                                                                      |
+| `GET`    | `/api/discover/playlists/:provider/:playlistId`         | Get playlist details, tracks and Library matches                                                                      |
+| `GET`    | `/api/discover/playlists/:provider/:playlistId/cover`   | Get a playlist cover. Optional width `w`                                                                              |
+| `POST`   | `/api/discover/playlists/:provider/:playlistId/library` | Sync a playlist. Requires `accessPlaylists`                                                                           |
+| `GET`    | `/api/discover/feedback`                                | Discovery feedback                                                                                                    |
+| `POST`   | `/api/discover/feedback/artists`                        | Save onboarding artists as Favorites and refresh recommendations                                                      |
+| `POST`   | `/api/discover/feedback/restore`                        | Undo feedback changes using `removeIds` and `entries`                                                                 |
+| `POST`   | `/api/discover/feedback`                                | Record discovery feedback                                                                                             |
+| `DELETE` | `/api/discover/feedback/:id`                            | Delete discovery feedback                                                                                             |
+| `POST`   | `/api/discover/feedback/reset`                          | Reset discovery feedback                                                                                              |
+| `GET`    | `/api/discover/blocked-tags`                            | Genres the current user blocked                                                                                       |
+| `POST`   | `/api/discover/blocked-tags`                            | Block a genre with `{ tag }`. Rejects tags that are not genres                                                        |
+| `DELETE` | `/api/discover/blocked-tags`                            | Unblock the genre in the `tag` query parameter                                                                        |
+| `GET`    | `/api/discover/spotify-import`                          | The current user's imported Spotify history summary, or `null`                                                        |
+| `PUT`    | `/api/discover/spotify-import`                          | Replace the current user's imported Spotify history with `{ artists }` totals                                         |
+| `DELETE` | `/api/discover/spotify-import`                          | Remove the current user's imported Spotify history                                                                    |
+| `GET`    | `/api/discover/preferences`                             | Read the saved mode for older clients. The artist feed adapts automatically.                                          |
+| `POST`   | `/api/discover/preferences`                             | Save the discovery mode for older clients.                                                                            |
+| `POST`   | `/api/discover/preferences/reset`                       | Reset the saved mode to balanced.                                                                                     |
+| `POST`   | `/api/discover/refresh`                                 | Refresh discovery data                                                                                                |
+| `POST`   | `/api/discover/clear`                                   | Clear artwork links, cached image files, Library artwork copies, and metadata-provider caches                         |
+| `POST`   | `/api/discover/clear-discovery`                         | Clear the discovery cache                                                                                             |
 
 ## Shared links
 
@@ -330,56 +364,57 @@ The prefix is `/api/playlists`.
 
 The routes call a static playlist a shared playlist.
 
-| Method   | Path                                                                 | Purpose                                                                                                        |
-| -------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `GET`    | `/api/playlists/status`                                              | Download worker, flow, and static playlist status                                                              |
-| `GET`    | `/api/playlists/jobs`                                                | List Library and accessible flow and playlist jobs                                                             |
-| `GET`    | `/api/playlists/jobs/:playlistId`                                    | List jobs for a flow or static playlist                                                                        |
-| `POST`   | `/api/playlists/jobs/cancel`                                         | Cancel every pending or downloading song you can control                                                       |
-| `POST`   | `/api/playlists/jobs/:jobId/cancel`                                  | Cancel a pending or downloading song without changing its monitoring                                           |
-| `POST`   | `/api/playlists/research-missing`                                    | Re-search every missing track in Wanted                                                                        |
-| `GET`    | `/api/playlists/jobs/:jobId/manual-search/sources`                   | List the download clients available for a manual search                                                        |
-| `POST`   | `/api/playlists/jobs/:jobId/manual-search`                           | Search one download client for a track. Send `sourceId`, and `mode` set to `missing` or `replacement`          |
-| `POST`   | `/api/playlists/jobs/:jobId/manual-search/select`                    | Queue one result from a manual search                                                                          |
-| `POST`   | `/api/playlists/start/:flowId`                                       | Run a flow                                                                                                     |
-| `GET`    | `/api/playlists/flow-templates`                                      | List flow templates                                                                                            |
-| `POST`   | `/api/playlists/flows`                                               | Create a flow, optionally from a template with `templateId`                                                    |
-| `PUT`    | `/api/playlists/flows/:flowId`                                       | Update a flow                                                                                                  |
-| `DELETE` | `/api/playlists/flows/:flowId`                                       | Delete a flow                                                                                                  |
-| `PUT`    | `/api/playlists/flows/:flowId/enabled`                               | Enable or disable a flow                                                                                       |
-| `POST`   | `/api/playlists/flows/:flowId/static-playlist`                       | Save completed flow tracks as a static playlist                                                                |
-| `POST`   | `/api/playlists/flows/:flowId/tracks/:jobId/research`                | Research a flow track again                                                                                    |
-| `GET`    | `/api/playlists/flows/:flowId/lidarr-import-list`                    | Create or read the Lidarr feed token and item count                                                            |
-| `GET`    | `/api/playlists/artwork/:playlistId`                                 | Get playlist artwork                                                                                           |
-| `PUT`    | `/api/playlists/artwork/:playlistId`                                 | Upload playlist artwork                                                                                        |
-| `DELETE` | `/api/playlists/artwork/:playlistId`                                 | Delete playlist artwork                                                                                        |
-| `POST`   | `/api/playlists/artwork/:playlistId/generate`                        | Generate playlist artwork                                                                                      |
-| `GET`    | `/api/playlists/stream/:jobId`                                       | Stream a playlist track. Optional `format`, `maxBitRate`, and `timeOffset` convert it, as in Subsonic `stream` |
-| `GET`    | `/api/playlists/staging-stream/:jobId`                               | Stream a staged track                                                                                          |
-| `POST`   | `/api/playlists/static-playlists`                                    | Create a static playlist                                                                                       |
-| `PUT`    | `/api/playlists/static-playlists/:playlistId`                        | Update a static playlist                                                                                       |
-| `PUT`    | `/api/playlists/static-playlists/:playlistId/record-history`         | Enable or disable listening history for a static playlist                                                      |
-| `PUT`    | `/api/playlists/static-playlists/:playlistId/track-availability`     | Show or hide track availability for a static playlist, with `{ "enabled": true \| false }`                     |
-| `DELETE` | `/api/playlists/static-playlists/:playlistId`                        | Delete a static playlist                                                                                       |
-| `POST`   | `/api/playlists/static-playlists/:playlistId/tracks`                 | Add a static playlist track                                                                                    |
-| `DELETE` | `/api/playlists/static-playlists/:playlistId/tracks/:jobId`          | Delete a static playlist track                                                                                 |
-| `POST`   | `/api/playlists/static-playlists/:playlistId/tracks/:jobId/research` | Research a static playlist track                                                                               |
-| `POST`   | `/api/playlists/quality-upgrades/:playlistId/:jobId`                 | Search for a track upgrade                                                                                     |
-| `POST`   | `/api/playlists/quality-upgrades`                                    | Search for upgrades for every cutoff-unmet track in Wanted                                                     |
-| `POST`   | `/api/playlists/static-playlists/:playlistId/sync`                   | Sync a static playlist                                                                                         |
-| `POST`   | `/api/playlists/jobs/:jobId/approve`                                 | Approve a download held for review                                                                             |
-| `POST`   | `/api/playlists/jobs/:jobId/deny`                                    | Deny a download held for review                                                                                |
-| `DELETE` | `/api/playlists/jobs/completed`                                      | Delete completed jobs                                                                                          |
-| `DELETE` | `/api/playlists/jobs/all`                                            | Delete all jobs                                                                                                |
-| `GET`    | `/api/playlists/worker/settings`                                     | Get worker settings                                                                                            |
-| `PUT`    | `/api/playlists/worker/settings`                                     | Update worker settings; `paused: true` holds queued downloads until set back to `false`                        |
-| `POST`   | `/api/playlists/worker/start`                                        | Start the worker                                                                                               |
-| `POST`   | `/api/playlists/worker/stop`                                         | Stop the worker                                                                                                |
-| `POST`   | `/api/playlists/reset`                                               | Reset selected flow playlists                                                                                  |
-| `POST`   | `/api/playlists/playlist/:playlistType/create`                       | Queue a rewrite of every flow and static playlist file                                                         |
+| Method   | Path                                                                 | Purpose                                                                                                                                        |
+| -------- | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`    | `/api/playlists/status`                                              | Download worker, flow, and static playlist status                                                                                              |
+| `GET`    | `/api/playlists/jobs`                                                | List Library and accessible flow and playlist jobs                                                                                             |
+| `GET`    | `/api/playlists/jobs/:playlistId`                                    | List jobs for a flow or static playlist                                                                                                        |
+| `POST`   | `/api/playlists/jobs/cancel`                                         | Cancel every pending or downloading song you can control                                                                                       |
+| `POST`   | `/api/playlists/jobs/retry`                                          | Retry every cancelled song you can control. Send `status` set to `cancelled`                                                                   |
+| `POST`   | `/api/playlists/jobs/:jobId/cancel`                                  | Cancel a pending or downloading song without changing its monitoring                                                                           |
+| `POST`   | `/api/playlists/research-missing`                                    | Re-search every missing track in Wanted                                                                                                        |
+| `GET`    | `/api/playlists/jobs/:jobId/manual-search/sources`                   | List the download clients available for a manual search                                                                                        |
+| `POST`   | `/api/playlists/jobs/:jobId/manual-search`                           | Search one download client for a track. Send `sourceId`, `mode` set to `missing` or `replacement`, and `input` for a client that asks for text |
+| `POST`   | `/api/playlists/jobs/:jobId/manual-search/select`                    | Queue one result from a manual search                                                                                                          |
+| `POST`   | `/api/playlists/start/:flowId`                                       | Run a flow                                                                                                                                     |
+| `GET`    | `/api/playlists/flow-templates`                                      | List flow templates                                                                                                                            |
+| `POST`   | `/api/playlists/flows`                                               | Create a flow, optionally from a template with `templateId`                                                                                    |
+| `PUT`    | `/api/playlists/flows/:flowId`                                       | Update a flow                                                                                                                                  |
+| `DELETE` | `/api/playlists/flows/:flowId`                                       | Delete a flow                                                                                                                                  |
+| `PUT`    | `/api/playlists/flows/:flowId/enabled`                               | Enable or disable a flow                                                                                                                       |
+| `POST`   | `/api/playlists/flows/:flowId/static-playlist`                       | Save completed flow tracks as a static playlist                                                                                                |
+| `POST`   | `/api/playlists/flows/:flowId/tracks/:jobId/research`                | Research a flow track again; `409` for a track that plays a Library file                                                                       |
+| `GET`    | `/api/playlists/flows/:flowId/lidarr-import-list`                    | Create or read the Lidarr feed token and item count                                                                                            |
+| `GET`    | `/api/playlists/artwork/:playlistId`                                 | Get playlist artwork                                                                                                                           |
+| `PUT`    | `/api/playlists/artwork/:playlistId`                                 | Upload playlist artwork                                                                                                                        |
+| `DELETE` | `/api/playlists/artwork/:playlistId`                                 | Delete playlist artwork                                                                                                                        |
+| `POST`   | `/api/playlists/artwork/:playlistId/generate`                        | Generate playlist artwork                                                                                                                      |
+| `GET`    | `/api/playlists/stream/:jobId`                                       | Stream a playlist track. Optional `format`, `maxBitRate`, and `timeOffset` convert it, as in Subsonic `stream`                                 |
+| `GET`    | `/api/playlists/staging-stream/:jobId`                               | Stream a staged track                                                                                                                          |
+| `POST`   | `/api/playlists/static-playlists`                                    | Create a static playlist with a name and optional `description`                                                                                |
+| `PUT`    | `/api/playlists/static-playlists/:playlistId`                        | Update a static playlist, including `description` and `recordHistory`                                                                          |
+| `PUT`    | `/api/playlists/static-playlists/:playlistId/track-order`            | Reorder tracks by `jobIds` or toggle `smartOrganize` on an editable playlist                                                                   |
+| `PUT`    | `/api/playlists/static-playlists/:playlistId/record-history`         | Enable or disable listening history for a static playlist                                                                                      |
+| `PUT`    | `/api/playlists/static-playlists/:playlistId/track-availability`     | Save a legacy client’s availability preference. The web player shows unavailable tracks automatically.                                         |
+| `DELETE` | `/api/playlists/static-playlists/:playlistId`                        | Delete a static playlist                                                                                                                       |
+| `POST`   | `/api/playlists/static-playlists/:playlistId/tracks`                 | Add a static playlist track; `libraryTrackId` (+ `libraryAlbumId`) pins an existing Library track                                              |
+| `DELETE` | `/api/playlists/static-playlists/:playlistId/tracks/:jobId`          | Delete a static playlist track                                                                                                                 |
+| `POST`   | `/api/playlists/static-playlists/:playlistId/tracks/:jobId/research` | Research a static playlist track                                                                                                               |
+| `POST`   | `/api/playlists/quality-upgrades/:playlistId/:jobId`                 | Search for a track upgrade                                                                                                                     |
+| `POST`   | `/api/playlists/quality-upgrades`                                    | Search for upgrades for every cutoff-unmet track in Wanted                                                                                     |
+| `POST`   | `/api/playlists/static-playlists/:playlistId/sync`                   | Sync a static playlist                                                                                                                         |
+| `POST`   | `/api/playlists/jobs/:jobId/approve`                                 | Approve a download held for review                                                                                                             |
+| `POST`   | `/api/playlists/jobs/:jobId/deny`                                    | Deny a download held for review                                                                                                                |
+| `DELETE` | `/api/playlists/jobs/completed`                                      | Delete completed jobs                                                                                                                          |
+| `DELETE` | `/api/playlists/jobs/all`                                            | Delete all jobs                                                                                                                                |
+| `GET`    | `/api/playlists/worker/settings`                                     | Get worker settings                                                                                                                            |
+| `PUT`    | `/api/playlists/worker/settings`                                     | Update worker settings; `paused: true` holds queued downloads until set back to `false`                                                        |
+| `POST`   | `/api/playlists/worker/start`                                        | Start the worker                                                                                                                               |
+| `POST`   | `/api/playlists/worker/stop`                                         | Stop the worker                                                                                                                                |
+| `POST`   | `/api/playlists/reset`                                               | Reset selected flow playlists                                                                                                                  |
+| `POST`   | `/api/playlists/playlist/:playlistType/create`                       | Queue a rewrite of every flow and static playlist file                                                                                         |
 
-Cancelling a song needs `accessPlaylists` and access to its playlist, or the user who
-requested the Library download. Other users get `403`. The track stays
+An admin can cancel, retry, approve or deny any song. Other users can cancel their own Library requests and songs in their own playlists or Flows. Playlist jobs require `accessPlaylists` and Flow jobs require `accessFlows`. Retrying, approving and denying also require `addAlbum`. Other users get `403`. A cancelled track stays
 monitored, and other songs in the same album download keep downloading. The
 response holds the job's new `status` and `cleanupFailed`. A download client
 that can't confirm cleanup doesn't block the cancel. A finished job returns
@@ -438,65 +473,69 @@ Spotify, ListenBrainz, and Last.fm list the playlists of an account:
 
 Every route in this section requires an administrator.
 
-| Method | Path                                       | Purpose                                                                        |
-| ------ | ------------------------------------------ | ------------------------------------------------------------------------------ |
-| `GET`  | `/api/settings`                            | Read settings                                                                  |
-| `POST` | `/api/settings`                            | Update settings                                                                |
-| `GET`  | `/api/settings/storage-health`             | Return the result of the last storage health check. It does not run the checks |
-| `POST` | `/api/settings/storage-health/check`       | Run the storage health check again                                             |
-| `GET`  | `/api/settings/tasks`                      | List scheduled maintenance tasks                                               |
-| `POST` | `/api/settings/tasks/clear-stale`          | Clear stale task runs                                                          |
-| `POST` | `/api/settings/slskd/test`                 | Test slskd                                                                     |
-| `POST` | `/api/settings/prowlarr/test`              | Test Prowlarr                                                                  |
-| `GET`  | `/api/settings/prowlarr/indexers`          | List Prowlarr Usenet indexers                                                  |
-| `POST` | `/api/settings/nzbget/test`                | Test NZBGet                                                                    |
-| `POST` | `/api/settings/sabnzbd/test`               | Test SABnzbd                                                                   |
-| `POST` | `/api/settings/ytdlp/test`                 | Test yt-dlp                                                                    |
-| `GET`  | `/api/settings/download-clients`           | Read download client settings metadata                                         |
-| `POST` | `/api/settings/download-clients/:key/test` | Test a download client                                                         |
-| `POST` | `/api/settings/webhook/test`               | Test one webhook configuration                                                 |
-| `GET`  | `/api/settings/playlist-files`             | Read the playlist file folder                                                  |
-| `GET`  | `/api/backup`                              | Download a backup zip. Requires a password entered in the last 15 minutes      |
-| `POST` | `/api/backup/restore`                      | Restore a backup zip sent as the request body, then restart                    |
+| Method | Path                                         | Purpose                                                                        |
+| ------ | -------------------------------------------- | ------------------------------------------------------------------------------ |
+| `GET`  | `/api/settings`                              | Read settings                                                                  |
+| `POST` | `/api/settings`                              | Update settings                                                                |
+| `GET`  | `/api/settings/storage-health`               | Return the result of the last storage health check. It does not run the checks |
+| `POST` | `/api/settings/storage-health/check`         | Run the storage health check again                                             |
+| `GET`  | `/api/settings/tasks`                        | List scheduled maintenance tasks                                               |
+| `POST` | `/api/settings/tasks/clear-stale`            | Clear stale task runs                                                          |
+| `POST` | `/api/settings/slskd/test`                   | Test slskd                                                                     |
+| `POST` | `/api/settings/slskd/managed/api-key/rotate` | Rotate the API key for Desktop-managed slskd                                   |
+| `POST` | `/api/settings/prowlarr/test`                | Test Prowlarr                                                                  |
+| `GET`  | `/api/settings/prowlarr/indexers`            | List Prowlarr Usenet indexers                                                  |
+| `POST` | `/api/settings/nzbget/test`                  | Test NZBGet                                                                    |
+| `POST` | `/api/settings/sabnzbd/test`                 | Test SABnzbd                                                                   |
+| `POST` | `/api/settings/ytdlp/test`                   | Test yt-dlp                                                                    |
+| `GET`  | `/api/settings/download-clients`             | Read download client settings metadata                                         |
+| `POST` | `/api/settings/download-clients/:key/test`   | Test a download client                                                         |
+| `POST` | `/api/settings/webhook/test`                 | Test one webhook configuration                                                 |
+| `GET`  | `/api/settings/playlist-files`               | Read the playlist file folder                                                  |
+| `GET`  | `/api/backup`                                | Download a backup zip. Requires a password entered in the last 15 minutes      |
+| `POST` | `/api/backup/restore`                        | Restore a backup zip sent as the request body, then restart                    |
 
 ## Logs
 
 Every route in this section requires an administrator, except `POST /api/logs/client`.
 
-| Method | Path                       | Purpose                                                                                                                                                                                                                                                                          |
-| ------ | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET`  | `/api/logs`                | Log entries, newest first. Optional `level` (the lowest level), `cat`, `q` text, `fp`, `req`, `job`, `hours`, `limit` up to 1000, and `before` or `after` an entry `id` to page                                                                                                  |
-| `GET`  | `/api/logs/problems`       | Warnings and errors from the last `hours` (default 24), grouped by fingerprint with a count and the latest entry                                                                                                                                                                 |
-| `GET`  | `/api/logs/export`         | A text file of the last `hours` (default 24) at `level` and above (default `info`), with a header that names the version and enabled integrations                                                                                                                                |
-| `GET`  | `/api/logs/metadata-calls` | Metadata requests Aurral sent, counted per clock hour for the hours that overlap the last `hours` (default 24), by server, endpoint, the page or background job that sent them, and status (an error code such as `ECONNREFUSED` when no response came back), with hourly totals |
-| `PUT`  | `/api/logs/debug`          | Turn debug logging on or off with `{ "enabled": true }`                                                                                                                                                                                                                          |
-| `POST` | `/api/logs/client`         | Report a browser error. Any signed-in user                                                                                                                                                                                                                                       |
+| Method | Path                 | Purpose                                                                                                                                                                         |
+| ------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`  | `/api/logs`          | Log entries, newest first. Optional `level` (the lowest level), `cat`, `q` text, `fp`, `req`, `job`, `hours`, `limit` up to 1000, and `before` or `after` an entry `id` to page |
+| `GET`  | `/api/logs/problems` | Warnings and errors from the last `hours` (default 24), grouped by fingerprint with a count and the latest entry                                                                |
+| `GET`  | `/api/logs/export`   | A text file of the last `hours` (default 24) at `level` and above (default `info`), with a header that names the version and enabled integrations                               |
+| `PUT`  | `/api/logs/debug`    | Turn debug logging on or off with `{ "enabled": true }`                                                                                                                         |
+| `POST` | `/api/logs/client`   | Report a browser error. Any signed-in user                                                                                                                                      |
 
 ## Scrobbling and play events
 
 The instance API key has no user identity. Account linking and local play-event
 recording require a user's login session.
 
-| Method   | Path                                  | Purpose                                               |
-| -------- | ------------------------------------- | ----------------------------------------------------- |
-| `GET`    | `/api/scrobbling/status`              | Read scrobbling provider status                       |
-| `GET`    | `/api/scrobbling/listenbrainz/link`   | Read ListenBrainz linking                             |
-| `PUT`    | `/api/scrobbling/listenbrainz/link`   | Link ListenBrainz. Requires a user session            |
-| `DELETE` | `/api/scrobbling/listenbrainz/link`   | Unlink ListenBrainz                                   |
-| `PUT`    | `/api/scrobbling/koito/link`          | Configure Koito. Requires a user session              |
-| `DELETE` | `/api/scrobbling/koito/link`          | Unlink Koito                                          |
-| `GET`    | `/api/play-events`                    | Read local play history                               |
-| `POST`   | `/api/play-events`                    | Record a local play event. Requires a user session    |
-| `POST`   | `/api/play-events/now-playing`        | Share now playing. Not recorded. Takes `streamPath`   |
-| `GET`    | `/api/history-servers`                | List the current user's media server history imports  |
-| `PUT`    | `/api/history-servers/:provider`      | Connect Navidrome or Jellyfin. Admins only            |
-| `POST`   | `/api/history-servers/:provider/sync` | Import new plays now                                  |
-| `DELETE` | `/api/history-servers/:provider`      | Disconnect and remove the imported plays              |
-| `GET`    | `/api/plex`                           | Whether the Plex server is connected                  |
-| `POST`   | `/api/plex/sign-in`                   | Start a Plex sign-in                                  |
-| `POST`   | `/api/plex/sign-in/:id`               | Finish a Plex sign-in. With `serverUrl`, admins only  |
-| `PATCH`  | `/api/plex`                           | Turn sending playlists to Plex on or off. Admins only |
-| `DELETE` | `/api/plex`                           | Disconnect the Plex server. Admins only               |
+| Method   | Path                                    | Purpose                                                                       |
+| -------- | --------------------------------------- | ----------------------------------------------------------------------------- |
+| `GET`    | `/api/scrobbling/status`                | Read scrobbling provider status                                               |
+| `GET`    | `/api/scrobbling/listenbrainz/link`     | Read ListenBrainz linking                                                     |
+| `PUT`    | `/api/scrobbling/listenbrainz/link`     | Link ListenBrainz. Requires a user session                                    |
+| `DELETE` | `/api/scrobbling/listenbrainz/link`     | Unlink ListenBrainz                                                           |
+| `PUT`    | `/api/scrobbling/koito/link`            | Configure Koito. Requires a user session                                      |
+| `DELETE` | `/api/scrobbling/koito/link`            | Unlink Koito                                                                  |
+| `GET`    | `/api/play-events`                      | Read local play history                                                       |
+| `POST`   | `/api/play-events`                      | Record a local play event. Requires a user session                            |
+| `GET`    | `/api/play-events/taste-exclusions`     | List the listener’s taste profile exclusions                                  |
+| `PUT`    | `/api/play-events/taste-exclusions`     | Include or exclude a track, playlist or flow for future plays                 |
+| `POST`   | `/api/play-events/now-playing`          | Share now playing. Not recorded. Takes `streamPath`                           |
+| `GET`    | `/api/history-servers`                  | List the current user's media server history imports and shared server status |
+| `PUT`    | `/api/history-servers/:provider/server` | Save the shared Navidrome or Jellyfin server URL. Admins only                 |
+| `DELETE` | `/api/history-servers/:provider/server` | Remove the shared Navidrome or Jellyfin server URL. Admins only               |
+| `PUT`    | `/api/history-servers/:provider`        | Connect a Navidrome or Jellyfin account. With `url`, admins only              |
+| `POST`   | `/api/history-servers/:provider/sync`   | Import new plays now                                                          |
+| `DELETE` | `/api/history-servers/:provider`        | Disconnect. Pass `?deletePlays=true` to remove imported plays                 |
+| `GET`    | `/api/plex`                             | Whether the Plex server is connected                                          |
+| `POST`   | `/api/plex/sign-in`                     | Start a Plex sign-in                                                          |
+| `POST`   | `/api/plex/sign-in/:id`                 | Finish a Plex sign-in. With `serverUrl`, admins only                          |
+| `PATCH`  | `/api/plex`                             | Turn sending playlists to Plex on or off. Admins only                         |
+| `DELETE` | `/api/plex`                             | Disconnect the Plex server. Admins only                                       |
 
 `GET /api/play-events` lists plays recorded in Aurral. Plays imported from a media server are not included.
 

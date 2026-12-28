@@ -80,33 +80,28 @@ test("a late close from an old WebSocket cannot orphan its replacement", async (
   unsubscribeStatus();
 });
 
-test("a missed WebSocket heartbeat retires the dead socket for reconnection", async (t: import("vite-plus/test").TestContext) => {
-  const originalGlobals = {
-    clearTimeout: globalThis.clearTimeout,
-    localStorage: globalThis.localStorage,
-    sessionStorage: globalThis.sessionStorage,
-    setTimeout: globalThis.setTimeout,
-    WebSocket: globalThis.WebSocket,
-    window: globalThis.window,
-  };
+test("idle WebSocket heartbeats skip active connections and retire dead sockets", async (t: import("vite-plus/test").TestContext) => {
+  vi.useFakeTimers();
   const sockets: DeadWebSocket[] = [];
-  const heartbeat = { expire: null as (() => void) | null };
 
   class DeadWebSocket {
     readyState = 0;
     closeCalls = 0;
+    sent: string[] = [];
     onopen?: () => void;
+    onmessage?: (event: { data: string }) => void;
     static CONNECTING = 0;
     static OPEN = 1;
     static CLOSING = 2;
 
     constructor() {
       this.readyState = DeadWebSocket.CONNECTING;
-      this.closeCalls = 0;
       sockets.push(this);
     }
 
-    send() {}
+    send(data: string) {
+      this.sent.push(data);
+    }
 
     close() {
       this.closeCalls += 1;
@@ -121,7 +116,8 @@ test("a missed WebSocket heartbeat retires the dead socket for reconnection", as
 
   vi.resetModules();
 
-  t.onTestFinished(async () => {
+  t.onTestFinished(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -129,23 +125,22 @@ test("a missed WebSocket heartbeat retires the dead socket for reconnection", as
   const unsubscribe = webSocketConnection.subscribeToStatus(() => {});
   const current = requireFixture(sockets[0]);
   current.readyState = DeadWebSocket.OPEN;
-
-  vi.stubGlobal(
-    "setTimeout",
-    (callback: (...args: unknown[]) => void, delay: number, ...args: unknown[]) => {
-      if (delay === 10000) {
-        heartbeat.expire = () => callback(...args);
-        return 12345;
-      }
-      return originalGlobals.setTimeout(callback, delay, ...args);
-    },
-  );
   current.onopen?.();
-  vi.stubGlobal("setTimeout", originalGlobals.setTimeout);
 
-  assert.equal(typeof heartbeat.expire, "function");
-  assert.ok(heartbeat.expire);
-  heartbeat.expire();
+  assert.equal(current.sent.length, 0);
+
+  vi.advanceTimersByTime(20_000);
+  current.onmessage?.({ data: JSON.stringify({ type: "pong", timestamp: Date.now() }) });
+  vi.advanceTimersByTime(10_000);
+  assert.equal(current.sent.length, 0);
+  assert.equal(current.closeCalls, 0);
+
+  vi.advanceTimersByTime(30_000);
+  assert.equal(current.sent.length, 1);
+  assert.equal(JSON.parse(current.sent[0]!).type, "ping");
+  assert.equal(current.closeCalls, 0);
+
+  vi.advanceTimersByTime(10_000);
   assert.equal(current.closeCalls, 1);
 
   unsubscribe();
@@ -212,4 +207,62 @@ test("a tab built for another server version reloads once instead of reading new
   assert.deepEqual(reloads, ["reload"]);
   assert.deepEqual(await openTab(), ["playlist_status"]);
   assert.deepEqual(reloads, ["reload"]);
+});
+
+test("a hosted client does not reload when the server reports a different appVersion", async (t: import("vite-plus/test").TestContext) => {
+  const sockets: MessageSocket[] = [];
+
+  class MessageSocket {
+    readyState = 0;
+    onopen?: () => void;
+    onmessage?: (event: { data: string }) => void;
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+
+    constructor() {
+      sockets.push(this);
+    }
+
+    send() {}
+
+    close() {
+      this.readyState = MessageSocket.CLOSING;
+    }
+  }
+
+  const reloads: string[] = [];
+  vi.stubGlobal("sessionStorage", createStorage());
+  vi.stubGlobal("localStorage", createStorage());
+  vi.stubGlobal("window", {
+    ...browserWindow(),
+    location: { ...browserWindow().location, reload: () => reloads.push("reload") },
+  });
+  vi.stubGlobal("WebSocket", MessageSocket);
+  vi.stubEnv("VITE_APP_VERSION", "2.9.0");
+  vi.stubEnv("VITE_HOSTED", "true");
+  t.onTestFinished(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  vi.resetModules();
+  const received: string[] = [];
+  const webSocketConnection = await import("../../frontend/src/utils/webSocketConnection.ts");
+  const unsubscribe = webSocketConnection.subscribeToChannel("playlists", (message) =>
+    received.push(message.type),
+  );
+  const socket = requireFixture(sockets.at(-1));
+  socket.readyState = MessageSocket.OPEN;
+  socket.onopen?.();
+  for (const message of [
+    { type: "connected", version: "nightly.1301+e8c26bb" },
+    { type: "playlist_status", channel: "playlists" },
+  ]) {
+    socket.onmessage?.({ data: JSON.stringify(message) });
+  }
+  unsubscribe();
+
+  assert.deepEqual(received, ["playlist_status"]);
+  assert.deepEqual(reloads, []);
 });

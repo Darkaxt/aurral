@@ -50,6 +50,13 @@ function makeAudio(name: string, codec: string[]) {
   return filePath;
 }
 
+async function flagFirstId3Tag(filePath: string) {
+  const bytes = await readFile(filePath);
+  assert.equal(bytes.subarray(0, 3).toString("latin1"), "ID3");
+  bytes[5] = (bytes[5] ?? 0) | 0x80;
+  await writeFile(filePath, bytes);
+}
+
 afterAll(async () => {
   await rm(tempDir, { recursive: true, force: true });
 });
@@ -86,6 +93,38 @@ test("tagging a download keeps the uploader's ratings, lyrics, ReplayGain, group
     albumMbid: job.albumMbid,
     trackMbid: job.trackMbid,
   });
+});
+
+test("a NUL in the metadata Aurral writes does not fail the whole tag write", async () => {
+  const filePath = makeAudio("nul-metadata.mp3", ["-c:a", "libmp3lame"]);
+
+  await writeAudioMetadata(filePath, { ...job, trackName: "One\0More Time" });
+
+  const { common } = await parseFile(filePath);
+  assert.equal(common.title, "OneMore Time");
+  assert.equal(common.artist, "Daft Punk");
+});
+
+test("a tag whose header carries a flag is rebuilt instead of leaving the download untagged", async () => {
+  const filePath = makeAudio("flagged-tag.mp3", ["-c:a", "libmp3lame"]);
+  await updateFile(filePath, {
+    title: "one more time (album version)",
+    picture: [{ format: "image/jpeg", data: Buffer.from("cover-art") }],
+    native: { "TXXX:UPLOADER_NOTE": "keep me" },
+  });
+  await flagFirstId3Tag(filePath);
+  assert.equal((await parseFile(filePath)).common.title, "one more time (album version)");
+
+  await writeAudioMetadata(filePath, job);
+
+  const parsed = await parseFile(filePath);
+  assert.equal(parsed.common.title, "One More Time");
+  assert.equal(parsed.common.album, "Discovery");
+  assert.equal(parsed.common.picture?.length, 1);
+  assert.equal(
+    parsed.native["ID3v2.4"]?.find((tag) => tag.id === "TXXX:UPLOADER_NOTE")?.value,
+    "keep me",
+  );
 });
 
 test("tagging an M4A keeps its freeform tags and the tags the job has no value for, and drops a release ID from another album", async () => {
@@ -291,8 +330,9 @@ test("an ID3v2.3 download upgrades through common tags without losing artwork, R
   assert.equal(after.common.album, job.albumName);
   assert.equal(after.common.year, 2001);
   assert.equal(after.common.trackNumber, 1);
-  assert.equal(after.common.trackTotal, 12);
-  assert.equal(after.common.discTotal, 2);
+  // The requested album replaces the uploader’s album and its edition totals.
+  assert.equal(after.common.trackTotal, undefined);
+  assert.equal(after.common.discTotal, undefined);
   assert.equal(after.common.mbReleaseId, undefined);
   assert.deepEqual(
     after.native["ID3v2.4"]
@@ -323,6 +363,8 @@ test("an ID3v2.3 download upgrades through common tags without losing artwork, R
   assert.deepEqual(await writeAudioTags(titleOnly, { title: "Corrected" }), ["title"]);
   const corrected = await parseFile(titleOnly);
   assert.equal(corrected.common.title, "Corrected");
+  assert.equal(corrected.common.trackTotal, 12);
+  assert.equal(corrected.common.discTotal, 2);
   assert.equal(corrected.common.albumArtist, "Proxy");
   assert.deepEqual(
     corrected.native["ID3v2.4"]
@@ -365,7 +407,7 @@ test("an ID3v2.3 download upgrades through common tags without losing artwork, R
       artistMbid: [job.artistMbid],
       releaseGroupMbid: job.albumMbid,
     }),
-    ["title", "artistMbid", "releaseGroupMbid"],
+    ["title", "artistMbid", "releaseGroupMbid", "releaseMbid"],
   );
   const saved22 = await parseFile(v22Path);
   assert.ok(saved22.native["ID3v2.4"]);
@@ -385,6 +427,48 @@ test("an ID3v2.3 download upgrades through common tags without losing artwork, R
   assert.deepEqual((await readFile(v22Path)).subarray(-audio.length), audio);
 });
 
+test("an ID3v2.3 download with invalid comment or lyric languages still upgrades cleanly", async () => {
+  const filePath = makeAudio("invalid-id3-lang.mp3", ["-c:a", "libmp3lame", "-id3v2_version", "0"]);
+  const audio = await readFile(filePath);
+  const frame = (id: string, body: Buffer) => {
+    const header = Buffer.alloc(10);
+    header.write(id);
+    header.writeUInt32BE(body.length, 4);
+    return Buffer.concat([header, body]);
+  };
+  const body = Buffer.concat([
+    frame("TIT2", Buffer.concat([Buffer.from([0]), Buffer.from("Original", "latin1")])),
+    frame(
+      "COMM",
+      Buffer.concat([Buffer.from([0]), Buffer.from('eng\0AURRAL_IDS={"trackMbid":"old"}')]),
+    ),
+    frame("COMM", Buffer.concat([Buffer.from([0]), Buffer.from("\0\0\0\0Null language comment")])),
+    frame(
+      "COMM",
+      Buffer.concat([Buffer.from([0]), Buffer.from("   notes\0Space language comment")]),
+    ),
+    frame("USLT", Buffer.concat([Buffer.from([0]), Buffer.from("en \0Short language lyric")])),
+  ]);
+  const header = Buffer.from([73, 68, 51, 3, 0, 0, 0, 0, 0, 0]);
+  header[6] = (body.length >>> 21) & 127;
+  header[7] = (body.length >>> 14) & 127;
+  header[8] = (body.length >>> 7) & 127;
+  header[9] = body.length & 127;
+  await writeFile(filePath, Buffer.concat([header, body, audio]));
+
+  await writeAudioMetadata(filePath, job);
+
+  const after = await parseFile(filePath);
+  assert.ok(after.native["ID3v2.4"]);
+  assert.equal(after.common.title, job.trackName);
+  assert.deepEqual(
+    after.common.comments?.map((c) => c.text),
+    ["Null language comment", "Space language comment"],
+  );
+  assert.equal(after.common.lyrics?.[0]?.text, "Short language lyric");
+  assert.equal(readAurralIdentity(after)?.trackMbid, job.trackMbid);
+});
+
 test("tagging a fragmented M4A leaves the file as it was instead of breaking its audio", async () => {
   const filePath = makeAudio("fragmented.m4a", [
     "-c:a",
@@ -399,29 +483,114 @@ test("tagging a fragmented M4A leaves the file as it was instead of breaking its
   assert.deepEqual(await readFile(filePath), bytes);
 });
 
-test("tagging an MP3 whose old track and disc numbers end in NUL keeps the track total", async () => {
-  const filePath = makeAudio("nul-numbers.mp3", ["-c:a", "libmp3lame", "-id3v2_version", "0"]);
-  const audio = await readFile(filePath);
-  const frame = (id: string, text: string) => {
-    const body = Buffer.concat([Buffer.from([3]), Buffer.from(text, "utf8")]);
-    const header = Buffer.alloc(10);
-    header.write(id);
-    header[7] = body.length;
-    return Buffer.concat([header, body]);
-  };
-  const body = Buffer.concat([frame("TRCK", "8/48\0"), frame("TPOS", "3\0")]);
-  const header = Buffer.from([73, 68, 51, 4, 0, 0, 0, 0, 0, body.length]);
-  await writeFile(filePath, Buffer.concat([header, body, audio]));
-
-  await writeAudioMetadata(filePath, { ...job, discNumber: 1 });
-
-  const { common } = await parseFile(filePath);
-  assert.equal(common.title, job.trackName);
+test("clearing release tags removes them, and new release tags replace old ones in ID3v2.3", async () => {
+  const metadataArgs = [
+    "title=Old",
+    "BARCODE=0123456789012",
+    "CATALOGNUMBER=OLD-1",
+    "publisher=Old Label",
+  ];
+  const filePath = makeAudio("release.mp3", [
+    "-c:a",
+    "libmp3lame",
+    "-id3v2_version",
+    "3",
+    ...metadataArgs.flatMap((entry) => ["-metadata", entry]),
+  ]);
+  const old = await parseFile(filePath);
+  assert.ok(old.native["ID3v2.3"]);
   assert.deepEqual(
-    [common.trackNumber, common.trackTotal, common.discNumber, common.discTotal ?? null],
-    [1, 48, 1, null],
+    [old.common.barcode, old.common.catalogNumber, old.common.labels],
+    ["0123456789012", ["OLD-1"], ["Old Label"]],
+  );
+
+  const changed = await writeAudioTags(
+    filePath,
+    { trackTotal: 12, date: "2020-05-01", releaseCountry: "JP", media: "CD" },
+    { clear: ["barcode", "catalogNumber", "label", "releaseTrackMbid"] },
+  );
+
+  assert.deepEqual(changed.toSorted(), [
+    "barcode",
+    "catalogNumber",
+    "date",
+    "label",
+    "media",
+    "releaseCountry",
+    "trackTotal",
+  ]);
+  const { common } = await parseFile(filePath);
+  assert.deepEqual(
+    [common.title, common.trackTotal, common.date, common.releaseCountry, common.media],
+    ["Old", 12, "2020-05-01", "JP", "CD"],
+  );
+  assert.deepEqual(
+    [common.barcode, common.catalogNumber, common.labels],
+    [undefined, undefined, undefined],
   );
 });
+
+test.each(["zero padding", "a second ID3 tag"])(
+  "an ID3v2.3 download writes tags when %s follows the tag",
+  async (layout) => {
+    const filePath = makeAudio(`after-${layout.replaceAll(" ", "-")}.mp3`, [
+      "-c:a",
+      "libmp3lame",
+      "-id3v2_version",
+      "0",
+    ]);
+    const audio = await readFile(filePath);
+    const textFrame = (id: string, text: string) => {
+      const body = Buffer.concat([Buffer.from([0]), Buffer.from(text, "latin1")]);
+      const header = Buffer.alloc(10);
+      header.write(id);
+      header.writeUInt32BE(body.length, 4);
+      return Buffer.concat([header, body]);
+    };
+    const tag = (major: number, frames: Buffer[]) => {
+      const body = Buffer.concat(frames);
+      const header = Buffer.from([73, 68, 51, major, 0, 0, 0, 0, 0, 0]);
+      header[6] = (body.length >>> 21) & 127;
+      header[7] = (body.length >>> 14) & 127;
+      header[8] = (body.length >>> 7) & 127;
+      header[9] = body.length & 127;
+      return Buffer.concat([header, body]);
+    };
+    const v23 = tag(3, [
+      textFrame("TIT2", "Uploader title"),
+      textFrame("TXXX", "CUSTOM_V23\0Keep the v2.3 tag"),
+    ]);
+    const v24 = tag(4, [
+      textFrame("TIT2", "Uploader second title"),
+      textFrame("TXXX", "CUSTOM_V24\0Keep the v2.4 tag"),
+    ]);
+    await writeFile(
+      filePath,
+      layout === "zero padding"
+        ? Buffer.concat([v23, Buffer.alloc(1024), audio])
+        : Buffer.concat([v23, v24, audio]),
+    );
+
+    await writeAudioMetadata(filePath, job);
+
+    const after = await parseFile(filePath);
+    assert.ok(after.native["ID3v2.4"]);
+    assert.equal(after.common.title, job.trackName);
+    assert.equal(after.common.artist, job.artistName);
+    assert.deepEqual((await readFile(filePath)).subarray(-audio.length), audio);
+    assert.deepEqual(
+      after.native["ID3v2.4"]
+        ?.map((entry) =>
+          entry.id.startsWith("TXXX:CUSTOM_") ? `${entry.id}=${String(entry.value)}` : "",
+        )
+        .filter(Boolean)
+        .sort(),
+      layout === "a second ID3 tag"
+        ? ["TXXX:CUSTOM_V23=Keep the v2.3 tag", "TXXX:CUSTOM_V24=Keep the v2.4 tag"]
+        : ["TXXX:CUSTOM_V23=Keep the v2.3 tag"],
+    );
+  },
+);
 
 test("tagging a FLAC file with a leading ID3v2.3 header writes Vorbis tags instead of failing with replaceId3", async () => {
   const filePath = makeAudio("id3-prefixed.flac", ["-c:a", "flac"]);
@@ -449,4 +618,142 @@ test("tagging a FLAC file with a leading ID3v2.3 header writes Vorbis tags inste
   assert.equal(after.common.artist, job.artistName);
   assert.equal(after.common.album, job.albumName);
   assert.equal(readAurralIdentity(after)?.trackMbid, job.trackMbid);
+});
+
+test("writing albumArtist removes duplicate Vorbis ALBUM ARTIST and stale albumArtists", async () => {
+  const flac = makeAudio("dup-album-artist.flac", ["-c:a", "flac"]);
+  await updateFile(flac, {
+    albumArtists: ["Various Artists"],
+    native: { "ALBUM ARTIST": "Various Artists" },
+  });
+  await writeAudioMetadata(flac, job);
+  const parsedFlac = await parseFile(flac);
+  assert.equal(parsedFlac.common.albumArtist, "Daft Punk");
+  assert.equal(parsedFlac.common.albumArtists, undefined);
+  assert.deepEqual(
+    parsedFlac.native.vorbis
+      ?.filter((tag) => tag.id.toUpperCase() === "ALBUM ARTIST")
+      .map((tag) => tag.value),
+    [],
+  );
+  assert.deepEqual(
+    parsedFlac.native.vorbis
+      ?.filter((tag) => tag.id.toUpperCase() === "ALBUMARTIST")
+      .map((tag) => tag.value),
+    ["Daft Punk"],
+  );
+
+  const matchingCanonical = makeAudio("canonical-plus-space.flac", ["-c:a", "flac"]);
+  await updateFile(matchingCanonical, {
+    albumArtist: "Daft Punk",
+    native: { "ALBUM ARTIST": "Wrong Uploader" },
+  });
+  assert.deepEqual(await writeAudioTags(matchingCanonical, { albumArtist: "Daft Punk" }), [
+    "albumArtist",
+  ]);
+  assert.deepEqual(await writeAudioTags(matchingCanonical, { albumArtist: "Daft Punk" }), []);
+  const cleaned = await parseFile(matchingCanonical);
+  assert.equal(cleaned.common.albumArtist, "Daft Punk");
+  assert.equal(cleaned.common.albumArtists, undefined);
+  assert.equal(
+    cleaned.native.vorbis?.some((tag) => tag.id.toUpperCase() === "ALBUM ARTIST"),
+    false,
+  );
+
+  for (const [name, codec] of [
+    ["stale-albumartists.mp3", ["-c:a", "libmp3lame"]],
+    ["stale-albumartists.m4a", ["-c:a", "aac"]],
+  ] as const) {
+    const filePath = makeAudio(name, [...codec]);
+    await updateFile(filePath, {
+      albumArtist: "Various Artists",
+      albumArtists: ["Various Artists"],
+    });
+    await writeAudioMetadata(filePath, job);
+    const parsed = await parseFile(filePath);
+    assert.equal(parsed.common.albumArtist, "Daft Punk", name);
+    assert.equal(parsed.common.albumArtists, undefined, name);
+  }
+});
+
+test("tagging a download clears uploader compilation and discSubtitle on studio albums and marks Various Artists compilations", async () => {
+  for (const [name, codec] of [
+    ["studio-split.flac", ["-c:a", "flac"]],
+    ["studio-split.mp3", ["-c:a", "libmp3lame"]],
+    ["studio-split.m4a", ["-c:a", "aac"]],
+  ] as const) {
+    const filePath = makeAudio(name, [...codec]);
+    await updateFile(filePath, { compilation: true, discSubtitle: ["CD 1: Bonus"] });
+    await writeAudioMetadata(filePath, job);
+    const { common } = await parseFile(filePath);
+    assert.equal(common.compilation, undefined, name);
+    assert.equal(common.discSubtitle, undefined, name);
+  }
+
+  const explicitZero = makeAudio("studio-comp-zero.flac", ["-c:a", "flac"]);
+  await updateFile(explicitZero, { compilation: false });
+  await writeAudioMetadata(explicitZero, job);
+  assert.equal((await parseFile(explicitZero)).common.compilation, undefined);
+
+  const legacyV23 = makeAudio("legacy-split.mp3", [
+    "-c:a",
+    "libmp3lame",
+    "-id3v2_version",
+    "3",
+    "-metadata",
+    "compilation=1",
+    "-metadata",
+    "TSST=Bonus Disc",
+    "-metadata",
+    "ALBUMARTISTS=Various Artists",
+  ]);
+  assert.ok((await parseFile(legacyV23)).native["ID3v2.3"]);
+  await writeAudioMetadata(legacyV23, job);
+  const parsedV23 = await parseFile(legacyV23);
+  assert.equal(parsedV23.common.albumArtist, "Daft Punk");
+  assert.equal(parsedV23.common.albumArtists, undefined);
+  assert.equal(parsedV23.common.compilation, undefined);
+  assert.equal(parsedV23.common.discSubtitle, undefined);
+
+  const vaJob = {
+    trackName: "Hooked on a Feeling",
+    artistName: "Various Artists",
+    artistMbid: "89ad4ac3-39f7-470e-963a-56509c546377",
+    artistAliases: ["Blue Swede"],
+    albumName: "Awesome Mix Vol. 1",
+    albumMbid: "99999999-8888-4777-8666-555555555555",
+    trackNumber: 1,
+  };
+  const vaFile = makeAudio("va-track.flac", ["-c:a", "flac"]);
+  await updateFile(vaFile, { compilation: false, discSubtitle: ["Wrong Disc"] });
+  await writeAudioMetadata(vaFile, vaJob);
+  const parsedVa = await parseFile(vaFile);
+  assert.equal(parsedVa.common.compilation, true);
+  assert.equal(parsedVa.common.discSubtitle, undefined);
+  assert.equal(parsedVa.common.albumArtist, "Various Artists");
+  assert.equal(parsedVa.common.artist, "Blue Swede");
+});
+
+test("tagging an MP3 whose old track and disc numbers end in NUL keeps the track total", async () => {
+  const filePath = makeAudio("nul-numbers.mp3", ["-c:a", "libmp3lame", "-id3v2_version", "0"]);
+  const audio = await readFile(filePath);
+  const frame = (id: string, text: string) => {
+    const body = Buffer.concat([Buffer.from([3]), Buffer.from(text, "utf8")]);
+    const header = Buffer.alloc(10);
+    header.write(id);
+    header[7] = body.length;
+    return Buffer.concat([header, body]);
+  };
+  const body = Buffer.concat([frame("TRCK", "8/48\0"), frame("TPOS", "3\0")]);
+  const header = Buffer.from([73, 68, 51, 4, 0, 0, 0, 0, 0, body.length]);
+  await writeFile(filePath, Buffer.concat([header, body, audio]));
+
+  await writeAudioMetadata(filePath, { ...job, discNumber: 1 });
+
+  const { common } = await parseFile(filePath);
+  assert.equal(common.title, job.trackName);
+  assert.deepEqual(
+    [common.trackNumber, common.trackTotal, common.discNumber, common.discTotal ?? null],
+    [1, 48, 1, null],
+  );
 });

@@ -1,8 +1,10 @@
 import { useCallback } from "react";
 import { ListEnd, ListStart, Radio } from "../components/icons";
-import { useAudioQueue } from "../contexts/audioQueueContext";
+import { useAudioQueueActions } from "../contexts/audioQueueContext";
+import { useLounge } from "../contexts/LoungeContext";
 import { useToast } from "../contexts/ToastContext";
 import {
+  fullQueueTracks,
   normalizeQueueTrack,
   radioSeedFor,
   type QueueTrackInput,
@@ -11,7 +13,7 @@ import {
 import type { PlaybackSource } from "./useAlbumTrackListToolbar";
 
 export function useStartRadio() {
-  const { startRadio } = useAudioQueue();
+  const { startRadio } = useAudioQueueActions();
   const { showError } = useToast();
   return useCallback(
     (seed: RadioSeed, options: { label: string; first?: QueueTrackInput | null }) =>
@@ -24,39 +26,68 @@ export function useStartRadio() {
   );
 }
 
+function buildRadioContext(track: QueueTrackInput | QueueTrackInput[]) {
+  const list = Array.isArray(track) ? track : [track];
+  const tracks = list.map((entry) => normalizeQueueTrack(entry));
+  const [first] = tracks;
+  const single = !Array.isArray(track) && first && !first.isPreview ? track : null;
+  const label = (Array.isArray(track) ? first?.album || first?.artist : first?.title) || "Track";
+  return { tracks, label, single };
+}
+
 export function useQueueTrackActions() {
-  const { queueNext, addToQueue } = useAudioQueue();
+  const { queueNext, addToQueue } = useAudioQueueActions();
+  const { lounge, role } = useLounge();
   const { showSuccess } = useToast();
   const startRadio = useStartRadio();
+  const isLoungeListener = role === "listener";
+  const loungeLocked = isLoungeListener && !lounge?.guestQueueEnabled;
 
   return useCallback(
     (
       track: QueueTrackInput | QueueTrackInput[] | null | undefined,
-      {
-        source = null,
-        disabled = false,
-      }: { source?: PlaybackSource | null; disabled?: boolean } = {},
+      options: { source?: PlaybackSource | null; disabled?: boolean } = {},
     ) => {
-      if (Array.isArray(track) ? !track.some((entry) => entry?.src) : !track?.src) return [];
+      if (!track) return [];
+      const playable = (Array.isArray(track) ? track : [track]).filter((entry) => entry.src);
+      if (!playable.length) return [];
+      const full = fullQueueTracks(playable);
+      const source = options.source ?? null;
+      const disabled = options.disabled ?? false;
       const run =
         (
           insert: (
-            track: QueueTrackInput | QueueTrackInput[],
-            options: { source: PlaybackSource | null },
+            target: QueueTrackInput | QueueTrackInput[],
+            opts: { source: PlaybackSource | null },
           ) => unknown,
           message: string,
         ) =>
         () => {
-          if (insert(track!, { source }) === "queued") showSuccess(message);
+          if (insert(full, { source }) === "queued") showSuccess(message);
         };
-      const tracks = (Array.isArray(track) ? track : [track!]).map((entry) =>
-        normalizeQueueTrack(entry),
-      );
-      const [first] = tracks;
-      const single = !Array.isArray(track) && first && !first.isPreview ? track! : null;
-      const label =
-        (Array.isArray(track) ? first?.album || first?.artist : first?.title) || "Track";
-      const radio = () => startRadio(radioSeedFor(tracks), { label, first: single });
+      if (isLoungeListener) {
+        if (!full.length) return [];
+        return [
+          {
+            id: "queue-add",
+            label: "Add to Lounge",
+            icon: ListEnd,
+            disabled: disabled || loungeLocked,
+            onSelect: run(addToQueue, "Added to Lounge"),
+          },
+        ];
+      }
+      const radio = {
+        id: "radio",
+        label: "Start radio",
+        icon: Radio,
+        disabled,
+        onSelect: () => {
+          const { tracks, label, single } = buildRadioContext(track);
+          return startRadio(radioSeedFor(tracks), { label, first: single });
+        },
+      };
+      if (!full.length) return [radio];
       return [
         {
           id: "queue-next",
@@ -72,15 +103,56 @@ export function useQueueTrackActions() {
           disabled,
           onSelect: run(addToQueue, "Added to queue"),
         },
-        {
-          id: "radio",
-          label: "Start radio",
-          icon: Radio,
-          disabled,
-          onSelect: radio,
-        },
+        radio,
       ];
     },
-    [addToQueue, queueNext, showSuccess, startRadio],
+    [addToQueue, isLoungeListener, loungeLocked, queueNext, showSuccess, startRadio],
   );
+}
+
+export function useCollectionQueueItems() {
+  const { lounge, role: loungeRole } = useLounge();
+  const startRadio = useStartRadio();
+  return (
+    queue: (position: "next" | "end") => unknown,
+    disabled = false,
+    radio?: { seed: RadioSeed; label: string },
+  ) =>
+    loungeRole === "listener"
+      ? [
+          {
+            id: "queue-add",
+            label: "Add to Lounge",
+            icon: ListEnd,
+            disabled: disabled || !lounge?.guestQueueEnabled,
+            onSelect: () => queue("end"),
+          },
+        ]
+      : [
+          {
+            id: "queue-next",
+            label: "Play next",
+            icon: ListStart,
+            disabled,
+            onSelect: () => queue("next"),
+          },
+          {
+            id: "queue-add",
+            label: "Add to queue",
+            icon: ListEnd,
+            disabled,
+            onSelect: () => queue("end"),
+          },
+          ...(radio
+            ? [
+                {
+                  id: "radio",
+                  label: "Start radio",
+                  icon: Radio,
+                  disabled,
+                  onSelect: () => startRadio(radio.seed, { label: radio.label }),
+                },
+              ]
+            : []),
+        ];
 }

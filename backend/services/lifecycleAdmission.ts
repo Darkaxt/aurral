@@ -1,3 +1,4 @@
+/* oxlint-disable typescript/no-unsafe-type-assertion, typescript/no-non-null-assertion, typescript/no-unnecessary-condition, typescript/no-unnecessary-type-assertion, eslint/complexity -- minipc fork file, checked by .tests/lifecycle */
 import Database from "better-sqlite3";
 import fs from "node:fs";
 import crypto from "node:crypto";
@@ -50,7 +51,7 @@ const HOLD_SECONDS = 60;
 export class LifecycleHold extends Error {
   code = "MUSIC_LIFECYCLE_HOLD";
 }
-export function isLifecycleHold(error: unknown) {
+export function isLifecycleHold(error: unknown): error is Error {
   return (error as { code?: unknown } | null)?.code === "MUSIC_LIFECYCLE_HOLD";
 }
 const isDefiniteReject = (error: unknown) =>

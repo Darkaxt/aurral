@@ -4,9 +4,10 @@
 // trackMatching engine, so this module only owns how Aurral asks Deezer for
 // candidates.
 
+import { isVariousArtistsCredit } from "../../../lib/artistCredit.ts";
 import { normalizeReleaseText } from "../providers/metadataRanking.ts";
-import { normalizeMatchText } from "../trackMatching/nativeMatcher.ts";
-import { stripReleaseTypeSuffix } from "./trackSearchQueries.ts";
+import { titleMatchText } from "../trackMatching/nativeMatcher.ts";
+import { stripReleaseTypeSuffix, trackSearchArtist } from "./trackSearchQueries.ts";
 import { coreAlbumTitle } from "../trackMatching/titleText.ts";
 
 function quote(value: string | null | undefined) {
@@ -26,8 +27,8 @@ function uniqueQueries(queries: string[]) {
 }
 
 export function isSameCoreAlbum(left: string | null | undefined, right: string | null | undefined) {
-  const key = normalizeMatchText(coreAlbumTitle(left));
-  return Boolean(key) && key === normalizeMatchText(coreAlbumTitle(right));
+  const key = titleMatchText(coreAlbumTitle(left));
+  return Boolean(key) && key === titleMatchText(coreAlbumTitle(right));
 }
 
 interface DeemixAlbumContext {
@@ -37,9 +38,9 @@ interface DeemixAlbumContext {
 }
 
 export function buildDeemixAlbumSearchQueries(context: DeemixAlbumContext) {
-  const albumName = stripReleaseTypeSuffix(context?.albumName);
+  const albumName = stripReleaseTypeSuffix(context.albumName);
   const coreAlbum = coreAlbumTitle(albumName);
-  const artistName = context?.compilation ? "" : String(context?.artistName || "").trim();
+  const artistName = context.compilation ? "" : String(context.artistName || "").trim();
   if (!albumName) return [];
   return uniqueQueries(
     artistName
@@ -53,17 +54,28 @@ interface DeemixTrackContext {
   title?: string | null;
   artistName?: string | null;
   artist?: string | null;
+  artistAliases?: string[] | null;
 }
 
 export function buildDeemixSearchQueries(context: DeemixTrackContext) {
-  const trackName = String(context?.trackName || context?.title || "").trim();
-  const artistName = String(context?.artistName || context?.artist || "").trim();
+  const trackName = String(context.trackName || context.title || "").trim();
+  const artistName = trackSearchArtist({
+    artistName: context.artistName || context.artist,
+    artistAliases: context.artistAliases,
+  });
   if (!trackName) return [];
   const queries = [];
   if (artistName) {
     // Deezer's advanced search syntax keeps the first pass tight.
     queries.push(`artist:"${quote(artistName)}" track:"${quote(trackName)}"`);
     queries.push(`${artistName} ${trackName}`);
+    for (const rawAlias of context.artistAliases ?? []) {
+      const alias = String(rawAlias || "").trim();
+      if (!alias || isVariousArtistsCredit(alias)) continue;
+      if (alias.toLowerCase() === artistName.toLowerCase()) continue;
+      queries.push(`artist:"${quote(alias)}" track:"${quote(trackName)}"`);
+    }
+    queries.push(`track:"${quote(trackName)}"`);
   } else {
     queries.push(trackName);
   }

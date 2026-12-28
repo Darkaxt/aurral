@@ -5,8 +5,15 @@ import {
   systemTaskSchema,
   type SystemTask,
 } from "./jobs/systemTasks.ts";
+import { asAppError, isPermanentError } from "../../lib/errors.ts";
 
 type RunContext = Omit<Parameters<ReturnType<typeof systemTask>["run"]>[1], "job">;
+
+// A server that cannot answer the task spends its attempts on nothing.
+export const resolveSystemTaskRetry = (error: unknown) =>
+  isPermanentError(error)
+    ? { action: "fail" as const, message: asAppError(error)?.message || String(error) }
+    : undefined;
 
 export async function processSystemTask(
   payload: SystemTask,
@@ -24,11 +31,9 @@ const workers = new Map(
       processJob: processSystemTask,
       prepareJob: (payload, _job, context) => systemTask(payload.kind).prepare?.(context) ?? null,
       interruptible: (payload) => systemTask(payload.kind).interruptible === true,
-      onJobSuccess(payload) {
-        const cache = systemTask(payload.kind).invalidates;
-        if (cache && process.connected && process.send) {
-          process.send({ type: "cache-invalidate", cache });
-        }
+      resolveRetry: resolveSystemTaskRetry,
+      onJobSuccess: (payload, _job, result) => {
+        systemTask(payload.kind).afterComplete?.(payload, result);
       },
     }),
   ]),

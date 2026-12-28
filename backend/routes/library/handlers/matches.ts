@@ -14,6 +14,7 @@ import {
   setLibraryAlbumReleaseGroup,
   setLibraryArtistMbid,
 } from "../../../services/libraryMediaStore.ts";
+import { recordCatalogGenres } from "../../../services/libraryCatalogGenres.ts";
 import {
   getAlbumByMbid,
   getArtistByMbid,
@@ -105,7 +106,7 @@ async function albumMatches(
               id: entry.id,
               title: entry.title || "Untitled",
               type: entry.type || "Album",
-              secondaryTypes: (entry.secondaryTypes ?? []).filter(
+              secondaryTypes: entry.secondaryTypes.filter(
                 (type): type is string => typeof type === "string",
               ),
               year: entry.releaseDate?.slice(0, 4) || null,
@@ -124,7 +125,7 @@ export default new Hono<AppEnv>()
     "/artists/:id/matches",
     noCache,
     requireAuth,
-    requirePermission("addArtist"),
+    requirePermission("editArtistMetadata"),
     validate("query", matchQuery),
     async (c) => {
       const artist = db
@@ -141,7 +142,7 @@ export default new Hono<AppEnv>()
   .put(
     "/artists/:id/mbid",
     requireAuth,
-    requirePermission("addArtist"),
+    requirePermission("editArtistMetadata"),
     validate("json", mbidInput),
     async (c) => {
       const artistId = Number(c.req.param("id"));
@@ -150,9 +151,12 @@ export default new Hono<AppEnv>()
         return c.json({ error: "A MusicBrainz artist ID or null is required" }, 400);
       }
       let musicbrainzName = null;
+      let matchedArtistGenres: string[] | null = null;
       if (mbid) {
         try {
-          musicbrainzName = (await getArtistByMbid(mbid)).name || null;
+          const fetchedArtist = await getArtistByMbid(mbid);
+          musicbrainzName = fetchedArtist.name || null;
+          matchedArtistGenres = fetchedArtist.genres;
         } catch (error) {
           if (isMetadataNotFoundError(error)) {
             return c.json({ error: "MusicBrainz has no artist with that ID" }, 404);
@@ -163,6 +167,9 @@ export default new Hono<AppEnv>()
       const result = setLibraryArtistMbid(artistId, mbid);
       const { artist } = result;
       if (!artist) return c.json({ error: "Artist not found" }, 404);
+      if (mbid && matchedArtistGenres) {
+        recordCatalogGenres("artist", mbid, matchedArtistGenres);
+      }
       return c.json(
         {
           id: artist.id,
@@ -179,7 +186,7 @@ export default new Hono<AppEnv>()
     "/albums/:id/matches",
     noCache,
     requireAuth,
-    requirePermission("addAlbum"),
+    requirePermission("editAlbumMetadata"),
     validate("query", matchQuery),
     async (c) => {
       const album = db
@@ -202,7 +209,7 @@ export default new Hono<AppEnv>()
   .put(
     "/albums/:id/release-group",
     requireAuth,
-    requirePermission("addAlbum"),
+    requirePermission("editAlbumMetadata"),
     validate("json", mbidInput),
     async (c) => {
       const albumId = Number(c.req.param("id"));
@@ -211,9 +218,12 @@ export default new Hono<AppEnv>()
         return c.json({ error: "A MusicBrainz release group ID or null is required" }, 400);
       }
       let musicbrainzTitle = null;
+      let matchedAlbumGenres: string[] | null = null;
       if (mbid) {
         try {
-          musicbrainzTitle = (await getAlbumByMbid(mbid)).title || null;
+          const fetchedAlbum = await getAlbumByMbid(mbid);
+          musicbrainzTitle = fetchedAlbum.title || null;
+          matchedAlbumGenres = fetchedAlbum.genres;
         } catch (error) {
           if (isMetadataNotFoundError(error)) {
             return c.json({ error: "MusicBrainz has no release group with that ID" }, 404);
@@ -234,6 +244,9 @@ export default new Hono<AppEnv>()
         }
         return c.json({ error: "Album not found" }, 404);
       }
+      if (mbid && matchedAlbumGenres) {
+        recordCatalogGenres("album", mbid, matchedAlbumGenres);
+      }
       return c.json(
         {
           id: result.album.id,
@@ -246,17 +259,23 @@ export default new Hono<AppEnv>()
       );
     },
   )
-  .get("/tracks/:id/matches", noCache, requireAuth, requirePermission("addAlbum"), async (c) => {
-    const trackId = Number(c.req.param("id"));
-    if (!Number.isSafeInteger(trackId)) return c.json({ error: "Track not found" }, 404);
-    const result = await listTrackMatches(trackId);
-    if ("error" in result) return c.json({ error: result.error }, result.status);
-    return c.json(result, 200);
-  })
+  .get(
+    "/tracks/:id/matches",
+    noCache,
+    requireAuth,
+    requirePermission("editAlbumMetadata"),
+    async (c) => {
+      const trackId = Number(c.req.param("id"));
+      if (!Number.isSafeInteger(trackId)) return c.json({ error: "Track not found" }, 404);
+      const result = await listTrackMatches(trackId);
+      if ("error" in result) return c.json({ error: result.error }, result.status);
+      return c.json(result, 200);
+    },
+  )
   .put(
     "/tracks/:id/recording",
     requireAuth,
-    requirePermission("addAlbum"),
+    requirePermission("editAlbumMetadata"),
     validate("json", mbidInput),
     async (c) => {
       const trackId = Number(c.req.param("id"));

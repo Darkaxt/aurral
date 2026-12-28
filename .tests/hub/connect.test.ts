@@ -21,8 +21,17 @@ import { approveLink, startLink } from "../../hub/src/links.ts";
 import { sha256Hex } from "../../hub/src/instances.ts";
 import hub, { type Bindings } from "../../hub/src/index.ts";
 import { localHub } from "../../hub/testing.ts";
+import {
+  cookieHeader,
+  cookieJar,
+  createGitHubAccount,
+  githubOAuthResponse,
+  HUB_AUTH_ENV,
+  HUB_ORIGIN as ORIGIN,
+  postHubForm,
+  resetHubTables,
+} from "./helpers.ts";
 
-const ORIGIN = "http://hub.test";
 const APP_ORIGIN = "https://music.aurral.org";
 const CONNECT_DOMAIN = "aurral.dev";
 const RELAY_SECRET = "relay-secret-value-for-connect-tests";
@@ -31,15 +40,12 @@ const keyPair = await generateEd25519KeyPair();
 const local = await localHub();
 const env: Bindings = {
   ...local.env,
-  HUB_ORIGIN: ORIGIN,
+  ...HUB_AUTH_ENV,
   APP_ORIGIN,
   CONNECT_DOMAIN,
   CONNECT_RELAY_URL: "wss://relay.aurral.dev/tunnel",
   CONNECT_SIGNING_KEY: JSON.stringify(keyPair.privateJwk),
   CONNECT_RELAY_SECRET: RELAY_SECRET,
-  AUTH_SECRET: "a-test-secret-that-is-long-enough-for-better-auth",
-  GITHUB_CLIENT_ID: "github-client",
-  GITHUB_CLIENT_SECRET: "github-secret",
 };
 afterAll(() => local.dispose());
 
@@ -49,81 +55,37 @@ let githubId = 7001;
 beforeEach(() => {
   vi.stubGlobal("fetch", async (input: string | URL | Request) => {
     const url = new URL(input instanceof Request ? input.url : input);
-    if (url.href === "https://github.com/login/oauth/access_token") {
-      return Response.json({
-        access_token: "gho_secret",
-        token_type: "bearer",
-        scope: "read:user",
-      });
-    }
-    if (url.href === "https://api.github.com/user") {
-      return Response.json({ id: githubId, login: `user${githubId}` });
-    }
-    return new Response(null, { status: 404 });
+    return (
+      githubOAuthResponse(url, () => ({ id: githubId, login: `user${githubId}` })) ??
+      new Response(null, { status: 404 })
+    );
   });
 });
 afterEach(() => vi.unstubAllGlobals());
 
 const api = (path: string, init?: RequestInit) => hub.request(`${ORIGIN}${path}`, init, env);
-
-const cookieJar = (response: Response, jar = new Map<string, string>()) => {
-  for (const cookie of response.headers.getSetCookie()) {
-    const [pair = ""] = cookie.split(";");
-    const [name = "", value = ""] = pair.split("=");
-    if (value) jar.set(name, value);
-    else jar.delete(name);
-  }
-  return jar;
-};
-const cookieHeader = (jar: Map<string, string>) =>
-  [...jar].map(([name, value]) => `${name}=${value}`).join("; ");
-
 const form = (path: string, jar: Map<string, string>, fields: Record<string, string>) =>
-  api(path, {
-    method: "POST",
-    headers: {
-      cookie: cookieHeader(jar),
-      origin: ORIGIN,
-      "content-type": "application/x-www-form-urlencoded",
-    },
-    body: new URLSearchParams(fields),
-  });
+  postHubForm(env, path, fields, { jar });
 
 const reset = () =>
-  db.batch(
-    [
-      "connect_client_tokens",
-      "connect_auth_codes",
-      "connect_slugs",
-      "connect_servers",
-      "connect_entitlements",
-      "listening",
-      "friends",
-      "publications",
-      "links",
-      "instances",
-      "handles",
-      "accounts",
-    ].map((table) => db.prepare(`DELETE FROM ${table}`)),
-  );
+  resetHubTables(db, [
+    "connect_client_tokens",
+    "connect_auth_codes",
+    "connect_slugs",
+    "connect_servers",
+    "connect_entitlements",
+    "listening",
+    "friends",
+    "publications",
+    "links",
+    "instances",
+    "handles",
+    "accounts",
+  ]);
 
-async function createAccount(id: number, handle: string) {
+function createAccount(id: number, handle: string) {
   githubId = id;
-  const start = await api("/account/sign-in/github");
-  const state = new URL(start.headers.get("location") ?? "").searchParams.get("state");
-  const jar = cookieJar(start);
-  const callback = await api(`/v1/auth/callback/github?code=code&state=${state}`, {
-    headers: { cookie: cookieHeader(jar) },
-  });
-  const authed = cookieJar(callback, jar);
-  const claimed = await form("/account/handle", authed, { handle });
-  assert.equal(claimed.status, 302);
-  const accountId = await db
-    .prepare("SELECT account_id FROM handles WHERE handle = ?")
-    .bind(handle)
-    .first<string>("account_id");
-  assert.ok(accountId);
-  return { accountId, jar: authed, handle };
+  return createGitHubAccount(env, handle);
 }
 
 async function linkServer(
@@ -527,6 +489,12 @@ test("PKCE client flow, CORS, server discovery, household cap, and relay status 
   });
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get("access-control-allow-origin"), APP_ORIGIN);
+  const desktopPreflight = await api("/v1/connect/servers", {
+    method: "OPTIONS",
+    headers: { origin: "aurral://app" },
+  });
+  assert.equal(desktopPreflight.status, 204);
+  assert.equal(desktopPreflight.headers.get("access-control-allow-origin"), "aurral://app");
 
   const verifier = "v".repeat(64);
   const challenge = await sha256Base64Url(verifier);
@@ -638,6 +606,12 @@ test("PKCE client flow, CORS, server discovery, household cap, and relay status 
   assert.ok(verifiedAssertion);
   assert.equal(verifiedAssertion.sub, owner.accountId);
   assert.equal(verifiedAssertion.handle, "house_owner");
+  const tokenCreatedAt = await db
+    .prepare("SELECT created_at FROM connect_client_tokens WHERE token_hash = ?")
+    .bind(await sha256Hex(clientToken))
+    .first<number>("created_at");
+  assert.ok(tokenCreatedAt);
+  assert.equal(verifiedAssertion.auth_time, Math.floor(tokenCreatedAt / 1000));
 
   const members: { accountId: string; jar: Map<string, string> }[] = [];
   for (let index = 1; index <= 10; index += 1) {
@@ -706,4 +680,444 @@ test("PKCE client flow, CORS, server discovery, household cap, and relay status 
       .status,
     401,
   );
+});
+
+test("Connect client token approves a pending server link code once without a second browser flow", async () => {
+  await reset();
+  const { jar } = await createAccount(7901, "desktop_link");
+  const verifier = "v".repeat(48);
+  const challenge = await sha256Base64Url(verifier);
+  const redirectUri = "http://127.0.0.1:43210/connect/callback";
+  const approvePost = await form("/connect/authorize", jar, {
+    client_id: "desktop",
+    redirect_uri: redirectUri,
+    code_challenge: challenge,
+    state: "state-desktop-link",
+  });
+  assert.equal(approvePost.status, 302);
+  const authCode =
+    new URL(approvePost.headers.get("location") ?? "").searchParams.get("code") ?? "";
+  const exchanged = await api("/v1/connect/token", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ code: authCode, codeVerifier: verifier, redirectUri }),
+  });
+  assert.equal(exchanged.status, 200);
+  const { token: clientToken } = v.parse(v.object({ token: v.string() }), await exchanged.json());
+
+  const inst = makeInstance(99);
+  const serverLinkToken = "desktop-auto-link-token".padEnd(43, "a").slice(0, 43);
+  const started = await startLink(db, {
+    instanceId: inst.instanceId,
+    userName: "admin",
+    tokenHash: await sha256Hex(serverLinkToken),
+  });
+  assert.ok(started);
+
+  const unauth = await api("/v1/connect/links/approve", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ code: started.userCode }),
+  });
+  assert.equal(unauth.status, 401);
+
+  const invalid = await api("/v1/connect/links/approve", {
+    method: "POST",
+    headers: { authorization: `Bearer ${clientToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ code: "1234" }),
+  });
+  assert.equal(invalid.status, 400);
+
+  const beforeServers = await api("/v1/connect/servers", {
+    headers: { authorization: `Bearer ${clientToken}` },
+  });
+  assert.equal(beforeServers.status, 200);
+  assert.deepEqual(
+    v.parse(
+      v.object({ hasLinkedServers: v.boolean(), servers: v.array(v.unknown()) }),
+      await beforeServers.json(),
+    ),
+    { hasLinkedServers: false, servers: [] },
+  );
+
+  const approved = await api("/v1/connect/links/approve", {
+    method: "POST",
+    headers: { authorization: `Bearer ${clientToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ code: started.userCode }),
+  });
+  assert.equal(approved.status, 200);
+  assert.deepEqual(await approved.json(), { ok: true });
+
+  const afterServers = await api("/v1/connect/servers", {
+    headers: { authorization: `Bearer ${clientToken}` },
+  });
+  assert.equal(afterServers.status, 200);
+  assert.deepEqual(
+    v.parse(
+      v.object({ hasLinkedServers: v.boolean(), servers: v.array(v.unknown()) }),
+      await afterServers.json(),
+    ),
+    { hasLinkedServers: true, servers: [] },
+  );
+
+  const linkCheck = await api("/v1/link", {
+    headers: { authorization: `Bearer ${serverLinkToken}` },
+  });
+  assert.equal(linkCheck.status, 200);
+  const linkBody = v.parse(
+    v.object({ status: v.literal("linked"), handle: v.string(), accountId: v.string() }),
+    await linkCheck.json(),
+  );
+  assert.equal(linkBody.handle, "desktop_link");
+
+  const replayed = await api("/v1/connect/links/approve", {
+    method: "POST",
+    headers: { authorization: `Bearer ${clientToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ code: started.userCode }),
+  });
+  assert.equal(replayed.status, 404);
+});
+
+test("connect account suggests available handle slug and client token can remove an owned server", async () => {
+  await reset();
+  const owner = await createAccount(7910, "lee_kelly");
+  const other = await createAccount(7911, "other_user");
+  const instA = makeInstance(101);
+  const instB = makeInstance(102);
+  const linkA = await linkServer(owner.accountId, instA.instanceId, "lee", "sugA_");
+  const linkB = await linkServer(owner.accountId, instB.instanceId, "lee", "sugB_");
+
+  const firstAccount = await api("/v1/connect/account", {
+    headers: { authorization: `Bearer ${linkA}` },
+  });
+  assert.equal(firstAccount.status, 200);
+  const firstBody = v.parse(
+    v.object({ suggestedSlug: v.nullable(v.string()) }),
+    await firstAccount.json(),
+  );
+  assert.equal(firstBody.suggestedSlug, "lee-kelly");
+
+  assert.equal(
+    (
+      await api("/v1/connect/servers", {
+        method: "POST",
+        headers: { authorization: `Bearer ${linkA}`, "content-type": "application/json" },
+        body: JSON.stringify({ ...instA, slug: "lee-kelly", name: "MacBook", startTrial: true }),
+      })
+    ).status,
+    201,
+  );
+
+  const secondAccount = await api("/v1/connect/account", {
+    headers: { authorization: `Bearer ${linkB}` },
+  });
+  assert.equal(secondAccount.status, 200);
+  const secondBody = v.parse(
+    v.object({ suggestedSlug: v.nullable(v.string()) }),
+    await secondAccount.json(),
+  );
+  assert.equal(secondBody.suggestedSlug, "lee-kelly-2");
+
+  const mintClientToken = async (jar: Map<string, string>, state: string) => {
+    const verifier = `${state}${"v".repeat(48)}`.slice(0, 48);
+    const challenge = await sha256Base64Url(verifier);
+    const redirectUri = "http://127.0.0.1:43211/connect/callback";
+    const approvePost = await form("/connect/authorize", jar, {
+      client_id: "desktop",
+      redirect_uri: redirectUri,
+      code_challenge: challenge,
+      state,
+    });
+    assert.equal(approvePost.status, 302);
+    const authCode =
+      new URL(approvePost.headers.get("location") ?? "").searchParams.get("code") ?? "";
+    const exchanged = await api("/v1/connect/token", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: authCode, codeVerifier: verifier, redirectUri }),
+    });
+    assert.equal(exchanged.status, 200);
+    return v.parse(v.object({ token: v.string() }), await exchanged.json()).token;
+  };
+
+  const ownerClientToken = await mintClientToken(owner.jar, "state-rm-owner");
+  const otherClientToken = await mintClientToken(other.jar, "state-rm-other");
+
+  const unauthDel = await api(`/v1/connect/servers/${instA.instanceId}`, {
+    method: "DELETE",
+    headers: { authorization: "Bearer bogus-token" },
+  });
+  assert.equal(unauthDel.status, 401);
+
+  const forbiddenDel = await api(`/v1/connect/servers/${instA.instanceId}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${otherClientToken}` },
+  });
+  assert.equal(forbiddenDel.status, 403);
+
+  const okDel = await api(`/v1/connect/servers/${instA.instanceId}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${ownerClientToken}` },
+  });
+  assert.equal(okDel.status, 204);
+
+  const listed = await api("/v1/connect/servers", {
+    headers: { authorization: `Bearer ${ownerClientToken}` },
+  });
+  assert.equal(listed.status, 200);
+  const listedBody = v.parse(
+    v.object({ servers: v.array(v.object({ instanceId: v.string() })) }),
+    await listed.json(),
+  );
+  assert.deepEqual(listedBody.servers, []);
+});
+
+test("popup OAuth, handle_required link guard, and Manage Account client APIs", async () => {
+  await reset();
+  const selfOrigin = "https://music.myhome.example";
+  const verifier = `popup-verifier-${"v".repeat(48)}`.slice(0, 48);
+  const challenge = await sha256Base64Url(verifier);
+  const redirectUri = `popup:${selfOrigin}`;
+
+  assert.equal(isAllowedRedirectUri("web", redirectUri, APP_ORIGIN), true);
+  assert.equal(isAllowedRedirectUri("web", "popup:javascript:alert(1)", APP_ORIGIN), false);
+
+  githubId = 8101;
+  const oauthStart = await api(
+    `/account/sign-in/github?popup=1&origin=${encodeURIComponent(selfOrigin)}&code_challenge=${encodeURIComponent(challenge)}&state=popstate1`,
+  );
+  assert.equal(oauthStart.status, 302);
+  const oauthLoc = new URL(oauthStart.headers.get("location") ?? "");
+  const oauthState = oauthLoc.searchParams.get("state");
+  assert.ok(oauthState);
+  const jar = cookieJar(oauthStart);
+
+  const oauthCb = await api(`/v1/auth/callback/github?code=code&state=${oauthState}`, {
+    headers: { cookie: cookieHeader(jar) },
+  });
+  assert.equal(oauthCb.status, 302);
+  const authedJar = cookieJar(oauthCb, jar);
+  const nextLoc = oauthCb.headers.get("location") ?? "";
+  assert.ok(nextLoc.includes("/account/popup-complete?tx="));
+
+  const forgedDirect = await api(`/account/popup-complete?tx=forged`, {
+    headers: { cookie: cookieHeader(authedJar) },
+  });
+  assert.equal(forgedDirect.status, 400);
+
+  const approvePromptRes = await api(nextLoc, {
+    headers: { cookie: cookieHeader(authedJar) },
+  });
+  assert.equal(approvePromptRes.status, 200);
+  const approveHtml = await approvePromptRes.text();
+  assert.match(approveHtml, /Continue to music\.myhome\.example/);
+  assert.doesNotMatch(approveHtml, /aurral-connect-auth/);
+
+  const txParam = new URL(nextLoc, ORIGIN).searchParams.get("tx") ?? "";
+  const popupPageRes = await form("/account/popup-complete", authedJar, {
+    tx: txParam,
+    action: "approve",
+  });
+  assert.equal(popupPageRes.status, 200);
+  const popupHtml = await popupPageRes.text();
+  assert.match(popupHtml, /aurral-connect-auth/);
+  assert.ok(popupHtml.includes(selfOrigin));
+  const codeMatch = /"code":"([^"]+)"/.exec(popupHtml);
+  assert.ok(codeMatch?.[1]);
+
+  const replayPopup = await form("/account/popup-complete", authedJar, {
+    tx: txParam,
+    action: "approve",
+  });
+  assert.equal(replayPopup.status, 400);
+
+  const tokenRes = await api("/v1/connect/token", {
+    method: "POST",
+    headers: { origin: selfOrigin, "content-type": "application/json" },
+    body: JSON.stringify({
+      code: codeMatch[1],
+      codeVerifier: verifier,
+      redirectUri,
+    }),
+  });
+  assert.equal(tokenRes.status, 200);
+  assert.equal(tokenRes.headers.get("access-control-allow-origin"), selfOrigin);
+  const tokenBody = (await tokenRes.json()) as {
+    token: string;
+    account: { id: string; handle: string | null; provider: string | null };
+  };
+  assert.equal(tokenBody.account.handle, null);
+  assert.equal(tokenBody.account.provider, "github");
+
+  const inst = makeInstance(42);
+  const startedLink = await startLink(db, {
+    instanceId: inst.instanceId,
+    userName: "lee",
+    tokenHash: await sha256Hex("l".repeat(43)),
+  });
+  assert.ok(startedLink);
+
+  const noHandleApprove = await api("/v1/connect/links/approve", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${tokenBody.token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ code: startedLink.userCode }),
+  });
+  assert.equal(noHandleApprove.status, 403);
+  assert.equal(((await noHandleApprove.json()) as { error: string }).error, "handle_required");
+
+  const claimed = await api("/v1/connect/handle", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${tokenBody.token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ handle: "popup_user" }),
+  });
+  assert.equal(claimed.status, 200);
+
+  const approvedLink = await api("/v1/connect/links/approve", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${tokenBody.token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ code: startedLink.userCode }),
+  });
+  assert.equal(approvedLink.status, 200);
+
+  const meRes = await api("/v1/connect/me", {
+    headers: { authorization: `Bearer ${tokenBody.token}` },
+  });
+  assert.equal(meRes.status, 200);
+  const meBody = (await meRes.json()) as {
+    account: { id: string; handle: string | null; email: string | null; provider: string | null };
+    links: Array<{ id: string; userName: string }>;
+  };
+  assert.equal(meBody.account.handle, "popup_user");
+  assert.equal(meBody.account.provider, "github");
+  assert.equal(meBody.links.length, 1);
+  assert.equal(meBody.links[0]?.userName, "lee");
+
+  const unlinkRes = await api(`/v1/connect/links/${meBody.links[0]?.id}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${tokenBody.token}` },
+  });
+  assert.equal(unlinkRes.status, 204);
+
+  const meAfterUnlink = (await (
+    await api("/v1/connect/me", {
+      headers: { authorization: `Bearer ${tokenBody.token}` },
+    })
+  ).json()) as { links: unknown[] };
+  assert.equal(meAfterUnlink.links.length, 0);
+
+  const portalFallback = await api("/v1/connect/billing/portal", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${tokenBody.token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ returnUrl: `${selfOrigin}/settings/connect` }),
+  });
+  assert.equal(portalFallback.status, 200);
+  const portalBody = (await portalFallback.json()) as { url: string };
+  assert.match(portalBody.url, /^https:\/\//);
+
+  const checkoutUnconfigured = await api("/v1/connect/billing/checkout", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${tokenBody.token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ plan: "monthly", returnUrl: `${selfOrigin}/settings/connect` }),
+  });
+  assert.equal(checkoutUnconfigured.status, 503);
+
+  const badDelete = await api("/v1/connect/account", {
+    method: "DELETE",
+    headers: {
+      authorization: `Bearer ${tokenBody.token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ confirm: "wrong_handle" }),
+  });
+  assert.equal(badDelete.status, 400);
+
+  const okDelete = await api("/v1/connect/account", {
+    method: "DELETE",
+    headers: {
+      authorization: `Bearer ${tokenBody.token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ confirm: "@popup_user" }),
+  });
+  assert.equal(okDelete.status, 204);
+
+  const afterDeleteMe = await api("/v1/connect/me", {
+    headers: { authorization: `Bearer ${tokenBody.token}` },
+  });
+  assert.equal(afterDeleteMe.status, 401);
+});
+
+test("desktop direct provider OAuth skips aurral.org approval page and redirects straight back to loopback", async () => {
+  await reset();
+  const redirectUri = "http://127.0.0.1:53219/connect/callback";
+  const verifier = `desktop-verifier-${"v".repeat(48)}`.slice(0, 48);
+  const challenge = await sha256Base64Url(verifier);
+
+  githubId = 8201;
+  const badRedirect = await api(
+    `/account/sign-in/github?desktop=1&redirect_uri=${encodeURIComponent("https://evil.example/cb")}&code_challenge=${encodeURIComponent(challenge)}&state=deskstate0`,
+  );
+  assert.equal(badRedirect.status, 400);
+
+  const oauthStart = await api(
+    `/account/sign-in/github?desktop=1&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&state=deskstate1`,
+  );
+  assert.equal(oauthStart.status, 302);
+  const oauthLoc = new URL(oauthStart.headers.get("location") ?? "");
+  const oauthState = oauthLoc.searchParams.get("state");
+  assert.ok(oauthState);
+  const jar = cookieJar(oauthStart);
+
+  const oauthCb = await api(`/v1/auth/callback/github?code=code&state=${oauthState}`, {
+    headers: { cookie: cookieHeader(jar) },
+  });
+  assert.equal(oauthCb.status, 302);
+  const authedJar = cookieJar(oauthCb, jar);
+  const nextLoc = oauthCb.headers.get("location") ?? "";
+  assert.ok(nextLoc.includes("/account/desktop-complete?tx="));
+
+  const forgedComplete = await api(`/account/desktop-complete?tx=forged`, {
+    headers: { cookie: cookieHeader(authedJar) },
+  });
+  assert.equal(forgedComplete.status, 400);
+
+  const completeRes = await api(nextLoc, {
+    headers: { cookie: cookieHeader(authedJar) },
+  });
+  assert.equal(completeRes.status, 302);
+  const callbackLoc = new URL(completeRes.headers.get("location") ?? "");
+  assert.equal(`${callbackLoc.origin}${callbackLoc.pathname}`, redirectUri);
+  assert.equal(callbackLoc.searchParams.get("state"), "deskstate1");
+  const authCode = callbackLoc.searchParams.get("code") ?? "";
+  assert.ok(authCode.length > 10);
+
+  const replayRes = await api(nextLoc, {
+    headers: { cookie: cookieHeader(authedJar) },
+  });
+  assert.equal(replayRes.status, 400);
+
+  const tokenRes = await api("/v1/connect/token", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ code: authCode, codeVerifier: verifier, redirectUri }),
+  });
+  assert.equal(tokenRes.status, 200);
+  const tokenBody = (await tokenRes.json()) as { token: string; account: { provider: string } };
+  assert.ok(tokenBody.token);
+  assert.equal(tokenBody.account.provider, "github");
 });

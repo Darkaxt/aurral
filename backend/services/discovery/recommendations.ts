@@ -99,7 +99,7 @@ const toBridgeSeed = (bridge: DiscoveryRecommendation) => {
   );
   return {
     mbid: bridge.id || bridge.mbid || null,
-    artistName: bridge.name!,
+    artistName: bridge.name,
     source: isChartPick(bridge) ? STARTER_SEED_SOURCE : "similar",
     profileBucket: "two_hop_bridge",
     weight,
@@ -115,24 +115,26 @@ export const buildRecommendationsFromSeeds = async ({
   seeds,
   existingArtistKeys,
   bridgeExclusionKeys = new Set(),
+  recentOnly = false,
   sourceHealth,
   profileTagWeights,
   seedTagMap = new Map(),
-  discoveryMode,
 }: {
   seeds: DiscoverySeed[];
   existingArtistKeys: Set<string>;
   bridgeExclusionKeys?: Set<string>;
+  recentOnly?: boolean;
   sourceHealth: SourceHealth;
   profileTagWeights: Map<string, number>;
   seedTagMap?: Map<string, string[]>;
-  discoveryMode: string;
 }) => {
   const candidateLimit = getDiscoveryCandidateLimit();
   const directRecommendations: RecommendationAccumulator = new Map();
   await collectSimilarCandidates({
     seeds,
-    ...getSimilarArtistSampling(getSourceFailureRatio(sourceHealth)),
+    ...(recentOnly
+      ? { similarLimit: 6, maxPerSeed: 6 }
+      : getSimilarArtistSampling(getSourceFailureRatio(sourceHealth))),
     candidateOverrides: { discoveryDepth: 1 },
     getSourceTags: (seed) => getSeedTags(seed, seedTagMap, sourceHealth),
     accumulator: directRecommendations,
@@ -144,9 +146,6 @@ export const buildRecommendationsFromSeeds = async ({
   let directList: DiscoveryRecommendation[] = finalizeRecommendationAccumulator(
     directRecommendations,
     candidateLimit,
-    {
-      discoveryMode,
-    },
   );
   directList = await hydrateRecommendationCandidateTags({
     recommendations: directList,
@@ -155,15 +154,16 @@ export const buildRecommendationsFromSeeds = async ({
     limit: getCandidateTagHydrationLimit(directList.length, getSourceFailureRatio(sourceHealth), 1),
     depth: 1,
   });
-  directList = rerankRecommendations(directList, candidateLimit, { discoveryMode });
+  directList = rerankRecommendations(directList, candidateLimit);
 
+  if (recentOnly) return directList;
   const secondHopSampling = getSecondHopArtistSampling(getSourceFailureRatio(sourceHealth));
   if (secondHopSampling.seedLimit <= 0 || directList.length === 0) {
     return directList;
   }
 
   const bridgeSeeds = directList
-    .filter((candidate) => candidate?.name)
+    .filter((candidate) => candidate.name)
     .filter(
       (candidate) =>
         (Array.isArray(candidate.matchedTags) ? candidate.matchedTags : candidate.tags || [])
@@ -195,9 +195,6 @@ export const buildRecommendationsFromSeeds = async ({
   let secondHopList: DiscoveryRecommendation[] = finalizeRecommendationAccumulator(
     secondHopRecommendations,
     secondHopLimit,
-    {
-      discoveryMode,
-    },
   );
   secondHopList = await hydrateRecommendationCandidateTags({
     recommendations: secondHopList,
@@ -210,7 +207,7 @@ export const buildRecommendationsFromSeeds = async ({
     ),
     depth: 2,
   });
-  secondHopList = rerankRecommendations(secondHopList, secondHopLimit, { discoveryMode });
+  secondHopList = rerankRecommendations(secondHopList, secondHopLimit);
   if (secondHopList.length === 0) {
     return directList;
   }
@@ -218,6 +215,5 @@ export const buildRecommendationsFromSeeds = async ({
   return rerankRecommendations(
     mergeResolvedRecommendations([...directList, ...secondHopList], existingArtistKeys),
     candidateLimit,
-    { discoveryMode },
   );
 };

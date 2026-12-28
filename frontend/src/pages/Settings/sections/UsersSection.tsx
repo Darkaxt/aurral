@@ -21,7 +21,7 @@ import {
   SettingsServiceRow,
   useSettingsItem,
 } from "../SettingsLayout";
-import { GRANULAR_PERMISSIONS } from "../constants";
+import { permissionEditor } from "../constants";
 import { EditUserPage, NewUserPage, PermissionsGroup, describeUser } from "./users/UserPages";
 import { serverUrl } from "../../../utils/server.ts";
 
@@ -61,13 +61,12 @@ function autoLoginState(status: AutoLoginStatus) {
 }
 
 function useSaveSecurity() {
-  const { settings, updateSettings, handleSaveSettings } = useServerSettings();
-  return async (patch: Partial<SettingsState["security"]>) => {
-    const saved = await handleSaveSettings(null, {
+  const { settings, handleSaveSettings } = useServerSettings();
+  return (patch: Partial<SettingsState["security"]>) => {
+    return handleSaveSettings({
       ...settings,
       security: { ...settings.security, ...patch },
     });
-    if (!saved) updateSettings(settings);
   };
 }
 
@@ -166,16 +165,19 @@ function GooglePage() {
 }
 
 function DefaultPermissionsPage() {
+  const { hasFeature } = useAuth();
+  const editor = permissionEditor(hasFeature("userPermissions"));
   const { settings } = useServerSettings();
   const saveSecurity = useSaveSecurity();
 
   return (
     <SettingsPage title="Default permissions" back="Users">
       <PermissionsGroup
-        title="New users"
-        note="New accounts start with these, including SSO and proxy sign-ins. Existing users keep theirs."
-        permissions={{ ...GRANULAR_PERMISSIONS, ...settings.security.defaultPermissions }}
-        onChange={(defaultPermissions) => void saveSecurity({ defaultPermissions })}
+        note="Applies to new accounts, including SSO and proxy sign-ins. Existing users keep their permissions."
+        permissions={{ ...editor.defaults, ...settings.security.defaultPermissions }}
+        onChange={(defaultPermissions) =>
+          void saveSecurity({ defaultPermissions: editor.payload(defaultPermissions) })
+        }
       />
     </SettingsPage>
   );
@@ -193,125 +195,191 @@ function UsersGroup({ users }: { users: ReturnType<typeof useSettingsUsers> }) {
         </SettingsLink>
       }
     >
-      {users.isPending ? (
-        <p className="settings-loading">
-          <DotLoader size="sm" label={null} /> Loading users…
-        </p>
-      ) : users.isError ? (
-        <SettingsNote tone="warning">
-          Couldn&apos;t load users.{" "}
-          <button type="button" className="settings-link" onClick={() => users.refetch()}>
-            Try again
-          </button>
-        </SettingsNote>
-      ) : users.data.length === 0 ? (
-        <p className="settings-group__note">No users yet.</p>
-      ) : (
-        users.data.map((user) => (
-          <SettingsServiceRow
-            key={user.id}
-            to={user.id === me?.id ? "profile" : `users/${user.id}`}
-            name={user.username}
-            status={{ label: describeUser(user) }}
-          />
-        ))
-      )}
+      <UsersListBody users={users} meId={me?.id} />
       <SettingsServiceRow to="users/defaults" name="Default permissions" />
     </SettingsGroup>
   );
 }
 
-function SignInGroup() {
-  const { settings } = useServerSettings();
-  const google: GoogleSettings = settings.integrations.google ?? {};
+import { isGoogleOAuthConfigured } from "../settingsIndicators";
+export { isGoogleOAuthConfigured } from "../settingsIndicators";
 
+function UsersListBody({
+  users,
+  meId,
+}: {
+  users: ReturnType<typeof useSettingsUsers>;
+  meId: number | undefined;
+}) {
+  if (users.isPending) {
+    return (
+      <p className="settings-loading">
+        <DotLoader size="sm" label={null} /> Loading users…
+      </p>
+    );
+  }
+  if (users.isError) {
+    return (
+      <SettingsNote tone="warning">
+        Couldn&apos;t load users.{" "}
+        <button type="button" className="settings-link" onClick={() => users.refetch()}>
+          Try again
+        </button>
+      </SettingsNote>
+    );
+  }
+  if (users.data.length === 0) {
+    return <p className="settings-group__note">No users yet.</p>;
+  }
   return (
-    <SettingsGroup title="Sign-in">
-      <SettingsServiceRow
-        to="users/google"
-        name="Google"
-        status={providerStatus(
-          google.enabled === true,
-          Boolean(google.clientId && google.clientSecret && google.redirectUri),
-        )}
-      />
-    </SettingsGroup>
+    <>
+      {users.data.map((user) => (
+        <SettingsServiceRow
+          key={user.id}
+          to={user.id === meId ? "profile" : `users/${user.id}`}
+          name={user.username}
+          status={{ label: describeUser(user) }}
+        />
+      ))}
+    </>
   );
 }
 
-function AutoLoginGroup() {
+function buildDisableAccountsConfirmBody(
+  connectHost: string | null,
+  connectLoaded: boolean,
+  otherHubOnlyCount: number,
+) {
+  const parts: string[] = [];
+  if (connectHost || !connectLoaded) {
+    parts.push(`Aurral Connect goes offline, so ${connectHost ?? "its address"} stops working.`);
+  }
+  parts.push(
+    "Friends stop working, nobody can publish new playlists, and Aurral sign-in turns off.",
+  );
+  if (otherHubOnlyCount > 0) {
+    const label = otherHubOnlyCount === 1 ? "1 user has" : `${otherHubOnlyCount} users have`;
+    parts.push(
+      `${label} no local password and won't be able to sign in until you set one for them.`,
+    );
+  } else {
+    parts.push("People with local passwords can still sign in at home.");
+  }
+  return parts.join(" ");
+}
+
+function resolveConnectHost(data: { enabled?: boolean; connectUrl?: string | null } | undefined) {
+  if (!data?.enabled || !data.connectUrl) return null;
+  return new URL(data.connectUrl).host;
+}
+
+function countHubOnlyUsers(
+  userList: ReturnType<typeof useSettingsUsers>["data"],
+  currentUserId: number | undefined,
+) {
+  const entries = userList ?? [];
+  const selfNeedsHub = Boolean(entries.find((entry) => entry.id === currentUserId)?.hubSignInOnly);
+  const otherHubOnlyCount = entries.filter(
+    (entry) => entry.id !== currentUserId && entry.hubSignInOnly,
+  ).length;
+  return { selfNeedsHub, otherHubOnlyCount };
+}
+
+function SignInAndAccessGroup({ users }: { users: ReturnType<typeof useSettingsUsers> }) {
+  const { user } = useAuth();
   const { settings, health } = useServerSettings();
   const saveSecurity = useSaveSecurity();
-  const { help, canToggle } = autoLoginState(health?.localNetworkBypass);
+  const queryClient = useQueryClient();
+  const [confirmOff, setConfirmOff] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const google: GoogleSettings = settings.integrations.google ?? {};
+  const showGoogle = isGoogleOAuthConfigured(google);
+  const { help: autoLoginHelp, canToggle: canToggleAutoLogin } = autoLoginState(
+    health?.localNetworkBypass,
+  );
+  const connect = useQuery({
+    queryKey: queryKeys.connectStatus,
+    queryFn: ({ signal }) => parseResponse(connectClient.$get({}, { init: { signal } })),
+  });
+  const connectHost = resolveConnectHost(connect.data);
+  const { selfNeedsHub, otherHubOnlyCount } = countHubOnlyUsers(users.data, user?.id);
+  const accountsOn = settings.security.aurralAccounts !== false;
+  const lockAccountsOn = accountsOn && selfNeedsHub;
+
+  const saveAccounts = async (aurralAccounts: boolean) => {
+    setSaving(true);
+    const saved = await saveSecurity({ aurralAccounts });
+    setSaving(false);
+    if (!saved) return;
+    setConfirmOff(false);
+    void queryClient.invalidateQueries({ queryKey: queryKeys.connectStatus });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.friends(user?.id) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.mySessions(user?.id) });
+  };
+
+  const confirmBody = buildDisableAccountsConfirmBody(
+    connectHost,
+    connect.isSuccess,
+    otherHubOnlyCount,
+  );
+  const needsConfirmOff = [Boolean(connectHost), !connect.isSuccess, otherHubOnlyCount > 0].some(
+    Boolean,
+  );
+  const googleConfigured = Boolean(google.clientId && google.clientSecret && google.redirectUri);
 
   return (
-    <SettingsGroup title="Local network auto-login">
-      <SettingsRow label="Auto-login" htmlFor="users-auto-login" help={help}>
+    <SettingsGroup title="Sign-in & access">
+      <SettingsRow label="Local network auto-login" htmlFor="users-auto-login" help={autoLoginHelp}>
         <PillToggle
           id="users-auto-login"
           checked={settings.security.localNetworkBypass.enabled === true}
-          disabled={!canToggle}
-          aria-label="Auto-login"
+          disabled={!canToggleAutoLogin}
+          aria-label="Local network auto-login"
           onChange={(event) =>
             void saveSecurity({ localNetworkBypass: { enabled: event.target.checked } })
           }
         />
       </SettingsRow>
-    </SettingsGroup>
-  );
-}
-
-function HubAccountsGroup() {
-  const { user } = useAuth();
-  const { settings } = useServerSettings();
-  const saveSecurity = useSaveSecurity();
-  const queryClient = useQueryClient();
-  const [confirmOff, setConfirmOff] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const connect = useQuery({
-    queryKey: queryKeys.connectStatus,
-    queryFn: ({ signal }) => parseResponse(connectClient.$get({}, { init: { signal } })),
-  });
-  const connectHost =
-    connect.data?.enabled && connect.data.connectUrl ? new URL(connect.data.connectUrl).host : null;
-
-  const save = async (aurralAccounts: boolean) => {
-    setSaving(true);
-    await saveSecurity({ aurralAccounts });
-    setSaving(false);
-    setConfirmOff(false);
-    void queryClient.invalidateQueries({ queryKey: queryKeys.connectStatus });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.mySessions(user?.id) });
-  };
-
-  return (
-    <SettingsGroup title="aurral.org accounts">
       <SettingsRow
-        label="Allow aurral.org accounts"
+        label="Allow Aurral accounts"
         htmlFor="users-aurral-accounts"
-        help="People here can link a free aurral.org account for friends, public playlists, and Aurral Connect. Turning this off also takes Aurral Connect offline."
+        help={
+          lockAccountsOn
+            ? "Set a local password in Profile before turning this off."
+            : "People here can link a free Aurral account for sign-in, friends, public playlists, and Connect. Turning this off also takes Connect offline."
+        }
       >
         <PillToggle
           id="users-aurral-accounts"
-          checked={settings.security.aurralAccounts !== false}
-          disabled={saving}
-          aria-label="Allow aurral.org accounts"
+          checked={accountsOn}
+          disabled={saving || lockAccountsOn}
+          aria-label="Allow Aurral accounts"
           onChange={(event) => {
-            if (!event.target.checked && (connectHost || !connect.isSuccess)) setConfirmOff(true);
-            else void save(event.target.checked);
+            if (!event.target.checked && needsConfirmOff) {
+              setConfirmOff(true);
+            } else {
+              void saveAccounts(event.target.checked);
+            }
           }}
         />
       </SettingsRow>
+      {showGoogle ? (
+        <SettingsServiceRow
+          to="users/google"
+          name="Google"
+          status={providerStatus(google.enabled === true, googleConfigured)}
+        />
+      ) : null}
       <ConfirmModal
         open={confirmOff}
-        title="Turn off aurral.org accounts?"
-        body={`Aurral Connect goes offline, so ${connectHost ?? "its address"} stops working. Friends stop working and nobody can publish new playlists. People can still sign in at home.`}
+        title="Turn off Aurral accounts?"
+        body={confirmBody}
         confirmLabel="Turn off"
         busyLabel="Turning off…"
         tone="danger"
         busy={saving}
         onCancel={() => setConfirmOff(false)}
-        onConfirm={() => void save(false)}
+        onConfirm={() => void saveAccounts(false)}
       />
     </SettingsGroup>
   );
@@ -320,10 +388,13 @@ function HubAccountsGroup() {
 export function UsersSection() {
   const item = useSettingsItem();
   const { user: me } = useAuth();
+  const { settings } = useServerSettings();
   const users = useSettingsUsers();
 
   if (item === "new") return <NewUserPage />;
-  if (item === "google") return <GooglePage />;
+  if (item === "google" && isGoogleOAuthConfigured(settings.integrations.google)) {
+    return <GooglePage />;
+  }
   if (item === "defaults") return <DefaultPermissionsPage />;
   if (item && /^\d+$/.test(item)) {
     const user = users.data?.find((entry) => String(entry.id) === item && entry.id !== me?.id);
@@ -342,9 +413,7 @@ export function UsersSection() {
   return (
     <SettingsPage title="Users">
       <UsersGroup users={users} />
-      <SignInGroup />
-      <AutoLoginGroup />
-      <HubAccountsGroup />
+      <SignInAndAccessGroup users={users} />
     </SettingsPage>
   );
 }

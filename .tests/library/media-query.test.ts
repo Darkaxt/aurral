@@ -21,6 +21,7 @@ import {
   getLibraryTrackSample,
   invalidateLibraryQueryCache,
 } from "../../backend/services/libraryQueryService.ts";
+import { findLibraryCopies } from "../../backend/services/libraryTrackLookup.ts";
 import { toPublicLibrary } from "../../backend/services/publicLibrary.ts";
 import {
   buildLibraryReadModel,
@@ -270,6 +271,29 @@ test("focused track, ownership, count, and sample queries stay bounded", () => {
     assert.equal(stale.tracks[0]?.files[0]?.available, false);
 
     assert.equal(getLibraryTrackOwnership({ trackMbid: ownedTrack.mbid }), true);
+    assert.equal(
+      getLibraryTrackOwnership({ trackMbid: ownedTrack.mbid, albumMbid: album.release_group_mbid }),
+      true,
+    );
+    assert.equal(
+      getLibraryTrackOwnership({ trackMbid: ownedTrack.mbid, albumName: album.title }),
+      true,
+    );
+    assert.equal(
+      getLibraryTrackOwnership({
+        trackMbid: ownedTrack.mbid,
+        albumMbid: "00000000-0000-4000-8000-000000000000",
+        albumName: "Other Release",
+      }),
+      false,
+    );
+    assert.equal(
+      getLibraryTrackOwnership({
+        trackMbid: ownedTrack.mbid,
+        albumName: "Other Release",
+      }),
+      false,
+    );
     assert.equal(
       getLibraryTrackOwnership({ artistName: artist.name, trackName: ownedTrack.title }),
       true,
@@ -603,6 +627,33 @@ test("artist and album reference reads resolve through indexed entity lookups", 
     db.prepare("DELETE FROM library_albums WHERE id = ?").run(album.id);
     db.prepare("DELETE FROM library_artists WHERE id = ?").run(artist.id);
   }
+});
+
+test("a Library copy is looked up by recording and by title without scanning the Library", () => {
+  const prepare = db.prepare.bind(db);
+  const prepared: string[] = [];
+  const spy = vi.spyOn(db, "prepare").mockImplementation((sql) => {
+    prepared.push(sql);
+    return prepare(sql);
+  });
+  findLibraryCopies({ artistName: "Artist", trackName: "Song", trackMbid: "recording" });
+  spy.mockRestore();
+
+  const plans = prepared.flatMap((sql) =>
+    db
+      .prepare<unknown[], { detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(...Array.from({ length: (sql.match(/\?/g) || []).length }, () => "missing")),
+  );
+  assert.deepEqual(
+    ["idx_library_tracks_mbid", "idx_library_tracks_title"].filter(
+      (index) => !plans.some(({ detail }) => detail.includes(index)),
+    ),
+    [],
+  );
+  assert.deepEqual(
+    plans.filter(({ detail }) => /^SCAN/.test(detail)),
+    [],
+  );
 });
 
 test("album-reference reads preserve identity keys and album-specific ownership", () => {
@@ -1100,9 +1151,7 @@ test("library responses do not expose filesystem paths", () => {
     artists: [
       {
         ...readArtist({
-          metadata: { path: "/music/private", tags: { genre: "rock" } } as NonNullable<
-            Parameters<typeof readArtist>[0]
-          >["metadata"],
+          metadata: { path: "/music/private", tags: { genre: "rock" } },
         }),
         managed: false,
         monitorMode: null,
@@ -1112,9 +1161,7 @@ test("library responses do not expose filesystem paths", () => {
     ],
     albums: [
       readAlbum({
-        metadata: { rootFolderPath: "/music/private" } as NonNullable<
-          Parameters<typeof readAlbum>[0]
-        >["metadata"],
+        metadata: { rootFolderPath: "/music/private" },
       }),
     ],
     tracks: [
@@ -1127,7 +1174,7 @@ test("library responses do not expose filesystem paths", () => {
     ],
   });
 
-  assert.deepEqual(response.artists[0]?.metadata, { tags: { genre: "rock" } });
+  assert.deepEqual(response.artists[0]?.metadata, { tags: { genre: ["Rock"] } });
   assert.deepEqual(response.albums[0]?.metadata, {});
   assert.deepEqual(response.tracks[0]?.metadata, { nested: {} });
   assert.deepEqual(response.tracks[0]?.files, [

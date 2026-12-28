@@ -106,7 +106,7 @@ const SECOND_ALBUM_MBID = "73333333-3333-4333-8333-333333333333";
 const OTHER_ARTIST_MBID = "74444444-4444-4444-8444-444444444444";
 const PAYLOAD = "AQIDdGVzdA";
 
-const owner = userOps.createUser("sharer", "hash");
+const owner = userOps.createUser("sharer", "hash", "user", { shareFiles: true });
 assert.ok(owner != null);
 const stranger = userOps.createUser("stranger", "hash");
 
@@ -461,6 +461,16 @@ test("expired, stopped, and disabled-owner links stop serving", async () => {
   );
   assert.deepEqual([...(await callApi("GET", "", { user: stranger })).body.links], []);
 
+  userOps.updateUser(owner.id, { permissions: { shareFiles: false } });
+  try {
+    assert.equal((await fetch(await shareUrl(kept))).status, 404);
+    const denied = await callApi("POST", "", {
+      body: { kind: "album", albumMbid: FIRST_ALBUM_MBID, payload: PAYLOAD, shareFiles: true },
+    });
+    assert.equal(denied.status, 403);
+  } finally {
+    userOps.updateUser(owner.id, { permissions: { shareFiles: true } });
+  }
   userOps.updateUser(owner.id, { status: "disabled" });
   try {
     assert.equal((await fetch(await shareUrl(kept))).status, 404);
@@ -876,6 +886,7 @@ test("playlist shares keep missing entries and never expose tracks added after c
     await import("../../backend/services/playlists/flowPlaylistConfig.ts");
   const playlistOwner = userOps.createUser("playlist-owner", "hash", "user", {
     accessPlaylists: true,
+    shareFiles: true,
   });
   assert.ok(playlistOwner);
   const playlist = flowPlaylistConfig.createStaticPlaylist({
@@ -959,7 +970,10 @@ test("playlist shares republish changes daily and stop once their creator loses 
   const { flowPlaylistConfig } =
     await import("../../backend/services/playlists/flowPlaylistConfig.ts");
   const { refreshPlaylistShares } = await import("../../backend/services/shareLinks/refresh.ts");
-  const curator = userOps.createUser("curator", "hash", "user", { accessPlaylists: true });
+  const curator = userOps.createUser("curator", "hash", "user", {
+    accessPlaylists: true,
+    shareFiles: true,
+  });
   assert.ok(curator);
   const { id } = flowPlaylistConfig.createStaticPlaylist({
     name: "Synced playlist",
@@ -1120,4 +1134,27 @@ test("playlist share manifests inherit known Library MBIDs without overriding pi
   assert.equal(detailsOnly.tracks[0]?.releaseMbid, releaseMbid);
   assert.equal(detailsOnly.tracks[0]?.path, null);
   assert.equal(detailsOnly.tracks[1]?.releaseMbid, pinnedReleaseMbid);
+});
+
+test("share listener restricts non-lounge routes to GET/HEAD and allows POST only under /share/lounge", async () => {
+  const app = listener.createShareApp();
+
+  const nonLoungePost = await app.request("/share/some-token", { method: "POST" });
+  assert.equal(nonLoungePost.status, 405);
+  assert.equal(nonLoungePost.headers.get("allow"), "GET, HEAD");
+
+  const nonLoungeOptions = await app.request("/share/some-token", { method: "OPTIONS" });
+  assert.equal(nonLoungeOptions.status, 204);
+  assert.equal(nonLoungeOptions.headers.get("access-control-allow-methods"), "GET, HEAD");
+
+  const loungeOptions = await app.request("/share/lounge/some-token/join", { method: "OPTIONS" });
+  assert.equal(loungeOptions.status, 204);
+  assert.equal(loungeOptions.headers.get("access-control-allow-methods"), "GET, HEAD, POST");
+
+  const loungePost = await app.request("/share/lounge/some-token/join", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ code: "0000" }),
+  });
+  assert.notEqual(loungePost.status, 405);
 });

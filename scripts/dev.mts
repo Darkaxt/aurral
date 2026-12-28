@@ -4,6 +4,7 @@ import { createServer } from "node:net";
 import { parseEnv } from "node:util";
 
 const envFile = process.env.AURRAL_ENV_FILE || "backend/.env";
+const envFlag = process.env.AURRAL_ENV_FILE ? "--env-file" : "--env-file-if-exists";
 const backendEnv = existsSync(envFile) ? parseEnv(readFileSync(envFile, "utf8")) : {};
 
 const isFree = (port: number) =>
@@ -69,7 +70,7 @@ process.on("SIGTERM", () => {
   stop();
 });
 
-start(process.execPath, ["--watch", `--env-file=${envFile}`, "backend/server.ts"], {
+start(process.execPath, ["--watch", `${envFlag}=${envFile}`, "backend/server.ts"], {
   ...process.env,
   PORT: apiPort,
 });
@@ -81,12 +82,15 @@ start(
     "run",
     "dev",
     "--host",
-    "0.0.0.0",
+    process.env.AURRAL_HOST || "0.0.0.0",
     "--port",
     webPort,
     "--strictPort",
   ],
-  { ...process.env, AURRAL_API_PROXY_TARGET: `http://localhost:${apiPort}` },
+  {
+    ...process.env,
+    AURRAL_API_PROXY_TARGET: `http://${process.env.AURRAL_HOST === "127.0.0.1" ? "127.0.0.1" : "localhost"}:${apiPort}`,
+  },
 );
 
 await Promise.all(

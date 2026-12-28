@@ -9,21 +9,62 @@ Aurral supports several users. Each user has their own permissions, playlists, l
 
 ## Permissions
 
-An admin can give each user these permissions:
+| Permission               | Built-in default | What it allows                                                                               |
+| ------------------------ | ---------------- | -------------------------------------------------------------------------------------------- |
+| **Manage playlists**     | On               | Create, import and edit personal playlists.                                                  |
+| **Create and run Flows** | On               | Build and schedule Flows.                                                                    |
+| **Download music**       | On               | Request artists, albums and tracks, including missing songs in playlists and Flows.          |
+| **Manage the Library**   | Off              | Edit matches, tags, artwork and download rules for everyone.                                 |
+| **Share files by link**  | Off              | Let anyone with the link listen to or download files. Sharing details alone stays available. |
+| **Delete files**         | Off              | Remove artists, albums and tracks from disk for everyone.                                    |
 
-| Permission                         | Built-in default |
-| ---------------------------------- | ---------------- |
-| **Access playlists and downloads** | Off              |
-| **Add artist**                     | On               |
-| **Add album**                      | On               |
-| **Change artist monitoring**       | Off              |
-| **Delete artists**                 | Off              |
-| **Delete albums**                  | Off              |
-| **Delete tracks**                  | Off              |
+Without **Download music**, users can still save missing songs to their playlists. Admins have every permission. Only admins can control another user's Library requests. Users can cancel their own requests even after losing download access.
 
-Admins have every permission.
+Upgrading preserves existing accounts and any defaults you set. If an older account has different permissions for artists, albums or tracks, Settings shows the individual switches.
 
 To change what new users start with, open **Settings > Users > Default permissions**. The defaults apply to every account created afterwards, including accounts made by SSO or proxy sign-in. Existing users keep their permissions.
+
+## Separate libraries
+
+One Aurral server always manages one shared Library. Each user on that server already has their own listening history, Favorites, playlists, Flows, Discover picks, and Blends, while sharing the same pool of music files on disk.
+
+If two people need completely separate Libraries (different music folders, download rules, quality profiles, or Subsonic catalogs), run a second Aurral instance.
+
+### Same server, with optional read-only sharing
+
+Add a second service in `docker-compose.yml` with its own `/config` and `/data` mounts. To let the second instance play from the first without touching its files or mixing new downloads into it, mount the first library as `:ro`:
+
+```yaml
+services:
+  aurral:
+    image: ghcr.io/lklynet/aurral:latest
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    volumes:
+      - ./config-main:/config
+      - ./music-main:/data
+
+  aurral-second:
+    image: ghcr.io/lklynet/aurral:latest
+    restart: unless-stopped
+    ports:
+      - "3002:3001"
+    volumes:
+      - ./config-second:/config
+      - ./music-second:/data
+      - ./music-main:/shared-music:ro
+```
+
+In the second instance, add `/shared-music` under **Settings > Library > Add read-only**. Its users can browse, play, and build playlists from the shared music with no duplicate files on disk, while anything they download lands in `./music-second` and never appears in the main instance. Repeat the `:ro` mount in the other direction if you want two-way read-only access.
+
+### Separate servers with Friend libraries
+
+If the instances run on different machines (or you prefer not to share disk mounts), link free [Aurral accounts](/using/accounts/), add each other as friends, and connect [Friend libraries](/using/friends/#friend-libraries) in **Settings > Library**. Each server keeps its own Library while letting you stream the other server's music in Aurral and over Subsonic (`/rest/stream`), and copy individual tracks or albums locally when you want to keep them. You can also publish playlists on aurral.org so the other instance can follow and sync them.
+
+### Accessing multiple instances
+
+Both [music.aurral.org](/using/music-aurral-org/) and [Aurral Desktop](/using/desktop/) support multiple servers — add each instance and switch between them from the user menu or server picker. Note that [Aurral Connect](/using/connect/) is per server, so for multi-container home setups, a reverse proxy or Tailscale gives you free HTTPS access to all of them (and Friend libraries work without Connect using the built-in share tunnel).
 
 ## Account status
 
@@ -42,16 +83,15 @@ Aurral supports these sign-in methods:
 
 - A local username and password
 - Local-network auto-login, for a single admin on a home network
+- **Sign in with Aurral** (using a free [Aurral account](/using/accounts/) with Google, GitHub, Discord, or email)
 - Native OpenID Connect (OIDC)
-- Google, for users who linked a Google account
 - Reverse-proxy authentication
-- **Sign in with aurral.org** on music.aurral.org, when the server has [Aurral Connect](/using/connect/) with it turned on
 
 A user can always sign in with their local password, if they have one.
 
 ## Local-network auto-login
 
-Auto-login signs in the only user automatically from the server's local network. Turn it on during first-run setup, or in **Settings > Users > Local network auto-login**.
+Auto-login signs in the only user automatically from the server's local network. It’s off by default. Turn it on in **Settings > Users > Local network auto-login**.
 
 Auto-login works only when all these conditions are true:
 
@@ -82,6 +122,8 @@ Optional role mapping:
 - `OIDC_GROUPS_CLAIM`: the ID-token claim that holds group membership.
 - `OIDC_ADMIN_GROUPS`: the groups in that claim that give the admin role.
 
+To limit who can sign in through OIDC, set `OIDC_ALLOWED_GROUPS` to a comma-separated list of groups. Only members of a listed group can sign in or link SSO. This also applies to admins from `OIDC_ADMIN_USERS` or `OIDC_ADMIN_GROUPS`, so they must be in a listed group too. The group must be in the `OIDC_GROUPS_CLAIM` claim of the ID token. If `OIDC_GROUPS_CLAIM` is empty, nobody can sign in through OIDC. Local password, Google, and reverse-proxy sign-in are not affected, and existing sessions stay active.
+
 See [Environment variables](/admin/environment/#authentication) for every OIDC variable.
 
 The sign-in page shows **Sign in with SSO**. Aurral starts the sign-in at `/api/auth/oidc/login`, receives the result at `/sso/callback`, and then creates a normal Aurral session. The username comes from the `OIDC_USERNAME_CLAIM` claim, which is `preferred_username` by default. If that claim is missing, Aurral uses `email`.
@@ -89,6 +131,8 @@ The sign-in page shows **Sign in with SSO**. Aurral starts the sign-in at `/api/
 The first OIDC sign-in of a new person creates an Aurral account. If the username is taken, Aurral adds the first free number, such as `-2`. The identity provider sets the role at each OIDC sign-in, so a role that you change in Aurral changes back at the next sign-in.
 
 An account created by OIDC has no local password until an admin sets one.
+
+To allow only SSO sign-in, set `OIDC_ONLY=true`. Aurral ignores it until OIDC is fully configured, so a broken OIDC setup does not lock you out. To sign in with a password again, unset it and restart Aurral.
 
 To end the identity-provider session when a user selects **Log out**, set `OIDC_LOGOUT_URL`.
 
@@ -99,31 +143,18 @@ You can configure native OIDC and reverse-proxy authentication together. Choose 
 A user who already has an Aurral account can link SSO to it:
 
 1. Sign in another way, for example with the local password.
-2. Open **Settings > Profile** and select **Add** next to **Single sign-on** under **Sign-in methods**.
+2. Open **Settings > Profile > Sign-in methods** and select **Add** next to **Single sign-on**.
 3. Confirm the password if Aurral asks, then sign in with the identity provider.
 
 Later SSO sign-ins open this account. Aurral refuses the link if the SSO account already belongs to another Aurral account. After the link, the identity provider sets the role at each SSO sign-in, as for any OIDC account. If it does not give the user the admin role, an admin who signs in with SSO becomes a regular user. The protected recovery admin keeps its role.
 
 ## Sign in with Google
 
-Google sign-in lets a user sign in to an account that already exists. It never creates an account and never changes a role. A user must link the Google account first, while signed in another way.
-
-### Set up Google sign-in
-
-1. In the Google Cloud Console, create an OAuth client. Add the redirect URI `https://aurral.example.com/sso/google/callback`, with your Aurral host.
-2. In Aurral, open **Settings > Users > Google**.
-3. Enter the **Client ID**, **Client secret**, and **Redirect URI**.
-4. Turn on **Enabled**.
-
-Each user then opens **Settings > Profile > Sign-in methods** and selects **Add** next to **Google**. After that, the user can select **Sign in with Google** on the sign-in page.
-
-### Plex sign-in was removed
-
-Aurral no longer offers Sign in with Plex. Users who signed in with Plex use their password, Google, or single sign-on instead. An admin can set a password for a user in **Settings > Users**. If the admin signed in with Plex too, [reset the admin password](#reset-the-admin-password) from the server.
+To sign in with Google, link a free [Aurral account](/using/accounts/) in **Settings > Profile** and sign in with Google there. For a self-hosted identity provider, use [Native OIDC](#native-oidc) above. Servers that previously configured a standalone Google OAuth client keep working and can manage or disable it in **Settings > Users > Google**.
 
 ### Manage connected accounts
 
-**Settings > Profile > Sign-in methods** lists the SSO and Google identities linked to your account. To remove one, select **Remove**.
+**Settings > Profile > Sign-in methods** lists any SSO identities linked to your account. To remove one, select **Remove**.
 
 You cannot remove your last way to sign in. If your account has no local password, set a password or link another account first.
 
@@ -132,7 +163,7 @@ You cannot remove your last way to sign in. If your account has no local passwor
 Some account changes need a recent sign-in:
 
 - Change your password
-- Add or remove Google
+- Add or remove a connected sign-in method
 
 If you signed in more than 15 minutes ago, Aurral asks for your current password first. If your account has no local password, sign out and sign in again, then retry.
 
@@ -184,9 +215,9 @@ While proxy authentication is on and `AUTH_PROXY_LOGOUT_URL` is not set, Aurral 
 
 An account created by the proxy has no local password until an admin sets one. Admins manage these accounts in **Settings > Users**.
 
-## aurral.org accounts
+## Aurral accounts
 
-**Allow aurral.org accounts** in **Settings > Users** lets people link a free [aurral.org account](/using/accounts/) for friends, public playlists, and Aurral Connect. Turning it off also takes [Aurral Connect](/using/connect/) offline until you turn it back on. People can still sign in at home.
+**Allow Aurral accounts** in **Settings > Users** lets people link a free [Aurral account](/using/accounts/) for friends, public playlists, and Aurral Connect. Turning it off also takes [Aurral Connect](/using/connect/) offline until you turn it back on. People can still sign in at home.
 
 ## Reset the admin password
 

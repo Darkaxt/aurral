@@ -8,7 +8,8 @@
     { "pattern": "aurral.org/v1/*", "zone_name": "aurral.org" },
     { "pattern": "aurral.org/account*", "zone_name": "aurral.org" },
     { "pattern": "aurral.org/link*", "zone_name": "aurral.org" },
-    { "pattern": "aurral.org/connect*", "zone_name": "aurral.org" },
+    { "pattern": "aurral.org/sign-in*", "zone_name": "aurral.org" },
+    { "pattern": "aurral.org/connect/authorize*", "zone_name": "aurral.org" },
   ],
   "vars": {
     "HUB_ORIGIN": "https://aurral.org",
@@ -18,6 +19,7 @@
     "POLAR_API_ORIGIN": "https://api.polar.sh",
     "POLAR_PRODUCT_MONTHLY_ID": "019d05db-a24e-4f44-a4d8-30e368ca6056",
     "POLAR_PRODUCT_YEARLY_ID": "53648334-59bc-4414-9b3a-e402c9b65af6",
+    "POLAR_PRODUCT_SUPPORTER_ID": "c67bf835-2446-43c3-a13b-c0a5f5a1eb56",
     "POLAR_PORTAL_URL": "https://polar.sh/aurral/portal",
     "EMAIL_FROM": "Aurral <noreply@aurral.org>",
   },
@@ -25,6 +27,7 @@
     { "name": "LINK_LIMITER", "namespace_id": "1001", "simple": { "limit": 20, "period": 60 } },
     { "name": "EMAIL_LIMITER", "namespace_id": "1003", "simple": { "limit": 5, "period": 60 } },
   ],
+  "send_email": [{ "name": "EMAIL" }],
   "d1_databases": [
     {
       "binding": "DB",
@@ -51,6 +54,7 @@
         { "name": "LINK_LIMITER", "namespace_id": "1002", "simple": { "limit": 20, "period": 60 } },
         { "name": "EMAIL_LIMITER", "namespace_id": "1004", "simple": { "limit": 5, "period": 60 } },
       ],
+      "send_email": [{ "name": "EMAIL" }],
       "d1_databases": [
         { "binding": "DB", "database_name": "aurral-hub-preview", "migrations_dir": "migrations" },
       ],

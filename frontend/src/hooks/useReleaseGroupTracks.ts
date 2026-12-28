@@ -1,6 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
-import { queryKeys } from "../queryClient.ts";
-import { getReleaseGroupTracks, type ReleaseGroupTrack } from "../utils/api/endpoints/artists.ts";
+import {
+  releaseTracksQueryOptions,
+  type ReleaseGroupTrack,
+} from "../utils/api/endpoints/artists.ts";
 
 const NO_TRACKS: ReleaseGroupTrack[] = [];
 
@@ -10,16 +12,14 @@ export function useReleaseGroupTracks(
 ) {
   const mbid = releaseGroupMbid || null;
   const tracksQuery = useQuery({
-    queryKey: queryKeys.releaseGroupTracks(mbid, hints.release),
-    queryFn: ({ signal }) => getReleaseGroupTracks(mbid ?? "", { release: hints.release, signal }),
-    enabled: Boolean(mbid),
-    staleTime: 5 * 60 * 1000,
+    ...releaseTracksQueryOptions(mbid, hints.release),
     placeholderData: (previous, previousQuery) =>
       previousQuery?.queryKey[2] === mbid ? previous : undefined,
   });
   return {
     tracks: tracksQuery.data ?? NO_TRACKS,
     isPending: Boolean(mbid) && tracksQuery.isPending,
+    isPlaceholderData: tracksQuery.isPlaceholderData,
     error: tracksQuery.error,
   };
 }

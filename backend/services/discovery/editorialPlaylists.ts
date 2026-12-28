@@ -1,16 +1,18 @@
+import { favoritePlaylistIds } from "../catalogFavorites.ts";
 import { flowPlaylistConfig } from "../playlists/flowPlaylistConfig.ts";
 import { enqueueImportedPlaylist, type ImportedPlaylist } from "../importLists/importPlaylist.ts";
 import {
   getDeezerPlaylist,
   getEditorialShelf as getCategoryShelf,
   loadEditorialSearch,
-  type ShelfScope,
   validateDeezerPlaylistId,
 } from "../importLists/deezerPlaylists.ts";
 import { resolveArtistAndAlbumMbids } from "../apiClients/index.ts";
 import { getUserDiscovery } from "./userDiscovery.ts";
 import type { RequestUser } from "../../middleware/requestUser.ts";
 import type { NativeImportProvider } from "../../../lib/importProviders.ts";
+import type { BrowseCover } from "./browseCovers.ts";
+import type { ShelfScope } from "../../../lib/browsePlaylists.ts";
 
 const PROVIDER = "deezer-playlist";
 const SYNC_INTERVAL_HOURS = 24;
@@ -19,18 +21,11 @@ const FOR_YOU_PER_TERM = 2;
 const FOR_YOU_LIMIT = 12;
 const pendingAdds = new Map<string, Promise<SyncedPlaylistAddResponse>>();
 
-export const findLibraryPlaylist = (
-  userId: number,
-  externalId: string,
-  provider: NativeImportProvider = PROVIDER,
-) =>
-  flowPlaylistConfig
-    .getStaticPlaylistsOwnedByUser(userId)
-    .find(
-      (playlist) =>
-        playlist.importSource?.provider === provider &&
-        playlist.importSource.externalId === externalId,
-    ) || null;
+function formatPlaylistAttemptName(name: string, sourceName: string, attempt: number) {
+  if (attempt === 1) return name;
+  if (attempt === 2) return `${name} (${sourceName})`;
+  return `${name} (${sourceName} ${attempt - 1})`;
+}
 
 export const pickAvailableName = (userId: number, name: string, sourceName = "Deezer") => {
   const taken = new Set(
@@ -38,18 +33,13 @@ export const pickAvailableName = (userId: number, name: string, sourceName = "De
       ...flowPlaylistConfig.getStaticPlaylistsOwnedByUser(userId),
       ...flowPlaylistConfig.getFlowsOwnedByUser(userId),
     ].map((entry) =>
-      String(entry?.name || "")
+      String(entry.name || "")
         .trim()
         .toLowerCase(),
     ),
   );
   for (let attempt = 1; ; attempt += 1) {
-    const candidate =
-      attempt === 1
-        ? name
-        : attempt === 2
-          ? `${name} (${sourceName})`
-          : `${name} (${sourceName} ${attempt - 1})`;
+    const candidate = formatPlaylistAttemptName(name, sourceName, attempt);
     if (!taken.has(candidate.toLowerCase())) return candidate;
   }
 };
@@ -69,9 +59,9 @@ const uniqueTerms = (values: Iterable<unknown>) => {
 
 async function getForYouPlaylists(userId: number) {
   const { body } = await getUserDiscovery(userId, 0, 0);
-  const terms = uniqueTerms([...(body.topGenres || []), ...(body.topTags || [])]);
+  const terms = uniqueTerms([...body.topGenres, ...body.topTags]);
   const results = await Promise.allSettled(terms.map(loadEditorialSearch));
-  const seen = new Set();
+  const seen = favoritePlaylistIds(userId, "deezer");
   const playlists = [];
   for (const result of results) {
     if (result.status !== "fulfilled") continue;
@@ -127,7 +117,7 @@ export async function getEditorialPlaylist(user: RequestUser, value: string) {
     curator: playlist.curator,
     artworkUrl: playlist.artworkUrl,
     tracks: playlist.tracks,
-    libraryPlaylistId: findLibraryPlaylist(user.id, id)?.id || null,
+    libraryPlaylistId: flowPlaylistConfig.findSyncedPlaylist(user.id, PROVIDER, id)?.id ?? null,
   };
 }
 
@@ -139,6 +129,7 @@ type SyncedPlaylistSource = {
     Pick<ImportedPlaylist, "artworkUrl" | "tracks" | "stats"> & {
       name: string;
       description: string | null;
+      browseCover?: BrowseCover;
     }
   >;
 };
@@ -149,13 +140,11 @@ type SyncedPlaylistAddResponse =
 
 export function addSyncedPlaylist(user: RequestUser, source: SyncedPlaylistSource) {
   const key = `${user.id}:${source.provider}:${source.externalId}`;
-  if (!pendingAdds.has(key)) {
-    pendingAdds.set(
-      key,
-      addToLibrary(user, source).finally(() => pendingAdds.delete(key)),
-    );
-  }
-  return pendingAdds.get(key)!;
+  const existing = pendingAdds.get(key);
+  if (existing) return existing;
+  const promise = addToLibrary(user, source).finally(() => pendingAdds.delete(key));
+  pendingAdds.set(key, promise);
+  return promise;
 }
 
 export const addEditorialPlaylistToLibrary = async (user: RequestUser, value: string) => {
@@ -172,7 +161,7 @@ async function addToLibrary(
   user: RequestUser,
   { provider, externalId, sourceName, load }: SyncedPlaylistSource,
 ): Promise<SyncedPlaylistAddResponse> {
-  const existing = findLibraryPlaylist(user.id, externalId, provider);
+  const existing = flowPlaylistConfig.findSyncedPlaylist(user.id, provider, externalId);
   if (existing) {
     return { playlistId: existing.id, name: existing.name, alreadyAdded: true };
   }
@@ -189,6 +178,7 @@ async function addToLibrary(
     tracks: playlist.tracks,
     sourceStats: playlist.stats,
     artworkUrl: playlist.artworkUrl,
+    browseCover: playlist.browseCover,
     syncEnabled: true,
     syncIntervalHours: SYNC_INTERVAL_HOURS,
     keepRemovedTracks: true,

@@ -5,6 +5,7 @@ import { http } from "../../lib/http.ts";
 import { asAppError } from "../../lib/errors.ts";
 import { db } from "../config/db-sqlite.ts";
 import { decryptWithKey, encryptWithKey } from "../config/encryption.ts";
+import { dbOps } from "../db/helpers/index.ts";
 import { getSettingsEncryptionKey } from "../db/helpers/settings.ts";
 import type { HistoryServersRow } from "../db/rows.ts";
 import { getPlexServer } from "./plex.ts";
@@ -15,9 +16,22 @@ import { importFavorites } from "./subsonicLibraryService.ts";
 export const HISTORY_SERVER_PROVIDERS = ["navidrome", "plex", "jellyfin"] as const;
 export type HistoryServerProvider = (typeof HISTORY_SERVER_PROVIDERS)[number];
 export const LOGIN_HISTORY_SERVERS = ["navidrome", "jellyfin"] as const;
-type LoginHistoryServer = (typeof LOGIN_HISTORY_SERVERS)[number];
+export type LoginHistoryServer = (typeof LOGIN_HISTORY_SERVERS)[number];
 export const FAVORITE_HISTORY_SERVERS = ["navidrome"] as const;
 type FavoriteHistoryServer = (typeof FAVORITE_HISTORY_SERVERS)[number];
+const SERVER_URLS_KEY = "historyServerUrls";
+const LOGIN_SERVER_LABELS: Record<LoginHistoryServer, string> = {
+  navidrome: "Navidrome",
+  jellyfin: "Jellyfin",
+};
+const serverUrlsSchema = v.nullable(
+  v.partial(
+    v.object({
+      navidrome: v.nullable(v.string()),
+      jellyfin: v.nullable(v.string()),
+    }),
+  ),
+);
 
 type Connection = { url: string; username: string; secret: string; accountId: string | null };
 export type ImportedPlay = {
@@ -52,6 +66,33 @@ const number = (value: unknown) => (Number.isFinite(Number(value)) ? Number(valu
 const sameName = (left: unknown, right: string) => text(left).toLowerCase() === right.toLowerCase();
 
 export class HistoryServerError extends Error {}
+// A server that will answer this sync with the same failure forever, so a retry
+// only fills the queue.
+export class HistoryServerUnsupportedError extends HistoryServerError {
+  readonly permanent = true;
+}
+
+const NAVIDROME_HISTORY_PATH = "/api/scrobble";
+
+// Navidrome exports stored listens from 0.64.0 on. An older server has no such
+// route and answers 404, which a bare status code leaves unattributable.
+async function navidromeHistoryPage(
+  connection: Connection,
+  headers: Record<string, string>,
+  query: URLSearchParams,
+) {
+  try {
+    return await http.get(`${connection.url}${NAVIDROME_HISTORY_PATH}?${query}`, {
+      headers,
+      timeoutMs: TIMEOUT_MS,
+    });
+  } catch (error) {
+    if (Number(asAppError(error)?.response?.status) !== 404) throw error;
+    throw new HistoryServerUnsupportedError(
+      `This Navidrome has no listening history to import: GET ${NAVIDROME_HISTORY_PATH} returned 404. Aurral reads it from Navidrome 0.64.0 or newer.`,
+    );
+  }
+}
 
 async function navidromeToken({ url, username, secret }: Connection) {
   try {
@@ -87,10 +128,7 @@ const navidrome: Provider = {
         _sort: "submission_time",
         _order: "ASC",
       });
-      const { data } = await http.get(`${connection.url}/api/scrobble?${query}`, {
-        headers,
-        timeoutMs: TIMEOUT_MS,
-      });
+      const { data } = await navidromeHistoryPage(connection, headers, query);
       if (!Array.isArray(data)) throw new HistoryServerError("Navidrome history is unavailable");
       const rows = data.map(object);
       const missing = [...new Set(rows.map((row) => text(row.mediaFileId)))].filter(
@@ -343,6 +381,17 @@ const recordSync = db.prepare<[number | null, number, string | null, number, str
   WHERE user_id = ? AND provider = ? AND connected_at = ?
 `);
 const forgetPlexServer = db.prepare("UPDATE history_servers SET url = '' WHERE provider = 'plex'");
+const forgetProviderServer = db.prepare<[string]>(
+  "UPDATE history_servers SET url = '' WHERE provider = ?",
+);
+const selectLegacyAdminUrl = db.prepare<[string], { url: string }>(`
+  SELECT h.url
+  FROM history_servers h
+  JOIN users u ON u.id = h.user_id
+  WHERE h.provider = ? AND u.role = 'admin' AND h.url != ''
+  ORDER BY h.connected_at DESC
+  LIMIT 1
+`);
 const deleteServer = db.prepare<[number, string]>(
   "DELETE FROM history_servers WHERE user_id = ? AND provider = ?",
 );
@@ -374,6 +423,32 @@ const insertPlay = db.prepare<
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `);
 
+function isValidImportedPlay(play: ImportedPlay) {
+  return Boolean(play.title && play.artist && play.id && Number.isFinite(play.playedAt));
+}
+
+function insertSinglePlay(
+  userId: number,
+  provider: HistoryServerProvider,
+  now: number,
+  play: ImportedPlay,
+) {
+  return insertPlay.run(
+    userId,
+    `${provider}:${play.trackId || play.id}`,
+    play.title,
+    play.artist,
+    play.album || null,
+    play.artistMbid || null,
+    play.trackMbid || null,
+    play.durationMs ? Math.round(play.durationMs) : null,
+    play.playedAt,
+    provider,
+    now,
+    play.id,
+  ).changes;
+}
+
 // A disconnect or account change during an import makes the rest of it stale.
 const insertPlays = db.transaction(
   (userId: number, provider: HistoryServerProvider, connectedAt: number, plays: ImportedPlay[]) => {
@@ -381,27 +456,90 @@ const insertPlays = db.transaction(
     const now = Date.now();
     let inserted = 0;
     for (const play of plays) {
-      if (!play.title || !play.artist || !play.id || !Number.isFinite(play.playedAt)) continue;
-      inserted += insertPlay.run(
-        userId,
-        `${provider}:${play.trackId || play.id}`,
-        play.title,
-        play.artist,
-        play.album || null,
-        play.artistMbid || null,
-        play.trackMbid || null,
-        play.durationMs ? Math.round(play.durationMs) : null,
-        play.playedAt,
-        provider,
-        now,
-        play.id,
-      ).changes;
+      if (!isValidImportedPlay(play)) continue;
+      inserted += insertSinglePlay(userId, provider, now, play);
     }
     return inserted;
   },
 );
 
 const secretKey = () => getSettingsEncryptionKey();
+
+function readStoredServerUrls(): Partial<Record<LoginHistoryServer, string | null>> {
+  return dbOps.getJSONSetting(SERVER_URLS_KEY, serverUrlsSchema) ?? {};
+}
+
+export function getHistoryServerLabel(provider: LoginHistoryServer) {
+  return LOGIN_SERVER_LABELS[provider];
+}
+
+export function getHistoryServerUrl(provider: LoginHistoryServer): string | null {
+  const stored = readStoredServerUrls();
+  if (Object.hasOwn(stored, provider)) {
+    return stored[provider]?.trim() || null;
+  }
+  return selectLegacyAdminUrl.get(provider)?.url.trim() || null;
+}
+
+export function saveHistoryServerUrl(provider: LoginHistoryServer, url: string) {
+  const previous = getHistoryServerUrl(provider);
+  const stored = readStoredServerUrls();
+  dbOps.setJSONSetting(SERVER_URLS_KEY, { ...stored, [provider]: url });
+  if (previous && previous !== url) {
+    forgetProviderServer.run(provider);
+  }
+}
+
+export function removeHistoryServerUrl(provider: LoginHistoryServer) {
+  const stored = readStoredServerUrls();
+  dbOps.setJSONSetting(SERVER_URLS_KEY, { ...stored, [provider]: null });
+  forgetProviderServer.run(provider);
+}
+
+export function listConfiguredHistoryServers(includeUrl: boolean) {
+  const entry = (provider: LoginHistoryServer) => {
+    const url = getHistoryServerUrl(provider);
+    return { configured: Boolean(url), url: includeUrl ? url : null };
+  };
+  return {
+    navidrome: entry("navidrome"),
+    jellyfin: entry("jellyfin"),
+  };
+}
+
+const isLoginHistoryServer = (provider: string): provider is LoginHistoryServer =>
+  provider === "navidrome" || provider === "jellyfin";
+
+function resolveLoginServerConnection(
+  provider: LoginHistoryServer,
+  row: HistoryServersRow,
+): Connection {
+  const label = LOGIN_SERVER_LABELS[provider];
+  const stored = readStoredServerUrls();
+  if (Object.hasOwn(stored, provider)) {
+    const configured = stored[provider]?.trim() || null;
+    if (!configured) {
+      throw new HistoryServerError(
+        `${label} isn't configured. An admin can set the server URL in Settings > Listening > ${label}.`,
+      );
+    }
+    if (configured !== row.url) {
+      throw new HistoryServerError(
+        `The ${label} server changed. Disconnect, then connect ${label} again.`,
+      );
+    }
+  } else if (!row.url) {
+    throw new HistoryServerError(
+      `${label} isn't configured. An admin can set the server URL in Settings > Listening > ${label}.`,
+    );
+  }
+  return {
+    url: row.url,
+    username: row.username,
+    secret: decryptWithKey(row.secret, secretKey()) || "",
+    accountId: row.account_id,
+  };
+}
 
 function connectionOf(row: HistoryServersRow): Connection {
   if (row.provider === "plex") {
@@ -421,17 +559,15 @@ function connectionOf(row: HistoryServersRow): Connection {
       accountId: row.account_id,
     };
   }
-  return {
-    url: row.url,
-    username: row.username,
-    secret: decryptWithKey(row.secret, secretKey()) || "",
-    accountId: row.account_id,
-  };
+  if (!isLoginHistoryServer(row.provider)) {
+    throw new HistoryServerError(`Unsupported history server: ${row.provider}`);
+  }
+  return resolveLoginServerConnection(row.provider, row);
 }
 
-const publicStatus = (row: HistoryServersRow) => ({
+const publicStatus = (row: HistoryServersRow, includeUrl = true) => ({
   provider: row.provider,
-  url: row.url,
+  url: includeUrl ? row.url : "",
   username: row.username,
   connectedAt: row.connected_at,
   lastSyncedAt: row.last_synced_at,
@@ -439,21 +575,27 @@ const publicStatus = (row: HistoryServersRow) => ({
   plays: countImportedPlays.get(row.user_id, row.provider)?.plays ?? 0,
 });
 
-export function listHistoryServers(userId: number) {
-  return selectUserServers.all(userId).map(publicStatus);
+export function listHistoryServers(userId: number, { includeUrl = true } = {}) {
+  return selectUserServers.all(userId).map((row) => publicStatus(row, includeUrl));
 }
 
 export async function connectHistoryServer(
   userId: number,
   provider: LoginHistoryServer,
   input: { url: string; username: string; secret: string | null },
+  options: { saveSharedUrl?: boolean; includeUrl?: boolean } = {},
 ) {
   const existing = selectServer.get(userId, provider);
-  const secret = input.secret || (existing ? connectionOf(existing).secret : "");
+  const existingSecret =
+    existing && existing.url === input.url
+      ? decryptWithKey(existing.secret, secretKey()) || ""
+      : "";
+  const secret = input.secret || existingSecret;
   if (!secret) throw new HistoryServerError("Enter the password, token, or API key");
   const connection = { url: input.url, username: input.username, secret, accountId: null };
   const { accountId } = await PROVIDERS[provider].connect(connection);
-  return saveConnection(userId, provider, { ...connection, accountId });
+  if (options.saveSharedUrl) saveHistoryServerUrl(provider, connection.url);
+  return saveConnection(userId, provider, { ...connection, accountId }, options.includeUrl);
 }
 
 // A Plex account ID only means something on the server it came from, so a
@@ -469,7 +611,12 @@ export function connectPlexHistory(
   return saveConnection(userId, "plex", { ...account, secret: "" });
 }
 
-async function saveConnection(userId: number, provider: HistoryServerProvider, input: Connection) {
+async function saveConnection(
+  userId: number,
+  provider: HistoryServerProvider,
+  input: Connection,
+  includeUrl = true,
+) {
   const { accountId, secret } = input;
   const removed = db.transaction(() => {
     const current = selectServer.get(userId, provider);
@@ -477,7 +624,7 @@ async function saveConnection(userId: number, provider: HistoryServerProvider, i
       current?.url === input.url &&
       current.username === input.username &&
       current.account_id === accountId;
-    const removedPlays = current && !sameAccount ? removeConnection(userId, provider) : 0;
+    const removedPlays = current && !sameAccount ? removeConnection(userId, provider, true) : 0;
     upsertServer.run(
       userId,
       provider,
@@ -490,21 +637,31 @@ async function saveConnection(userId: number, provider: HistoryServerProvider, i
     return removedPlays;
   })();
   if (removed > 0) await refreshDiscovery(userId);
-  return publicStatus(selectServer.get(userId, provider)!);
+  const saved = selectServer.get(userId, provider);
+  if (!saved) throw new Error("History server connection was not saved");
+  return publicStatus(saved, includeUrl);
 }
 
-const removeConnection = db.transaction((userId: number, provider: HistoryServerProvider) => {
-  const { changes } = deleteImportedPlays.run(userId, provider);
-  deleteServer.run(userId, provider);
-  return changes;
-});
+const removeConnection = db.transaction(
+  (userId: number, provider: HistoryServerProvider, deletePlays: boolean) => {
+    const changes = deletePlays ? deleteImportedPlays.run(userId, provider).changes : 0;
+    deleteServer.run(userId, provider);
+    return changes;
+  },
+);
 
 async function refreshDiscovery(userId: number) {
   requestUserDiscoveryRefresh(userId, { reason: "listening_history" });
 }
 
-export async function disconnectHistoryServer(userId: number, provider: HistoryServerProvider) {
-  if (removeConnection(userId, provider) > 0) await refreshDiscovery(userId);
+export async function disconnectHistoryServer(
+  userId: number,
+  provider: HistoryServerProvider,
+  options?: { deletePlays?: boolean },
+) {
+  if (removeConnection(userId, provider, options?.deletePlays ?? false) > 0) {
+    await refreshDiscovery(userId);
+  }
 }
 
 export async function syncHistoryServer(userId: number, provider: HistoryServerProvider) {

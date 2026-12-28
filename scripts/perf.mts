@@ -13,7 +13,13 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
-import { parseRun, renderComparison, type RunResult } from "./perf-report.mts";
+import {
+  bundleName,
+  memoryName,
+  parseRun,
+  renderComparison,
+  type RunResult,
+} from "./perf-report.mts";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -37,7 +43,7 @@ function initialLoadBytes() {
   const assets = [
     ...html.matchAll(/<script[^>]*type="module"[^>]*src="([^"]+)"/g),
     ...html.matchAll(/<link[^>]*rel="(?:modulepreload|stylesheet)"[^>]*href="([^"]+)"/g),
-  ].map((match) => match[1]!);
+  ].flatMap((match) => (match[1] ? [match[1]] : []));
   return [indexPath, ...assets.map((asset) => path.join(dist, asset))].reduce(
     (total, file) => total + gzipSync(readFileSync(file), { level: 9 }).length,
     0,
@@ -92,13 +98,13 @@ async function run(): Promise<RunResult> {
       samples: [Number((performance.now() - started).toFixed(1))],
     };
     const rss = server.child.pid ? residentBytes(server.child.pid) : null;
-    if (rss) metrics["server memory at startup"] = { kind: "memory", samples: [rss] };
+    if (rss) metrics[memoryName] = { kind: "memory", samples: [rss] };
     await server.stop();
   } finally {
     await app.close();
   }
   const bundle = initialLoadBytes();
-  if (bundle) metrics["initial JS and CSS, gzip"] = { kind: "size", samples: [bundle] };
+  if (bundle) metrics[bundleName] = { kind: "size", samples: [bundle] };
   return { version: 1, seed: app.seed, metrics };
 }
 

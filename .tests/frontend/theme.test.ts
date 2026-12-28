@@ -8,7 +8,6 @@ type ThemeDocument = ReturnType<
   typeof import("../../frontend/src/utils/theme.ts").getThemeDocument
 >;
 import { pickVividColor } from "../../frontend/src/utils/themeColor.ts";
-import { parseThemeText, serializeThemeFile } from "../../frontend/src/utils/themeImport.ts";
 import { requireFixture } from "../playlists/fixtures.ts";
 
 afterEach(() => {
@@ -118,8 +117,12 @@ test("every theme is readable in light and dark, including low-contrast and one-
 
 test("Aurral's own colors come from the stylesheet and other themes are written to the page", async () => {
   const { variables, dataset } = createBrowser({ prefersDark: true });
-  const { initializeTheme, selectTheme } = await loadTheme();
+  const { initializeTheme, selectTheme, AURRAL_THEME, getThemePalette } = await loadTheme();
 
+  for (const mode of ["light", "dark"] as const) {
+    const preview = getThemePalette(AURRAL_THEME, mode);
+    assert.equal(preview.accent, preview.text);
+  }
   initializeTheme();
   assert.equal(dataset.theme, "dark");
   assert.equal(variables.size, 0);
@@ -157,6 +160,7 @@ test("theme choices from the previous version carry over", async () => {
     themeId: "terminal-sexy-1a2b3c4d",
     appearance: "dark",
     matchArtwork: false,
+    goldRecord: true,
     themes: [
       {
         id: "terminal-sexy-1a2b3c4d",
@@ -234,6 +238,7 @@ test("the account's saved theme wins and is never echoed back", async () => {
     themeId: "gruvbox",
     appearance: "light",
     matchArtwork: true,
+    goldRecord: false,
     themes: [],
   };
   const account = fakeAccount(accountDocument);
@@ -257,6 +262,7 @@ test("a device's theme is uploaded only to the account that made it", async () =
   createBrowser();
   const theme = await loadTheme();
   theme.selectTheme("dracula");
+  theme.setGoldRecord(false);
 
   const owner = fakeAccount();
   const ownerSync = theme.startThemeAccountSync({ userId: 3, ...owner });
@@ -264,6 +270,7 @@ test("a device's theme is uploaded only to the account that made it", async () =
   await ownerSync.ready;
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(owner.saves[0]?.themeId, "dracula");
+  assert.equal(owner.saves[0]?.goldRecord, false);
   ownerSync.stop();
 
   const other = fakeAccount();
@@ -272,6 +279,7 @@ test("a device's theme is uploaded only to the account that made it", async () =
   await otherSync.ready;
   assert.equal(other.saves.length, 0);
   assert.equal(theme.getThemeDocument().themeId, "aurral");
+  assert.equal(theme.getThemeDocument().goldRecord, true);
 });
 
 test("a refresh that started before a local change does not undo it", async () => {
@@ -282,6 +290,7 @@ test("a refresh that started before a local change does not undo it", async () =
     themeId: "gruvbox",
     appearance: "dark",
     matchArtwork: false,
+    goldRecord: true,
     themes: [],
   });
   const sync = theme.startThemeAccountSync({ userId: 5, ...account });
@@ -305,6 +314,7 @@ test("saves still queued at sign-out are not sent to the next account", async ()
     themeId: "aurral",
     appearance: "dark",
     matchArtwork: false,
+    goldRecord: true,
     themes: [],
   });
   const { promise: firstSave, resolve: releaseFirstSave } = Promise.withResolvers<void>();
@@ -499,73 +509,6 @@ test("a theme whose background does not match its mode is refused", async () => 
     () =>
       saveCustomTheme({ name: "Backwards", dark: { background: "#ffffff", accent: "#3366ff" } }),
     /dark background/,
-  );
-});
-
-test("base16 and base24 schemes import in current and older formats", () => {
-  const current = parseThemeText(`system: "base24"
-name: "Dracula"
-variant: "dark"
-palette:
-  base00: "#282a36"  # Default Background
-  base05: "#f8f8f2"  # Default Foreground
-  base08: "#ff5555"  # Red
-  base0A: "#f1fa8c"
-  base0B: "#50fa7b"
-  base0C: "#8be9fd"
-  base0D: "#bd93f9"  # Blue
-`);
-  assert.deepEqual(current, {
-    name: "Dracula",
-    dark: {
-      background: "#282a36",
-      text: "#f8f8f2",
-      accent: "#bd93f9",
-      danger: "#ff5555",
-      warning: "#f1fa8c",
-      success: "#50fa7b",
-      info: "#8be9fd",
-    },
-  });
-
-  const older = parseThemeText(
-    'scheme: "Paper"\nbase00: "f2eede"\nbase05: "000000"\nbase0d: "1e6fcc"\n',
-  );
-  assert.deepEqual(older, {
-    name: "Paper",
-    light: { background: "#f2eede", text: "#000000", accent: "#1e6fcc" },
-  });
-});
-
-test("Aurral theme files round-trip and old theme files still import", () => {
-  const theme = {
-    id: "custom-dusk",
-    name: "Dusk",
-    dark: { background: "#1b1d2a", accent: "#c3a6ff" },
-  };
-  assert.deepEqual(parseThemeText(serializeThemeFile(theme)), { name: "Dusk", dark: theme.dark });
-
-  const legacy = parseThemeText(
-    JSON.stringify({
-      version: 1,
-      name: "Legacy",
-      appearance: "dark",
-      colors: { surface: "#181818", text: "#d8d8d8", accent: "#7cafc2", border: "#d8d8d814" },
-    }),
-  );
-  assert.deepEqual(legacy, {
-    name: "Legacy",
-    dark: { background: "#181818", text: "#d8d8d8", accent: "#7cafc2" },
-  });
-
-  assert.throws(() => parseThemeText("hello there"), /base16/);
-  assert.throws(() => parseThemeText('{"version": 9, "name": "Future"}'), /version/);
-  assert.throws(
-    () =>
-      parseThemeText(
-        '{"version": 2, "name": "Broken", "dark": {"background": "#101820", "accent": 123}}',
-      ),
-    /invalid/,
   );
 });
 

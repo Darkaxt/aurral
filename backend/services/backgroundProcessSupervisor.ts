@@ -1,7 +1,8 @@
+import { playbackActivity, playbackSignal } from "./playbackActivity.ts";
 import { fork, type ChildProcess, type ForkOptions } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import v8 from "node:v8";
-import { WORKER_GROUPS } from "./jobs/groups.ts";
+import { MEDIA_WORKER_GROUP, WORKER_GROUP, WORKER_GROUPS } from "./jobs/groups.ts";
+import { resolveRuntimeEntry } from "./runtimeEntry.ts";
 import type { getWorkerStatuses } from "./jobs/worker.ts";
 import type { LogEntry } from "./logger.ts";
 import type { DownloadOwnerStatus } from "./downloadJobs/downloadOwnerClient.ts";
@@ -27,7 +28,9 @@ export type WorkerMessage =
   | { type: "job-finished"; queue: string; jobId: number }
   | { type: "queue-wake"; queue: string }
   | { type: "log"; entry: LogEntry }
-  | { type: "cache-invalidate"; cache: "playlists" | "news" }
+  | { type: "playlists-changed" }
+  | { type: "sync-share-listener" }
+  | { type: "rescan-managed-slskd-shares" }
   | {
       type: "websocket-broadcast";
       channel: string;
@@ -42,7 +45,15 @@ export type WorkerMessage =
       timeoutMs: number;
     }
   | { type: "download-owner-response"; requestId: number; result?: unknown; error?: undefined }
-  | { type: "download-owner-response"; requestId: number; error: string; result?: undefined };
+  | {
+      type: "download-owner-response";
+      requestId: number;
+      error: string;
+      errorCode?: string | number;
+      errorStatusCode?: number;
+      errorRetryUntil?: number;
+      result?: undefined;
+    };
 
 type ActiveJob = { queue: string; jobId: number; startedAt: number; payload: string | null };
 type PendingRequest = {
@@ -54,14 +65,17 @@ type PendingRequest = {
   message: { type: "download-owner-command"; requestId: number; method: string; args: unknown[] };
 };
 
-const ENTRY = fileURLToPath(new URL("./backgroundWorkerProcess.ts", import.meta.url));
+const ENTRY = resolveRuntimeEntry(import.meta.url, "./backgroundWorkerProcess.ts");
 const RESTART_BASE_MS = 1000;
 const RESTART_MAX_MS = 30000;
 const UNRESPONSIVE_MS = 120000;
 const MB = 1024 * 1024;
-const DEFAULT_HEAP_LIMIT_MB = 2048;
+const DEFAULT_HEAP_LIMIT_MB = 512;
+const MEDIA_HEAP_LIMIT_MB = 256;
 
-function workerExecArgv() {
+const workerLabel = (group: string) => (group === "worker" ? "worker" : `${group} worker`);
+
+function workerExecArgv(group: string) {
   const execArgv = process.execArgv.filter(
     (arg) =>
       !/^--(?:watch|watch-path|inspect|inspect-brk|test(?:-.*)?|experimental-test-.*)(?:=|$)/.test(
@@ -75,9 +89,9 @@ function workerExecArgv() {
   const userLimit = /--max[-_]old[-_]space[-_]size/.test(
     `${process.env.NODE_OPTIONS || ""} ${execArgv.join(" ")}`,
   );
-  if (userLimit || DEFAULT_HEAP_LIMIT_MB * MB >= v8.getHeapStatistics().heap_size_limit)
-    return execArgv;
-  return [...execArgv, `--max-old-space-size=${DEFAULT_HEAP_LIMIT_MB}`];
+  const defaultLimitMb = group === MEDIA_WORKER_GROUP ? MEDIA_HEAP_LIMIT_MB : DEFAULT_HEAP_LIMIT_MB;
+  if (userLimit || defaultLimitMb * MB >= v8.getHeapStatistics().heap_size_limit) return execArgv;
+  return [...execArgv, `--max-old-space-size=${defaultLimitMb}`];
 }
 
 // A group's process runs only while it has work or download owner requests.
@@ -193,59 +207,62 @@ export function createBackgroundProcessSupervisor({
     let child: ChildProcess;
     try {
       child = forkProcess(ENTRY, [], {
-        env: { ...process.env, AURRAL_BACKGROUND_WORKER_GROUP: group },
+        env: {
+          ...process.env,
+          AURRAL_BACKGROUND_WORKER_GROUP: group,
+          AURRAL_PLAYBACK_ACTIVE: playbackSignal().aborted ? "1" : "0",
+        },
         stdio: ["inherit", "inherit", "inherit", "ipc"],
-        execArgv: workerExecArgv(),
+        execArgv: workerExecArgv(group),
       });
     } catch (error) {
-      logger.error?.(`[BackgroundWorkers] Could not start ${group}:`, error);
+      logger.error(`[BackgroundWorkers] Could not start ${group}:`, error);
       scheduleRestart(group);
       return;
     }
     children.set(group, child);
+    const playbackChanged = (active: boolean) => {
+      if (child.connected) child.send({ type: "playback", active });
+    };
+    if (group === WORKER_GROUP) playbackActivity.on("change", playbackChanged);
     startWatchdog();
     lastSeen.set(group, Date.now());
     const startedAt = Date.now();
-    child.on("message", (message: WorkerMessage) => {
-      lastSeen.set(group, Date.now());
-      if (message?.type === "idle") {
-        retire(group, child);
-        return;
+    const settleDownloadOwnerResponse = (
+      message: Extract<WorkerMessage, { type: "download-owner-response" }>,
+    ) => {
+      if ("errorRetryUntil" in message && typeof message.errorRetryUntil === "number") {
+        onMessage(message, group, child);
       }
-      if (message?.type === "crashed") {
-        exitReasons.set(group, message.reason);
-        return;
+      const pending = pendingRequests.get(message.requestId);
+      if (!pending || pending.group !== group) return;
+      pendingRequests.delete(message.requestId);
+      clearTimeout(pending.timer);
+      if (message.error) {
+        const error = Object.assign(new Error(message.error), {
+          ...(message.errorCode !== undefined && { code: message.errorCode }),
+          ...(message.errorStatusCode !== undefined && { statusCode: message.errorStatusCode }),
+          ...(message.errorRetryUntil !== undefined && { retryUntil: message.errorRetryUntil }),
+        });
+        pending.reject(error);
+      } else {
+        pending.resolve(message.result);
       }
-      if (message?.type === "busy") {
-        retiringGroups.delete(group);
-        relaunchGroups.delete(group);
-        flushRequests(group);
-        return;
-      }
-      if (message?.type === "ready") {
+    };
+    const trackWorkerMessageState = (message: WorkerMessage) => {
+      if (message.type === "ready") {
         readyGroups.add(group);
         flushRequests(group);
         try {
           child.send({ type: "queue-wake" });
         } catch {}
-      }
-      if (message?.type === "heartbeat" && Array.isArray(message.workers)) {
+      } else if (message.type === "heartbeat" && Array.isArray(message.workers)) {
         workerStatuses.set(group, message.workers);
-        if (message.memory) workerMemory.set(group, message.memory);
-        if (message.downloadOwnerStatus)
+        workerMemory.set(group, message.memory);
+        if (message.downloadOwnerStatus) {
           downloadOwnerStatuses.set(group, message.downloadOwnerStatus);
-      }
-      if (message?.type === "download-owner-response") {
-        const pending = pendingRequests.get(message.requestId);
-        if (pending && pending.group === group) {
-          pendingRequests.delete(message.requestId);
-          clearTimeout(pending.timer);
-          if (message.error) pending.reject(new Error(message.error));
-          else pending.resolve(message.result);
         }
-        return;
-      }
-      if (message?.type === "job-started" && Number.isInteger(message.jobId)) {
+      } else if (message.type === "job-started" && Number.isInteger(message.jobId)) {
         const jobs = activeJobs.get(group) ?? new Map<string, ActiveJob>();
         activeJobs.set(group, jobs);
         jobs.set(`${message.queue}:${message.jobId}`, {
@@ -254,23 +271,44 @@ export function createBackgroundProcessSupervisor({
           startedAt: Date.now(),
           payload: typeof message.payload === "string" ? message.payload : null,
         });
-      } else if (message?.type === "job-finished") {
+      } else if (message.type === "job-finished") {
         activeJobs.get(group)?.delete(`${message.queue}:${message.jobId}`);
       }
+    };
+    child.on("message", (message: WorkerMessage) => {
+      lastSeen.set(group, Date.now());
+      if (message.type === "idle") {
+        retire(group, child);
+        return;
+      }
+      if (message.type === "crashed") {
+        exitReasons.set(group, message.reason);
+        return;
+      }
+      if (message.type === "busy") {
+        retiringGroups.delete(group);
+        relaunchGroups.delete(group);
+        flushRequests(group);
+        return;
+      }
+      if (message.type === "download-owner-response") {
+        settleDownloadOwnerResponse(message);
+        return;
+      }
+      trackWorkerMessageState(message);
       try {
         onMessage(message, group, child);
       } catch (error) {
-        logger.error?.(`[BackgroundWorkers] Could not handle ${group} message:`, error);
+        logger.error(`[BackgroundWorkers] Could not handle ${group} message:`, error);
       }
     });
-    child.once("error", (error) => {
-      logger.error?.(`[BackgroundWorkers] ${group} process error:`, error);
+    // "on", not "once": a child that is exiting can fail more than one IPC write (EPIPE), and an
+    // "error" event with no listener is thrown in the main process and stops the whole app.
+    child.on("error", (error) => {
+      logger.error(`[BackgroundWorkers] ${group} process error:`, error);
     });
-    let exited = false;
-    const handleExit = (code: number | null, signal: NodeJS.Signals | null) => {
-      if (exited) return;
-      exited = true;
-      const run = describeRun(group);
+    const clearExitedChildState = () => {
+      playbackActivity.off("change", playbackChanged);
       if (children.get(group) === child) children.delete(group);
       if (!children.size) {
         if (watchdogInterval) clearInterval(watchdogInterval);
@@ -287,21 +325,29 @@ export function createBackgroundProcessSupervisor({
         if (pending.group !== group || !pending.sent) continue;
         pendingRequests.delete(id);
         clearTimeout(pending.timer);
-        pending.reject(new Error(`${group} worker exited before responding`));
+        pending.reject(new Error(`${workerLabel(group)} exited before responding`));
       }
       const exitReason = exitReasons.get(group) || null;
       exitReasons.delete(group);
+      return { retiring, exitReason };
+    };
+    let exited = false;
+    const handleExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (exited) return;
+      exited = true;
+      const run = describeRun(group);
+      const { retiring, exitReason } = clearExitedChildState();
       if (stopping) return;
       const retired = retiring && code === 0 && !exitReason;
       if (!retired) {
         if (Date.now() - startedAt > 60000) attempts.delete(group);
-        logger.warn?.(`[BackgroundWorkers] ${group} exited (${signal || code})${run}; restarting`);
+        logger.warn(`[BackgroundWorkers] ${group} exited (${signal || code})${run}; restarting`);
       }
       recoveringGroups.add(group);
       Promise.resolve()
         .then(() => onExit(group, code, signal, child.pid, exitReason, retired))
         .catch((error) => {
-          logger.error?.(`[BackgroundWorkers] Could not handle ${group} exit:`, error);
+          logger.error(`[BackgroundWorkers] Could not handle ${group} exit:`, error);
         })
         .finally(() => {
           recoveringGroups.delete(group);
@@ -324,7 +370,7 @@ export function createBackgroundProcessSupervisor({
       restartTimers.delete(group);
       launch(group);
     }, delay);
-    timer.unref?.();
+    timer.unref();
     restartTimers.set(group, timer);
   }
 
@@ -345,7 +391,7 @@ export function createBackgroundProcessSupervisor({
       for (const group of findGroupsWithWork(inspectedAt)) ensure(group);
       nextWorkAt = getNextWorkAt(inspectedAt);
     } catch (error) {
-      logger.warn?.(
+      logger.warn(
         "[BackgroundWorkers] Could not check for queued work:",
         asAppError(error)?.message || error,
       );
@@ -356,7 +402,7 @@ export function createBackgroundProcessSupervisor({
         launchGroupsWithWork,
         Math.max(1, Math.min(nextWorkAt - Date.now(), 2147483647)),
       );
-      demandTimer.unref?.();
+      demandTimer.unref();
     }
   }
 
@@ -377,19 +423,19 @@ export function createBackgroundProcessSupervisor({
         if (!unresponsive && !jobTimedOut) continue;
         const reason = job
           ? `${group} ${job.queue || "worker"} job ${job.jobId} timed out`
-          : `${group} worker stopped responding`;
+          : `${workerLabel(group)} stopped responding`;
         exitReasons.set(group, reason);
-        logger.error?.(`[BackgroundWorkers] ${reason}${describeRun(group)}; restarting its worker`);
+        logger.error(`[BackgroundWorkers] ${reason}${describeRun(group)}; restarting its worker`);
         lastSeen.set(group, Date.now());
         activeJobs.delete(group);
         try {
           child.kill("SIGKILL");
         } catch (error) {
-          logger.error?.(`[BackgroundWorkers] Could not stop ${group}:`, error);
+          logger.error(`[BackgroundWorkers] Could not stop ${group}:`, error);
         }
       }
     }, watchdogIntervalMs);
-    watchdogInterval.unref?.();
+    watchdogInterval.unref();
   }
 
   function start() {
@@ -415,10 +461,10 @@ export function createBackgroundProcessSupervisor({
             return;
           }
           let timer: NodeJS.Timeout | null = null;
-          let exited = false;
+          const exitState = { exited: false };
           const done = () => {
-            if (exited) return;
-            exited = true;
+            if (exitState.exited) return;
+            exitState.exited = true;
             if (timer) clearTimeout(timer);
             resolve();
           };
@@ -429,7 +475,7 @@ export function createBackgroundProcessSupervisor({
           } catch {
             child.kill();
           }
-          if (!exited) {
+          if (!exitState.exited) {
             timer = setTimeout(() => {
               try {
                 child.kill("SIGKILL");
@@ -463,13 +509,13 @@ export function createBackgroundProcessSupervisor({
     { timeoutMs = 30000 }: { timeoutMs?: number } = {},
   ) {
     if (!started || stopping || !groups.includes(group)) {
-      return Promise.reject(new Error(`${group} worker is unavailable`));
+      return Promise.reject(new Error(`${workerLabel(group)} is unavailable`));
     }
     return new Promise<unknown>((resolve, reject) => {
       const requestId = ++nextRequestId;
       const timer = setTimeout(() => {
         pendingRequests.delete(requestId);
-        reject(new Error(`${group} worker request timed out: ${method}`));
+        reject(new Error(`${workerLabel(group)} request timed out: ${method}`));
       }, timeoutMs);
       pendingRequests.set(requestId, {
         group,
@@ -492,7 +538,7 @@ export function createBackgroundProcessSupervisor({
       children.get(group)?.send({ type: "queue-wake" });
       return true;
     } catch (error) {
-      logger.warn?.(`[BackgroundWorkers] Could not wake ${group}:`, error);
+      logger.warn(`[BackgroundWorkers] Could not wake ${group}:`, error);
       return false;
     }
   }
@@ -502,7 +548,10 @@ export function createBackgroundProcessSupervisor({
     stop,
     getGroups: () => [...children.keys()],
     getWorkerStatuses: () => [...workerStatuses.values()].flat(),
-    getDownloadOwnerStatus: () => downloadOwnerStatuses.get("downloads") || null,
+    getDownloadOwnerStatus: () =>
+      downloadOwnerStatuses.get(WORKER_GROUP) ||
+      downloadOwnerStatuses.values().next().value ||
+      null,
     request,
     wake,
   };

@@ -1,14 +1,17 @@
 import type { D1Database, RateLimit } from "@cloudflare/workers-types/index.ts";
+import { DESKTOP_ORIGIN } from "../../lib/desktop.ts";
 import { Hono, type Context } from "hono";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { csrf } from "hono/csrf";
 import { validator } from "hono/validator";
 import * as v from "valibot";
-import { authFor, socialProviders } from "./auth.ts";
+import { authFor, normalizeNext, socialProviders } from "./auth.ts";
 import {
   CONNECT_CLIENTS,
   applyPolarSubscriptionEvent,
   connectJwks,
   createConnectAuthCode,
+  createConnectClientToken,
   disableConnectServer,
   discoverConnectServers,
   exchangeConnectAuthCode,
@@ -17,18 +20,34 @@ import {
   getOwnedConnectServer,
   getOwnedConnectServers,
   hasManagedPolarSubscription,
+  isAllowedPopupOrigin,
   isAllowedRedirectUri,
   issueConnectAssertion,
   issueTunnelTicket,
   registerConnectServer,
   resolveConnectClientAccount,
+  resolveConnectClientSession,
   revokeConnectClientToken,
   updateConnectServer,
   updateRelayStatus,
   type ConnectClientId,
 } from "./connect.ts";
+import {
+  acceptFriendLibrary,
+  listFriendLibraries,
+  mintFriendLibraryToken,
+  offerFriendLibrary,
+  removeFriendLibrary,
+} from "./friendLibraries.ts";
 import { friendLists, removeFriend, requestFriend } from "./friends.ts";
-import { claimHandle, deleteAccount, handleOf } from "./handles.ts";
+import {
+  checkHandleAvailability,
+  claimHandle,
+  deleteAccount,
+  handleOf,
+  normalizeHandle,
+} from "./handles.ts";
+import { createEmailOtp, verifyEmailOtp } from "./emailOtp.ts";
 import {
   clearListening,
   friendsBlendTracks,
@@ -62,6 +81,13 @@ import {
   updatePublication,
 } from "./publications.ts";
 import {
+  approveServerSignIn,
+  createServerSignInRequest,
+  exchangeServerSignInCode,
+  getPendingServerSignIn,
+  isAllowedServerReturnTo,
+} from "./signIn.ts";
+import {
   accountPage,
   connectAuthorizePage,
   connectErrorPage,
@@ -73,6 +99,9 @@ import {
   handlePage,
   linkCodePage,
   linkConfirmPage,
+  popupApprovePage,
+  popupCompletePage,
+  serverSignInPage,
   signInPage,
   STYLE,
   unlinkPage,
@@ -80,24 +109,28 @@ import {
   type SignInError,
 } from "./pages.ts";
 import {
+  emailConfig,
   isEmailSignInConfigured,
   isSyntheticIdentityEmail,
   normalizeSignInEmail,
+  sendEmailOtpEmail,
+  type EmailBinding,
 } from "./email.ts";
 import {
-  allowedPolarProductIds,
   createPolarCheckout,
   createPolarCustomerPortal,
-  decodePolarWebhookSecret,
   isPolarBillingConfigured,
   isPolarPortalConfigured,
   parsePolarWebhookEvent,
   polarConfig,
+  polarWebhookConfig,
   verifyPolarWebhookSignature,
   type PolarBillingPlan,
+  type PolarEnv,
 } from "./polar.ts";
+import { deliverSupporterKey } from "./supporter.ts";
 
-export type Bindings = {
+export type Bindings = PolarEnv & {
   DB: D1Database;
   LINK_LIMITER: RateLimit;
   EMAIL_LIMITER?: RateLimit;
@@ -107,16 +140,11 @@ export type Bindings = {
   CONNECT_RELAY_URL?: string;
   CONNECT_SIGNING_KEY?: string;
   CONNECT_RELAY_SECRET?: string;
-  POLAR_API_ORIGIN?: string;
-  POLAR_ACCESS_TOKEN?: string;
-  POLAR_WEBHOOK_SECRET?: string;
-  POLAR_PRODUCT_MONTHLY_ID?: string;
-  POLAR_PRODUCT_YEARLY_ID?: string;
-  POLAR_PORTAL_URL?: string;
-  RESEND_API_KEY?: string;
-  RESEND_API_ORIGIN?: string;
+  EMAIL?: EmailBinding;
   EMAIL_FROM?: string;
   AUTH_SECRET: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
   GITHUB_CLIENT_ID?: string;
   GITHUB_CLIENT_SECRET?: string;
   DISCORD_CLIENT_ID?: string;
@@ -127,6 +155,7 @@ export type Bindings = {
 type Env = { Bindings: Bindings };
 
 const PROVIDER_LABELS: Record<string, string> = {
+  google: "Google",
   github: "GitHub",
   discord: "Discord",
   eden: "Eden",
@@ -136,6 +165,7 @@ const CLIENT_LABELS: Record<ConnectClientId, string> = {
   hosted: "music.aurral.org",
   desktop: "Aurral Desktop",
   mobile: "Aurral",
+  web: "Aurral",
 };
 
 export const signInProviders = (env: Bindings) => [
@@ -164,6 +194,15 @@ const startSchema = v.object({
   token: TOKEN,
   userName: cleanLabel,
 });
+const signInStartSchema = v.object({
+  ...instance,
+  returnTo: v.pipe(v.string(), v.minLength(1), v.maxLength(512)),
+});
+const signInExchangeSchema = v.object({
+  ...instance,
+  requestId: TOKEN,
+  code: TOKEN,
+});
 const revokeSchema = v.object({ ...instance, tokenHash: v.pipe(v.string(), v.hexadecimal()) });
 const connectRegisterSchema = v.object({
   ...instance,
@@ -189,6 +228,33 @@ const connectTokenSchema = v.object({
 const connectAssertionSchema = v.object({
   instanceId: v.pipe(v.string(), v.minLength(1), v.maxLength(64)),
 });
+const connectLinkApproveSchema = v.object({
+  code: v.pipe(v.string(), v.minLength(4), v.maxLength(32)),
+});
+const connectEmailStartSchema = v.object({
+  email: v.pipe(v.string(), v.trim(), v.minLength(3), v.maxLength(254)),
+});
+const connectEmailVerifySchema = v.object({
+  email: v.pipe(v.string(), v.trim(), v.minLength(3), v.maxLength(254)),
+  code: v.pipe(v.string(), v.trim(), v.minLength(6), v.maxLength(16)),
+  clientId: v.optional(v.picklist(["hosted", "desktop", "mobile", "web"])),
+});
+const connectHandleClaimSchema = v.object({
+  handle: v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(32)),
+});
+const connectSignInApproveSchema = v.object({
+  requestId: TOKEN,
+});
+const connectBillingCheckoutSchema = v.object({
+  plan: v.picklist(["monthly", "yearly"]),
+  returnUrl: v.optional(v.pipe(v.string(), v.minLength(1), v.maxLength(512))),
+});
+const connectBillingPortalSchema = v.object({
+  returnUrl: v.optional(v.pipe(v.string(), v.minLength(1), v.maxLength(512))),
+});
+const connectDeleteAccountSchema = v.object({
+  confirm: v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(32)),
+});
 const connectRelayStatusSchema = v.object({
   updates: v.pipe(
     v.array(v.object({ instanceId: v.string(), online: v.boolean() })),
@@ -209,6 +275,43 @@ async function sameSecret(left: string, right: string) {
     difference |= a.charCodeAt(index) ^ b.charCodeAt(index);
   }
   return difference === 0;
+}
+
+const toBase64UrlBytes = (bytes: Uint8Array) => {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+};
+
+const safeBillingReturnUrl = (raw: string | undefined, fallback: string) => {
+  if (!raw) return fallback;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.toString();
+  } catch {}
+  return fallback;
+};
+
+function formatSignedInLabel(provider: string | null, email: string | null) {
+  if (provider) return `Signed in with ${PROVIDER_LABELS[provider] ?? "an unknown provider"}`;
+  if (email && !isSyntheticIdentityEmail(email)) return `Signed in as ${email}`;
+  return "Signed in with an unknown provider";
+}
+
+async function accountIdentityDetails(db: D1Database, accountId: string) {
+  const [provider, email] = await Promise.all([
+    db
+      .prepare("SELECT provider FROM identities WHERE account_id = ?")
+      .bind(accountId)
+      .first<string>("provider"),
+    db.prepare("SELECT email FROM accounts WHERE id = ?").bind(accountId).first<string>("email"),
+  ]);
+  const publicEmail = email && !isSyntheticIdentityEmail(email) ? email : null;
+  return {
+    provider: provider ?? (publicEmail ? "email" : null),
+    email: publicEmail,
+    signedInLabel: formatSignedInLabel(provider, email),
+  };
 }
 
 const rawBearer = (c: Context<Env>) => {
@@ -260,9 +363,80 @@ const accountOfLink = async (c: Context<Env>) => {
   return token ? linkedAccountId(c.env.DB, await sha256Hex(token)) : null;
 };
 
+const LAST_AUTH_COOKIE = "aurral_last_auth";
+const LAST_AUTH_MAX_AGE = 60 * 60 * 24 * 365;
+
+const lastAuthMethods = (env: Bindings) => {
+  const methods = new Set<string>(signInProviders(env));
+  if (isEmailSignInConfigured(env)) methods.add("email");
+  return methods;
+};
+
+const lastAuthCookieOptions = (env: Bindings) => ({
+  path: "/",
+  httpOnly: true,
+  sameSite: "Lax" as const,
+  secure: env.HUB_ORIGIN.startsWith("https://"),
+  maxAge: LAST_AUTH_MAX_AGE,
+});
+
+const methodOfSession = (email: string) => {
+  if (!isSyntheticIdentityEmail(email)) return "email";
+  const match = /^([a-z0-9_]+)-.+@users\.aurral\.org$/i.exec(email.trim());
+  return match?.[1]?.toLowerCase() ?? null;
+};
+
+const setsSessionCookie = (headers: Headers) =>
+  headers.getSetCookie().some((cookie) => {
+    const [pair = ""] = cookie.split(";");
+    const eq = pair.indexOf("=");
+    if (eq < 0) return false;
+    const name = pair.slice(0, eq).trim();
+    const value = pair.slice(eq + 1).trim();
+    return (
+      (name === "better-auth.session_token" || name === "__Secure-better-auth.session_token") &&
+      value.length > 0
+    );
+  });
+
+const linkDetailsOf = async (c: Context<Env>) => {
+  const token = bearer(c);
+  return token ? linkedLinkDetails(c.env.DB, await sha256Hex(token)) : null;
+};
+
+const FRIEND_LIBRARY_ERRORS = {
+  no_account: 404,
+  self: 422,
+  not_friends: 403,
+  connect_limit_reached: 403,
+  not_found: 404,
+  not_accepted: 403,
+  signing_unconfigured: 503,
+} as const;
+
 const v1 = new Hono<Env>()
   .get("/health", (c) => c.json({ ok: true }))
-  .on(["GET", "POST"], "/auth/*", (c) => authFor(c.env).handler(c.req.raw))
+  .on(["GET", "POST"], "/auth/*", async (c) => {
+    const res = await authFor(c.env).handler(c.req.raw);
+    const match = /^\/v1\/auth\/(?:oauth2\/)?callback\/([a-z0-9_-]+)$/.exec(
+      new URL(c.req.url).pathname,
+    );
+    const provider = match?.[1];
+    if (provider && setsSessionCookie(res.headers) && signInProviders(c.env).includes(provider)) {
+      const headers = new Headers(res.headers);
+      const secure = c.env.HUB_ORIGIN.startsWith("https://") ? "; Secure" : "";
+      headers.append(
+        "set-cookie",
+        `${LAST_AUTH_COOKIE}=${provider}; Max-Age=${LAST_AUTH_MAX_AGE}; Path=/; HttpOnly; SameSite=Lax${secure}`,
+      );
+      return new Response(res.body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+      });
+    }
+    return res;
+  })
   .post("/links", json(startSchema), async (c) => {
     const body = c.req.valid("json");
     if (!(await authorizeInstance(c.env.DB, body.instanceId, body.secret))) {
@@ -288,6 +462,35 @@ const v1 = new Hono<Env>()
     await revokeLink(c.env.DB, body.instanceId, body.tokenHash.toLowerCase());
     return c.body(null, 204);
   })
+  .post("/sign-in", json(signInStartSchema), async (c) => {
+    const body = c.req.valid("json");
+    if (!(await authorizeInstance(c.env.DB, body.instanceId, body.secret))) {
+      return c.json({ error: "wrong_secret" }, 403);
+    }
+    if (!isAllowedServerReturnTo(body.returnTo)) {
+      return c.json({ error: "invalid_return_to" }, 400);
+    }
+    if (!(await c.env.LINK_LIMITER.limit({ key: `sign-in-start:${body.instanceId}` })).success) {
+      return c.json({ error: "rate_limited" }, 429);
+    }
+    const created = await createServerSignInRequest(c.env.DB, {
+      instanceId: body.instanceId,
+      returnTo: body.returnTo,
+    });
+    return c.json(created, 201);
+  })
+  .post("/sign-in/exchange", json(signInExchangeSchema), async (c) => {
+    const body = c.req.valid("json");
+    if (!(await authorizeInstance(c.env.DB, body.instanceId, body.secret))) {
+      return c.json({ error: "wrong_secret" }, 403);
+    }
+    const exchanged = await exchangeServerSignInCode(c.env.DB, {
+      instanceId: body.instanceId,
+      requestId: body.requestId,
+      code: body.code,
+    });
+    return exchanged ? c.json(exchanged, 200) : c.json({ error: "invalid_grant" }, 400);
+  })
   .post("/publications", async (c) => {
     const linkId = await linkOf(c);
     if (!linkId) return linkRevoked(c);
@@ -296,8 +499,7 @@ const v1 = new Hono<Env>()
       const [status, error] = REFUSALS[body];
       return c.json({ error }, status);
     }
-    if (!body.ref) return c.json({ error: "invalid_manifest" }, 400);
-    const published = await publish(c.env.DB, linkId, body.ref, body.playlist);
+    const published = await publish(c.env.DB, linkId, body);
     if (!published) return c.json({ error: "invalid_manifest" }, 400);
     if (published.delisted) return c.json({ error: "delisted" }, 403);
     return c.json({ id: published.id }, 201);
@@ -310,7 +512,7 @@ const v1 = new Hono<Env>()
       const [status, error] = REFUSALS[body];
       return c.json({ error }, status);
     }
-    return (await updatePublication(c.env.DB, linkId, c.req.param("id"), body.playlist))
+    return (await updatePublication(c.env.DB, linkId, c.req.param("id"), body))
       ? c.body(null, 204)
       : c.json({ error: "not_found" }, 404);
   })
@@ -343,6 +545,58 @@ const v1 = new Hono<Env>()
     if (!accountId) return linkRevoked(c);
     await removeFriend(c.env.DB, accountId, c.req.param("handle"));
     return c.body(null, 204);
+  })
+  .get("/friend-libraries", async (c) => {
+    const link = await linkDetailsOf(c);
+    if (!link) return linkRevoked(c);
+    return c.json(await listFriendLibraries(c.env.DB, link, connectConfig(c.env).connectDomain));
+  })
+  .put("/friend-libraries/:handle", async (c) => {
+    const link = await linkDetailsOf(c);
+    if (!link) return linkRevoked(c);
+    const result = await offerFriendLibrary(c.env.DB, link, c.req.param("handle"));
+    if (!result.ok) {
+      return c.json({ error: result.error }, FRIEND_LIBRARY_ERRORS[result.error]);
+    }
+    return c.json(result.share);
+  })
+  .post("/friend-libraries/:grantId/accept", async (c) => {
+    const accountId = await accountOfLink(c);
+    if (!accountId) return linkRevoked(c);
+    const result = await acceptFriendLibrary(
+      c.env.DB,
+      accountId,
+      c.req.param("grantId"),
+      connectConfig(c.env).connectDomain,
+    );
+    if (!result.ok) {
+      return c.json({ error: result.error }, FRIEND_LIBRARY_ERRORS[result.error]);
+    }
+    return c.json(result.share);
+  })
+  .delete("/friend-libraries/:grantId", async (c) => {
+    const link = await linkDetailsOf(c);
+    if (!link) return linkRevoked(c);
+    await removeFriendLibrary(c.env.DB, link, c.req.param("grantId"));
+    return c.body(null, 204);
+  })
+  .post("/friend-libraries/:grantId/token", async (c) => {
+    const accountId = await accountOfLink(c);
+    if (!accountId) return linkRevoked(c);
+    const hubOrigin = (c.env.HUB_ORIGIN || new URL(c.req.url).origin).replace(/\/+$/, "");
+    const result = await mintFriendLibraryToken(
+      c.env.DB,
+      accountId,
+      c.req.param("grantId"),
+      c.env.CONNECT_SIGNING_KEY,
+      hubOrigin,
+      connectConfig(c.env).connectDomain,
+    );
+    if (!result.ok) {
+      return c.json({ error: result.error }, FRIEND_LIBRARY_ERRORS[result.error]);
+    }
+    const { ok: _, ...payload } = result;
+    return c.json(payload);
   })
   .put("/listening/now-playing", json(nowPlayingSchema), async (c) => {
     const linkId = await linkOf(c);
@@ -379,16 +633,87 @@ const v1 = new Hono<Env>()
     const { appOrigin } = connectConfig(c.env);
     const origin = c.req.header("origin") ?? "";
     c.header("vary", "Origin");
-    if (origin === appOrigin) {
+    if (
+      origin === appOrigin ||
+      origin === DESKTOP_ORIGIN ||
+      isAllowedPopupOrigin(origin) !== null
+    ) {
       c.header("access-control-allow-origin", origin);
       if (c.req.method === "OPTIONS") {
-        c.header("access-control-allow-methods", "GET, POST, OPTIONS");
+        c.header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
         c.header("access-control-allow-headers", "Content-Type, Authorization");
         c.header("access-control-max-age", "600");
         return c.body(null, 204);
       }
     }
     await next();
+  })
+  .get("/connect/auth/config", (c) =>
+    c.json(
+      {
+        emailEnabled: isEmailSignInConfigured(c.env),
+        providers: signInProviders(c.env).map((id) => ({
+          id,
+          label: PROVIDER_LABELS[id] ?? id,
+        })),
+      },
+      200,
+      { "cache-control": "public, max-age=60" },
+    ),
+  )
+  .post("/connect/auth/email/start", json(connectEmailStartSchema), async (c) => {
+    if (!isEmailSignInConfigured(c.env)) return c.json({ error: "email_unconfigured" }, 503);
+    const email = normalizeSignInEmail(c.req.valid("json").email);
+    if (!email) return c.json({ error: "email_invalid" }, 400);
+    const limiter = c.env.EMAIL_LIMITER ?? c.env.LINK_LIMITER;
+    const ip = c.req.header("cf-connecting-ip")?.trim();
+    const [emailLimit, ipLimit] = await Promise.all([
+      limiter.limit({ key: `otp-email:${email}` }),
+      ip ? limiter.limit({ key: `otp-ip:${ip}` }) : Promise.resolve({ success: true }),
+    ]);
+    if (!emailLimit.success || !ipLimit.success) {
+      return c.json({ error: "rate_limited" }, 429);
+    }
+    const { code, expiresAt } = await createEmailOtp(c.env.DB, email);
+    try {
+      await sendEmailOtpEmail(emailConfig(c.env), { to: email, code });
+    } catch {
+      return c.json({ error: "email_failed" }, 502);
+    }
+    return c.json({ ok: true, expiresAt });
+  })
+  .post("/connect/auth/email/verify", json(connectEmailVerifySchema), async (c) => {
+    if (!isEmailSignInConfigured(c.env)) return c.json({ error: "email_unconfigured" }, 503);
+    const body = c.req.valid("json");
+    const email = normalizeSignInEmail(body.email);
+    if (!email) return c.json({ error: "email_invalid" }, 400);
+    const ip = c.req.header("cf-connecting-ip")?.trim();
+    const [emailLimit, ipLimit] = await Promise.all([
+      c.env.LINK_LIMITER.limit({ key: `otp-verify:${email}` }),
+      ip
+        ? c.env.LINK_LIMITER.limit({ key: `otp-verify-ip:${ip}` })
+        : Promise.resolve({ success: true }),
+    ]);
+    if (!emailLimit.success || !ipLimit.success) {
+      return c.json({ error: "rate_limited" }, 429);
+    }
+    const verified = await verifyEmailOtp(c.env.DB, email, body.code);
+    if (!verified.ok) {
+      return c.json(
+        { error: verified.reason === "expired" ? "code_expired" : "invalid_code" },
+        400,
+      );
+    }
+    const issued = await createConnectClientToken(c.env.DB, {
+      accountId: verified.accountId,
+      clientId: body.clientId ?? "web",
+    });
+    const handle = await handleOf(c.env.DB, issued.accountId);
+    return c.json({
+      token: issued.token,
+      expiresAt: issued.expiresAt,
+      account: { id: issued.accountId, handle },
+    });
   })
   .get("/connect/keys", async (c) =>
     c.json({ keys: await connectJwks(c.env.CONNECT_SIGNING_KEY) }, 200, {
@@ -399,7 +724,169 @@ const v1 = new Hono<Env>()
     const body = c.req.valid("json");
     const exchanged = await exchangeConnectAuthCode(c.env.DB, body);
     if (!exchanged) return c.json({ error: "invalid_grant" }, 400);
-    return c.json({ token: exchanged.token, expiresAt: exchanged.expiresAt });
+    const [handle, identity] = await Promise.all([
+      handleOf(c.env.DB, exchanged.accountId),
+      accountIdentityDetails(c.env.DB, exchanged.accountId),
+    ]);
+    return c.json({
+      token: exchanged.token,
+      expiresAt: exchanged.expiresAt,
+      account: {
+        id: exchanged.accountId,
+        handle,
+        provider: identity.provider ?? (identity.email ? "email" : null),
+      },
+    });
+  })
+  .get("/connect/handle/check", async (c) => {
+    const token = bearer(c);
+    const accountId = token && (await resolveConnectClientAccount(c.env.DB, token));
+    if (!accountId) return c.json({ error: "unauthorized" }, 401);
+    const raw = c.req.query("handle") ?? "";
+    const status = await checkHandleAvailability(c.env.DB, raw);
+    return c.json({ handle: normalizeHandle(raw), status });
+  })
+  .post("/connect/handle", json(connectHandleClaimSchema), async (c) => {
+    const token = bearer(c);
+    const accountId = token && (await resolveConnectClientAccount(c.env.DB, token));
+    if (!accountId) return c.json({ error: "unauthorized" }, 401);
+    const existing = await handleOf(c.env.DB, accountId);
+    if (existing) return c.json({ ok: true, handle: existing });
+    const raw = c.req.valid("json").handle;
+    const claim = await claimHandle(c.env.DB, accountId, raw);
+    if (claim === "claimed") {
+      return c.json({ ok: true, handle: normalizeHandle(raw) });
+    }
+    return c.json({ error: claim }, 422);
+  })
+  .get("/connect/me", async (c) => {
+    const token = bearer(c);
+    const accountId = token && (await resolveConnectClientAccount(c.env.DB, token));
+    if (!accountId) return c.json({ error: "unauthorized" }, 401);
+    const polar = polarConfig(c.env);
+    const { connectDomain } = connectConfig(c.env);
+    const [handle, identity, links, entitlement, ownedServers] = await Promise.all([
+      handleOf(c.env.DB, accountId),
+      accountIdentityDetails(c.env.DB, accountId),
+      accountLinks(c.env.DB, accountId),
+      getConnectBillingSummary(c.env.DB, accountId),
+      getOwnedConnectServers(c.env.DB, accountId, connectDomain),
+    ]);
+    const billingReady = isPolarBillingConfigured(polar);
+    return c.json({
+      account: {
+        id: accountId,
+        handle,
+        provider: identity.provider,
+        email: identity.email,
+        signedInLabel: identity.signedInLabel,
+      },
+      entitlement,
+      billing: {
+        hasMonthlyPlan: Boolean(billingReady && polar.monthlyProductId),
+        hasYearlyPlan: Boolean(billingReady && polar.yearlyProductId),
+        portalConfigured: isPolarPortalConfigured(polar),
+        hasCustomerPortal: Boolean(entitlement.polarCustomerId && isPolarPortalConfigured(polar)),
+        hasManagedSubscription: hasManagedPolarSubscription(entitlement),
+      },
+      ownedServers,
+      links: links.map((link) => ({
+        id: link.id,
+        instanceId: link.instance_id,
+        userName: link.user_name,
+        linkedAt: link.linked_at,
+        publicCount: link.public_count,
+      })),
+    });
+  })
+  .delete("/connect/links/:id", async (c) => {
+    const token = bearer(c);
+    const accountId = token && (await resolveConnectClientAccount(c.env.DB, token));
+    if (!accountId) return c.json({ error: "unauthorized" }, 401);
+    await unlinkForAccount(c.env.DB, accountId, c.req.param("id"));
+    return c.body(null, 204);
+  })
+  .post("/connect/billing/portal", async (c) => {
+    const token = bearer(c);
+    const accountId = token && (await resolveConnectClientAccount(c.env.DB, token));
+    if (!accountId) return c.json({ error: "unauthorized" }, 401);
+    const rawBody: unknown = await c.req.json().catch(() => ({}));
+    const parsed = v.safeParse(connectBillingPortalSchema, rawBody);
+    const hubOrigin = c.env.HUB_ORIGIN.replace(/\/+$/, "");
+    const returnUrl = safeBillingReturnUrl(
+      parsed.success ? parsed.output.returnUrl : undefined,
+      `${hubOrigin}/account`,
+    );
+    const entitlement = await getConnectBillingSummary(c.env.DB, accountId);
+    const polar = polarConfig(c.env);
+    if (!entitlement.polarCustomerId) {
+      if (polar.portalUrl) return c.json({ url: polar.portalUrl });
+      return c.json({ error: "portal_unconfigured" }, 503);
+    }
+    const portal = await createPolarCustomerPortal(polar, {
+      polarCustomerId: entitlement.polarCustomerId,
+      returnUrl,
+    });
+    if (!portal.ok) {
+      return c.json(
+        { error: portal.error === "unconfigured" ? "portal_unconfigured" : "portal_failed" },
+        portal.error === "unconfigured" ? 503 : 502,
+      );
+    }
+    return c.json({ url: portal.url });
+  })
+  .post("/connect/billing/checkout", json(connectBillingCheckoutSchema), async (c) => {
+    const token = bearer(c);
+    const accountId = token && (await resolveConnectClientAccount(c.env.DB, token));
+    if (!accountId) return c.json({ error: "unauthorized" }, 401);
+    const body = c.req.valid("json");
+    const entitlement = await getConnectBillingSummary(c.env.DB, accountId);
+    if (hasManagedPolarSubscription(entitlement)) {
+      return c.json({ error: "already_subscribed" }, 409);
+    }
+    const polar = polarConfig(c.env);
+    const hubOrigin = c.env.HUB_ORIGIN.replace(/\/+$/, "");
+    const returnUrl = safeBillingReturnUrl(body.returnUrl, `${hubOrigin}/account`);
+    const checkout = await createPolarCheckout(polar, {
+      accountId,
+      plan: body.plan,
+      successUrl: returnUrl,
+      returnUrl,
+    });
+    if (!checkout.ok) {
+      return c.json(
+        { error: checkout.error === "unconfigured" ? "billing_unconfigured" : "checkout_failed" },
+        checkout.error === "unconfigured" ? 503 : 502,
+      );
+    }
+    return c.json({ url: checkout.url });
+  })
+  .delete("/connect/account", json(connectDeleteAccountSchema), async (c) => {
+    const token = bearer(c);
+    const accountId = token && (await resolveConnectClientAccount(c.env.DB, token));
+    if (!accountId) return c.json({ error: "unauthorized" }, 401);
+    const handle = await handleOf(c.env.DB, accountId);
+    const expected = handle ? handle.toLowerCase() : "delete";
+    const provided = c.req.valid("json").confirm.replace(/^@/, "").toLowerCase();
+    if (provided !== expected) return c.json({ error: "confirmation_mismatch" }, 400);
+    await deleteAccount(c.env.DB, accountId);
+    return c.body(null, 204);
+  })
+  .post("/connect/sign-in/approve", json(connectSignInApproveSchema), async (c) => {
+    const token = bearer(c);
+    const accountId = token && (await resolveConnectClientAccount(c.env.DB, token));
+    if (!accountId) return c.json({ error: "unauthorized" }, 401);
+    const handle = await handleOf(c.env.DB, accountId);
+    if (!handle) return c.json({ error: "handle_required" }, 403);
+    if (!(await c.env.LINK_LIMITER.limit({ key: `connect-signin:${accountId}` })).success) {
+      return c.json({ error: "rate_limited" }, 429);
+    }
+    const approved = await approveServerSignIn(c.env.DB, {
+      requestId: c.req.valid("json").requestId,
+      accountId,
+    });
+    if (!approved) return c.json({ error: "invalid_request" }, 404);
+    return c.json({ code: approved.code, expiresAt: approved.expiresAt });
   })
   .post("/connect/sign-out", async (c) => {
     const token = bearer(c);
@@ -415,15 +902,16 @@ const v1 = new Hono<Env>()
   })
   .post("/connect/assertions", json(connectAssertionSchema), async (c) => {
     const token = bearer(c);
-    const accountId = token && (await resolveConnectClientAccount(c.env.DB, token));
-    if (!accountId) return c.json({ error: "unauthorized" }, 401);
+    const client = token && (await resolveConnectClientSession(c.env.DB, token));
+    if (!client) return c.json({ error: "unauthorized" }, 401);
     const { connectDomain } = connectConfig(c.env);
     const issued = await issueConnectAssertion(c.env.DB, {
-      accountId,
+      accountId: client.accountId,
       instanceId: c.req.valid("json").instanceId,
       signingKey: c.env.CONNECT_SIGNING_KEY,
       hubOrigin: c.env.HUB_ORIGIN,
       connectDomain,
+      authTimeMs: client.createdAt,
     });
     if (!issued.ok) return c.json({ error: issued.error }, CONNECT_ERRORS[issued.error]);
     return c.json({
@@ -432,11 +920,26 @@ const v1 = new Hono<Env>()
       connectUrl: issued.connectUrl,
     });
   })
+  .post("/connect/links/approve", json(connectLinkApproveSchema), async (c) => {
+    const token = bearer(c);
+    const accountId = token && (await resolveConnectClientAccount(c.env.DB, token));
+    if (!accountId) return c.json({ error: "unauthorized" }, 401);
+    const handle = await handleOf(c.env.DB, accountId);
+    if (!handle) return c.json({ error: "handle_required" }, 403);
+    const code = normalizeCode(c.req.valid("json").code);
+    if (!code) return c.json({ error: "invalid_code" }, 400);
+    if (!(await c.env.LINK_LIMITER.limit({ key: `connect-link:${accountId}` })).success) {
+      return c.json({ error: "rate_limited" }, 429);
+    }
+    const approved = await approveLink(c.env.DB, code, accountId);
+    if (!approved) return c.json({ error: "link_not_found" }, 404);
+    return c.json({ ok: true });
+  })
   .get("/connect/account", async (c) => {
     const token = bearer(c);
     const link = token && (await linkedLinkDetails(c.env.DB, await sha256Hex(token)));
     if (!link) return linkRevoked(c);
-    return c.json(await getConnectAccountSummary(c.env.DB, link.account_id));
+    return c.json(await getConnectAccountSummary(c.env.DB, link.account_id, link.instance_id));
   })
   .post("/connect/servers", json(connectRegisterSchema), async (c) => {
     const token = bearer(c);
@@ -483,13 +986,20 @@ const v1 = new Hono<Env>()
   })
   .delete("/connect/servers/:instanceId", async (c) => {
     const token = bearer(c);
-    const link = token && (await linkedLinkDetails(c.env.DB, await sha256Hex(token)));
-    if (!link) return linkRevoked(c);
+    if (!token) return linkRevoked(c);
     const instanceId = c.req.param("instanceId");
-    if (link.instance_id !== instanceId) return c.json({ error: "wrong_instance" }, 403);
+    let ownerAccountId: string | null = null;
+    const link = await linkedLinkDetails(c.env.DB, await sha256Hex(token));
+    if (link) {
+      if (link.instance_id !== instanceId) return c.json({ error: "wrong_instance" }, 403);
+      ownerAccountId = link.account_id;
+    } else {
+      ownerAccountId = await resolveConnectClientAccount(c.env.DB, token);
+      if (!ownerAccountId) return c.json({ error: "unauthorized" }, 401);
+    }
     const disabled = await disableConnectServer(c.env.DB, {
       instanceId,
-      ownerAccountId: link.account_id,
+      ownerAccountId,
     });
     if (!disabled.ok) return c.json({ error: disabled.error }, CONNECT_ERRORS[disabled.error]);
     return c.body(null, 204);
@@ -527,12 +1037,9 @@ const v1 = new Hono<Env>()
     return c.body(null, 204);
   })
   .post("/billing/polar/webhook", async (c) => {
-    const polar = polarConfig(c.env);
-    const webhookKey = decodePolarWebhookSecret(polar.webhookSecret);
-    const allowedProductIds = allowedPolarProductIds(polar);
-    if (!webhookKey || allowedProductIds.length === 0) {
-      return c.json({ error: "billing_unconfigured" }, 503);
-    }
+    const config = polarWebhookConfig(c.env);
+    if (!config) return c.json({ error: "billing_unconfigured" }, 503);
+    const { webhookKey, allowedProductIds, supporterProductId } = config;
     const rawBody = await c.req.text();
     if (rawBody.length > 128 * 1024) return c.json({ error: "payload_too_large" }, 413);
 
@@ -547,9 +1054,15 @@ const v1 = new Hono<Env>()
     );
     if (!verified.valid) return c.json({ error: "invalid_signature" }, 401);
 
-    const parsed = parsePolarWebhookEvent(rawBody);
+    const parsed = parsePolarWebhookEvent(rawBody, supporterProductId);
     if (parsed.kind === "invalid") return c.json({ error: "invalid_payload" }, 400);
     if (parsed.kind === "ignored") return c.json({ ok: true, ignored: true });
+
+    if (parsed.kind === "supporter") {
+      const delivered = await deliverSupporterKey(c.env, parsed);
+      if (!delivered) return c.json({ error: "supporter_delivery_failed" }, 503);
+      return c.json({ ok: true });
+    }
 
     const applied = await applyPolarSubscriptionEvent(c.env.DB, parsed.event, {
       allowedProductIds,
@@ -570,11 +1083,6 @@ async function sessionOf(c: Context<Env>) {
   forwardCookies(c, headers);
   return response;
 }
-
-const normalizeNext = (input: string | undefined | null) => {
-  if (!input || input.length > 1024 || /[\r\n\\]/.test(input)) return null;
-  return input.startsWith("/connect/authorize?") ? input : null;
-};
 
 const returnTo = (code: string | null, error?: string, next: string | null = null) => {
   if (next) {
@@ -597,19 +1105,19 @@ const formCode = async (c: Context<Env>) => {
   };
 };
 
-const SIGN_IN_ERROR_VALUES = new Set<SignInError>([
+const SIGN_IN_ERROR_VALUES: readonly SignInError[] = [
   "sign_in",
   "magic_link",
   "email_invalid",
   "email_busy",
   "email_failed",
-]);
+];
 
 const MAGIC_TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
 
 const parseSignInError = (value: string | undefined): SignInError | null => {
   if (value === undefined) return null;
-  return SIGN_IN_ERROR_VALUES.has(value as SignInError) ? (value as SignInError) : "sign_in";
+  return SIGN_IN_ERROR_VALUES.find((candidate) => candidate === value) ?? "sign_in";
 };
 
 async function signedIn(c: Context<Env>, code: string | null, next: string | null = null) {
@@ -619,6 +1127,8 @@ async function signedIn(c: Context<Env>, code: string | null, next: string | nul
       id,
       label: PROVIDER_LABELS[id] ?? id,
     }));
+    const rawLastUsed = getCookie(c, LAST_AUTH_COOKIE);
+    const lastUsed = rawLastUsed && lastAuthMethods(c.env).has(rawLastUsed) ? rawLastUsed : null;
     return {
       page: c.html(
         signInPage(
@@ -627,9 +1137,18 @@ async function signedIn(c: Context<Env>, code: string | null, next: string | nul
           code,
           next,
           isEmailSignInConfigured(c.env),
+          lastUsed,
         ),
       ),
     };
+  }
+  const activeMethod = methodOfSession(session.user.email);
+  if (
+    activeMethod &&
+    lastAuthMethods(c.env).has(activeMethod) &&
+    getCookie(c, LAST_AUTH_COOKIE) !== activeMethod
+  ) {
+    setCookie(c, LAST_AUTH_COOKIE, activeMethod, lastAuthCookieOptions(c.env));
   }
   const handle = await handleOf(c.env.DB, session.user.id);
   if (!handle) return { page: c.html(handlePage("", null, code, next)) };
@@ -676,18 +1195,373 @@ function formActionForRedirect(redirectUri: string) {
 
 const POLAR_FORM_ACTION = "'self' https://polar.sh https://buy.polar.sh https://sandbox.polar.sh";
 
-const BILLING_ERROR_VALUES = new Set<AccountBillingError>(["unconfigured", "checkout", "portal"]);
+const BILLING_ERROR_VALUES: readonly AccountBillingError[] = ["unconfigured", "checkout", "portal"];
 
 const parseBillingError = (value: string | undefined): AccountBillingError | null =>
-  value && BILLING_ERROR_VALUES.has(value as AccountBillingError)
-    ? (value as AccountBillingError)
-    : null;
+  BILLING_ERROR_VALUES.find((candidate) => candidate === value) ?? null;
 
 const isHostedAuthorizeNext = (next: string | null) =>
   next !== null && new URL(next, "https://aurral.local").searchParams.get("client_id") === "hosted";
 
 const pageCsp = (formAction = "'self'") =>
   `default-src 'none'; style-src 'self'; img-src 'self'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`;
+
+const popupTxSchema = v.object({
+  origin: v.string(),
+  codeChallenge: v.string(),
+  state: v.string(),
+  clientId: v.picklist(["hosted", "web"]),
+  provider: v.string(),
+  accountId: v.optional(v.string()),
+});
+
+type PopupTxPayload = v.InferOutput<typeof popupTxSchema>;
+
+function parsePopupTxPayload(raw: string): PopupTxPayload | null {
+  try {
+    const parsed = v.safeParse(popupTxSchema, JSON.parse(raw));
+    return parsed.success ? parsed.output : null;
+  } catch {
+    return null;
+  }
+}
+
+const desktopTxSchema = v.object({
+  redirectUri: v.string(),
+  codeChallenge: v.string(),
+  state: v.string(),
+  provider: v.string(),
+});
+
+function parseDesktopTxPayload(raw: string) {
+  try {
+    const parsed = v.safeParse(desktopTxSchema, JSON.parse(raw));
+    return parsed.success ? parsed.output : null;
+  } catch {
+    return null;
+  }
+}
+
+function renderPopupCompleteHtml(
+  c: Context<Env>,
+  origin: string,
+  payload: Parameters<typeof popupCompletePage>[1],
+) {
+  const nonce = toBase64UrlBytes(crypto.getRandomValues(new Uint8Array(16)));
+  c.header(
+    "content-security-policy",
+    `default-src 'none'; style-src 'self'; img-src 'self'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'`,
+  );
+  return c.html(popupCompletePage(origin, payload, nonce));
+}
+
+function isExpiredTimestamp(raw: string): boolean {
+  const expiresMs = Date.parse(raw);
+  return !Number.isFinite(expiresMs) || expiresMs <= Date.now();
+}
+
+async function loadPopupTxRow(c: Context<Env>, tx: string, clearCookieImmediately: boolean) {
+  const txCookie = getCookie(c, "aurral_popup_tx") ?? "";
+  if (!tx || tx.length > 128 || tx !== txCookie) {
+    return {
+      error: c.html(connectErrorPage("That sign-in request isn't valid. Try starting again."), 400),
+    };
+  }
+  const txHash = await sha256Hex(tx);
+  const row = await c.env.DB.prepare(
+    "SELECT id, value, expires_at FROM verifications WHERE identifier = ? LIMIT 1",
+  )
+    .bind(`popup-tx:${txHash}`)
+    .first<{ id: string; value: string; expires_at: string }>();
+  if (clearCookieImmediately)
+    deleteCookie(c, "aurral_popup_tx", { path: "/account/popup-complete" });
+  if (!row || isExpiredTimestamp(row.expires_at)) {
+    if (row) await c.env.DB.prepare("DELETE FROM verifications WHERE id = ?").bind(row.id).run();
+    if (!clearCookieImmediately) {
+      deleteCookie(c, "aurral_popup_tx", { path: "/account/popup-complete" });
+    }
+    return {
+      error: c.html(connectErrorPage("That sign-in request expired. Try starting again."), 400),
+    };
+  }
+  return { row };
+}
+
+async function bindExternalPopupApproval(
+  c: Context<Env>,
+  rowId: string,
+  stored: PopupTxPayload,
+  accountId: string,
+  tx: string,
+) {
+  if (stored.accountId && stored.accountId !== accountId) {
+    await c.env.DB.prepare("DELETE FROM verifications WHERE id = ?").bind(rowId).run();
+    deleteCookie(c, "aurral_popup_tx", { path: "/account/popup-complete" });
+    return c.html(connectErrorPage("That sign-in request isn't valid. Try starting again."), 400);
+  }
+  if (!stored.accountId) {
+    const bound = await c.env.DB.prepare(
+      "UPDATE verifications SET value = ?, updated_at = ? WHERE id = ? AND json_extract(value, '$.accountId') IS NULL",
+    )
+      .bind(JSON.stringify({ ...stored, accountId }), new Date().toISOString(), rowId)
+      .run();
+    if (!bound.meta.changes) {
+      return c.html(connectErrorPage("That sign-in request isn't valid. Try starting again."), 400);
+    }
+  }
+  return c.html(popupApprovePage(stored.origin, await handleOf(c.env.DB, accountId), tx));
+}
+
+async function handlePopupCompleteGet(c: Context<Env>) {
+  const tx = (c.req.query("tx") ?? "").trim();
+  const loaded = await loadPopupTxRow(c, tx, false);
+  if ("error" in loaded) return loaded.error;
+  const { row } = loaded;
+  const stored = parsePopupTxPayload(row.value);
+  if (!stored) {
+    await c.env.DB.prepare("DELETE FROM verifications WHERE id = ?").bind(row.id).run();
+    deleteCookie(c, "aurral_popup_tx", { path: "/account/popup-complete" });
+    return c.html(connectErrorPage("That sign-in request isn't valid. Try starting again."), 400);
+  }
+
+  const session = await sessionOf(c);
+  if (c.req.query("error") || !session) {
+    await c.env.DB.prepare("DELETE FROM verifications WHERE id = ?").bind(row.id).run();
+    deleteCookie(c, "aurral_popup_tx", { path: "/account/popup-complete" });
+    return renderPopupCompleteHtml(c, stored.origin, {
+      ok: false,
+      error: "sign_in",
+      state: stored.state,
+    });
+  }
+
+  const { appOrigin } = connectConfig(c.env);
+  if (stored.origin !== appOrigin.replace(/\/+$/, "")) {
+    return await bindExternalPopupApproval(c, row.id, stored, session.user.id, tx);
+  }
+
+  const consumed = await c.env.DB.prepare("DELETE FROM verifications WHERE id = ?")
+    .bind(row.id)
+    .run();
+  deleteCookie(c, "aurral_popup_tx", { path: "/account/popup-complete" });
+  if (!consumed.meta.changes) {
+    return c.html(connectErrorPage("That sign-in request was already used. Try again."), 400);
+  }
+  const { code } = await createConnectAuthCode(c.env.DB, {
+    accountId: session.user.id,
+    clientId: stored.clientId,
+    redirectUri: `popup:${stored.origin}`,
+    codeChallenge: stored.codeChallenge,
+  });
+  return renderPopupCompleteHtml(c, stored.origin, {
+    ok: true,
+    code,
+    state: stored.state,
+    ...(stored.provider && { provider: stored.provider }),
+  });
+}
+
+async function handlePopupCompletePost(c: Context<Env>) {
+  const form = await c.req.formData();
+  const tx = String(form.get("tx") ?? "").trim();
+  const action = String(form.get("action") ?? "approve");
+  const loaded = await loadPopupTxRow(c, tx, true);
+  if ("error" in loaded) return loaded.error;
+  const { row } = loaded;
+  const consumed = await c.env.DB.prepare("DELETE FROM verifications WHERE id = ?")
+    .bind(row.id)
+    .run();
+  if (!consumed.meta.changes) {
+    return c.html(connectErrorPage("That sign-in request was already used. Try again."), 400);
+  }
+  const stored = parsePopupTxPayload(row.value);
+  if (!stored) {
+    return c.html(connectErrorPage("That sign-in request isn't valid. Try starting again."), 400);
+  }
+  const session = await sessionOf(c);
+  if (
+    action !== "approve" ||
+    !session ||
+    !stored.accountId ||
+    session.user.id !== stored.accountId
+  ) {
+    return renderPopupCompleteHtml(c, stored.origin, {
+      ok: false,
+      error: action === "cancel" ? "cancelled" : "sign_in",
+      state: stored.state,
+    });
+  }
+  const { code } = await createConnectAuthCode(c.env.DB, {
+    accountId: session.user.id,
+    clientId: stored.clientId,
+    redirectUri: `popup:${stored.origin}`,
+    codeChallenge: stored.codeChallenge,
+  });
+  return renderPopupCompleteHtml(c, stored.origin, {
+    ok: true,
+    code,
+    state: stored.state,
+    ...(stored.provider && { provider: stored.provider }),
+  });
+}
+
+async function consumeDesktopTx(c: Context<Env>) {
+  const tx = (c.req.query("tx") ?? "").trim();
+  const txCookie = getCookie(c, "aurral_desktop_tx") ?? "";
+  deleteCookie(c, "aurral_desktop_tx", { path: "/account/desktop-complete" });
+  if (!tx || tx.length > 128 || tx !== txCookie) {
+    return {
+      error: c.html(connectErrorPage("That sign-in request isn't valid. Try starting again."), 400),
+    };
+  }
+  const txHash = await sha256Hex(tx);
+  const row = await c.env.DB.prepare(
+    "SELECT id, value, expires_at FROM verifications WHERE identifier = ? LIMIT 1",
+  )
+    .bind(`desktop-tx:${txHash}`)
+    .first<{ id: string; value: string; expires_at: string }>();
+  if (!row || isExpiredTimestamp(row.expires_at)) {
+    if (row) await c.env.DB.prepare("DELETE FROM verifications WHERE id = ?").bind(row.id).run();
+    return {
+      error: c.html(connectErrorPage("That sign-in request expired. Try starting again."), 400),
+    };
+  }
+  const consumed = await c.env.DB.prepare("DELETE FROM verifications WHERE id = ?")
+    .bind(row.id)
+    .run();
+  if (!consumed.meta.changes) {
+    return {
+      error: c.html(connectErrorPage("That sign-in request was already used. Try again."), 400),
+    };
+  }
+  const stored = parseDesktopTxPayload(row.value);
+  const { appOrigin } = connectConfig(c.env);
+  if (!stored || !isAllowedRedirectUri("desktop", stored.redirectUri, appOrigin)) {
+    return {
+      error: c.html(connectErrorPage("That sign-in request isn't valid. Try starting again."), 400),
+    };
+  }
+  return { stored };
+}
+
+async function handleDesktopCompleteGet(c: Context<Env>) {
+  const loaded = await consumeDesktopTx(c);
+  if ("error" in loaded) return loaded.error;
+  const { stored } = loaded;
+
+  const destination = new URL(stored.redirectUri);
+  const session = await sessionOf(c);
+  if (c.req.query("error") || !session) {
+    destination.searchParams.set("error", "sign_in");
+    destination.searchParams.set("state", stored.state);
+    return c.redirect(destination.toString(), 302);
+  }
+
+  const { code } = await createConnectAuthCode(c.env.DB, {
+    accountId: session.user.id,
+    clientId: "desktop",
+    redirectUri: stored.redirectUri,
+    codeChallenge: stored.codeChallenge,
+  });
+  destination.searchParams.set("code", code);
+  destination.searchParams.set("state", stored.state);
+  c.header("content-security-policy", pageCsp(formActionForRedirect(stored.redirectUri)));
+  return c.redirect(destination.toString(), 302);
+}
+
+async function startPopupSocialSignIn(c: Context<Env>, provider: string) {
+  const clientId = c.req.query("client_id") === "hosted" ? "hosted" : "web";
+  const origin = isAllowedPopupOrigin(c.req.query("origin") ?? "");
+  const codeChallenge = (c.req.query("code_challenge") ?? "").trim();
+  const state = (c.req.query("state") ?? "").trim();
+  if (!origin || !PKCE_CHALLENGE.test(codeChallenge) || !STATE_PATTERN.test(state)) {
+    return c.html(connectErrorPage("That sign-in request isn't valid. Try starting again."), 400);
+  }
+  const tx = toBase64UrlBytes(crypto.getRandomValues(new Uint8Array(24)));
+  const txHash = await sha256Hex(tx);
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const expiresIso = new Date(now + 10 * 60 * 1000).toISOString();
+  const id = toBase64UrlBytes(crypto.getRandomValues(new Uint8Array(18)));
+  await c.env.DB.prepare(
+    "INSERT INTO verifications (id, identifier, value, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+  )
+    .bind(
+      id,
+      `popup-tx:${txHash}`,
+      JSON.stringify({ origin, codeChallenge, state, clientId, provider }),
+      expiresIso,
+      nowIso,
+      nowIso,
+    )
+    .run();
+  const query = new URLSearchParams({ tx });
+  const callbackURL = `/account/popup-complete?${query}`;
+  const errorCallbackURL = `/account/popup-complete?${query}&error=sign_in`;
+  const { headers, response } = await authFor(c.env).api.signInSocial({
+    body: { provider, callbackURL, errorCallbackURL, disableRedirect: true },
+    returnHeaders: true,
+  });
+  if (!response.url) return c.redirect(errorCallbackURL);
+  forwardCookies(c, headers);
+  setCookie(c, "aurral_popup_tx", tx, {
+    httpOnly: true,
+    sameSite: "Lax",
+    secure: c.env.HUB_ORIGIN.startsWith("https://"),
+    path: "/account/popup-complete",
+    maxAge: 600,
+  });
+  return c.redirect(response.url);
+}
+
+async function startDesktopSocialSignIn(c: Context<Env>, provider: string) {
+  const { appOrigin } = connectConfig(c.env);
+  const redirectUri = (c.req.query("redirect_uri") ?? "").trim();
+  const codeChallenge = (c.req.query("code_challenge") ?? "").trim();
+  const state = (c.req.query("state") ?? "").trim();
+  if (
+    !isAllowedRedirectUri("desktop", redirectUri, appOrigin) ||
+    !PKCE_CHALLENGE.test(codeChallenge) ||
+    !STATE_PATTERN.test(state)
+  ) {
+    return c.html(connectErrorPage("That sign-in request isn't valid. Try starting again."), 400);
+  }
+  const tx = toBase64UrlBytes(crypto.getRandomValues(new Uint8Array(24)));
+  const txHash = await sha256Hex(tx);
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const expiresIso = new Date(now + 10 * 60 * 1000).toISOString();
+  const id = toBase64UrlBytes(crypto.getRandomValues(new Uint8Array(18)));
+  await c.env.DB.prepare(
+    "INSERT INTO verifications (id, identifier, value, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+  )
+    .bind(
+      id,
+      `desktop-tx:${txHash}`,
+      JSON.stringify({ redirectUri, codeChallenge, state, provider }),
+      expiresIso,
+      nowIso,
+      nowIso,
+    )
+    .run();
+  const query = new URLSearchParams({ tx });
+  const callbackURL = `/account/desktop-complete?${query}`;
+  const errorCallbackURL = `/account/desktop-complete?${query}&error=sign_in`;
+  const { headers, response } = await authFor(c.env).api.signInSocial({
+    body: { provider, callbackURL, errorCallbackURL, disableRedirect: true },
+    returnHeaders: true,
+  });
+  if (!response.url) return c.redirect(errorCallbackURL);
+  forwardCookies(c, headers);
+  setCookie(c, "aurral_desktop_tx", tx, {
+    httpOnly: true,
+    sameSite: "Lax",
+    secure: c.env.HUB_ORIGIN.startsWith("https://"),
+    path: "/account/desktop-complete",
+    maxAge: 600,
+  });
+  return c.redirect(response.url);
+}
 
 const pages = new Hono<Env>()
   .use(async (c, next) => {
@@ -700,6 +1574,7 @@ const pages = new Hono<Env>()
       c.header("referrer-policy", "same-origin");
     }
     c.header("x-content-type-options", "nosniff");
+    c.header("x-robots-tag", "noindex, nofollow");
   })
   .use((c, next) => csrf({ origin: c.env.HUB_ORIGIN })(c, next))
   .get("/account/style.css", (c) =>
@@ -721,11 +1596,7 @@ const pages = new Hono<Env>()
       getConnectBillingSummary(c.env.DB, user.accountId),
       getOwnedConnectServers(c.env.DB, user.accountId, connectDomain),
     ]);
-    const signedInLabel = provider
-      ? `Signed in with ${PROVIDER_LABELS[provider] ?? "an unknown provider"}`
-      : email && !isSyntheticIdentityEmail(email)
-        ? `Signed in as ${email}`
-        : "Signed in with an unknown provider";
+    const signedInLabel = formatSignedInLabel(provider, email);
     const billingReady = isPolarBillingConfigured(polar);
     c.header("content-security-policy", pageCsp(POLAR_FORM_ACTION));
     return c.html(
@@ -739,6 +1610,7 @@ const pages = new Hono<Env>()
         emailPortalUrl: polar.portalUrl,
         checkoutSuccess: c.req.query("checkout") === "success",
         serverDisabled: c.req.query("server_disabled") === "1",
+        linked: c.req.query("linked") === "1",
         billingError: parseBillingError(c.req.query("billing_error")),
       }),
     );
@@ -874,15 +1746,21 @@ const pages = new Hono<Env>()
         returnHeaders: true,
       });
       forwardCookies(c, headers);
+      setCookie(c, LAST_AUTH_COOKIE, "email", lastAuthCookieOptions(c.env));
       if (hosted) return c.html(emailSignedInPage());
       return c.redirect(returnTo(code, undefined, next), 303);
     } catch {
       return c.redirect(returnTo(code, "magic_link", next), 303);
     }
   })
+  .get("/account/popup-complete", async (c) => handlePopupCompleteGet(c))
+  .post("/account/popup-complete", async (c) => handlePopupCompletePost(c))
+  .get("/account/desktop-complete", async (c) => handleDesktopCompleteGet(c))
   .get("/account/sign-in/:provider", async (c) => {
     const provider = c.req.param("provider");
     if (!signInProviders(c.env).includes(provider)) return c.notFound();
+    if (c.req.query("desktop") === "1") return startDesktopSocialSignIn(c, provider);
+    if (c.req.query("popup") === "1") return startPopupSocialSignIn(c, provider);
     const code = normalizeCode(c.req.query("code"));
     const next = normalizeNext(c.req.query("next"));
     const { headers, response } = await authFor(c.env).api.signInSocial({
@@ -938,6 +1816,10 @@ const pages = new Hono<Env>()
     });
     await deleteAccount(c.env.DB, session.user.id);
     forwardCookies(c, headers);
+    deleteCookie(c, LAST_AUTH_COOKIE, {
+      path: "/",
+      secure: c.env.HUB_ORIGIN.startsWith("https://"),
+    });
     return c.redirect("/account");
   })
   .get("/account/unlink/:id", async (c) => {
@@ -972,8 +1854,64 @@ const pages = new Hono<Env>()
       return c.html(linkCodePage("busy"), 429);
     }
     return (await approveLink(c.env.DB, code, user.accountId))
-      ? c.redirect("/account")
+      ? c.redirect("/account?linked=1")
       : c.html(linkCodePage("missing"), 404);
+  })
+  .get("/sign-in", async (c) => {
+    const requestId = (c.req.query("request") ?? "").trim();
+    const state = (c.req.query("state") ?? "").trim();
+    if (!v.is(TOKEN, requestId) || !STATE_PATTERN.test(state)) {
+      return c.html(connectErrorPage("That sign-in request isn't valid. Try starting again."), 400);
+    }
+    const pending = await getPendingServerSignIn(c.env.DB, requestId);
+    if (!pending) {
+      return c.html(
+        connectErrorPage("That sign-in request expired or was already used. Try starting again."),
+        400,
+      );
+    }
+    const next = `/sign-in?${new URLSearchParams({ request: requestId, state })}`;
+    const user = await signedIn(c, null, next);
+    if ("page" in user) return user.page;
+    const targetHost = new URL(pending.return_to).host;
+    c.header("content-security-policy", pageCsp(formActionForRedirect(pending.return_to)));
+    return c.html(serverSignInPage(user.handle, targetHost, { requestId, state, next }));
+  })
+  .post("/sign-in", async (c) => {
+    const form = await c.req.formData();
+    const requestId = String(form.get("request") ?? "").trim();
+    const state = String(form.get("state") ?? "").trim();
+    if (!v.is(TOKEN, requestId) || !STATE_PATTERN.test(state)) {
+      return c.html(connectErrorPage("That sign-in request isn't valid. Try starting again."), 400);
+    }
+    const pending = await getPendingServerSignIn(c.env.DB, requestId);
+    if (!pending) {
+      return c.html(
+        connectErrorPage("That sign-in request expired or was already used. Try starting again."),
+        400,
+      );
+    }
+    const next = `/sign-in?${new URLSearchParams({ request: requestId, state })}`;
+    const user = await signedIn(c, null, next);
+    if ("page" in user) return user.page;
+    if (!(await c.env.LINK_LIMITER.limit({ key: user.sessionId })).success) {
+      return c.html(connectErrorPage("Too many tries. Wait a minute and try again."), 429);
+    }
+    const approved = await approveServerSignIn(c.env.DB, {
+      requestId,
+      accountId: user.accountId,
+    });
+    if (!approved) {
+      return c.html(
+        connectErrorPage("That sign-in request expired or was already used. Try starting again."),
+        400,
+      );
+    }
+    const destination = new URL(pending.return_to);
+    destination.searchParams.set("code", approved.code);
+    destination.searchParams.set("state", state);
+    c.header("content-security-policy", pageCsp(formActionForRedirect(pending.return_to)));
+    return c.redirect(destination.toString(), 302);
   })
   .get("/connect/authorize", async (c) => {
     const { appOrigin } = connectConfig(c.env);
@@ -988,6 +1926,16 @@ const pages = new Hono<Env>()
     );
     if (!params) {
       return c.html(connectErrorPage("That sign-in request isn't valid. Try starting again."), 400);
+    }
+    const requestedProvider = (c.req.query("provider") ?? "").trim();
+    if (requestedProvider && signInProviders(c.env).includes(requestedProvider)) {
+      const existingSession = await sessionOf(c);
+      if (!existingSession) {
+        return c.redirect(
+          `/account/sign-in/${encodeURIComponent(requestedProvider)}?next=${encodeURIComponent(params.next)}`,
+          302,
+        );
+      }
     }
     const user = await signedIn(c, null, params.next);
     if ("page" in user) return user.page;

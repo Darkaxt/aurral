@@ -1,5 +1,13 @@
+import { REPEAT_MODES } from "../../../lib/playerConnect.ts";
 import { apiPathOf } from "./api/core.ts";
-import type { QueueAction, QueueSource, RepeatMode } from "./audioQueue.ts";
+import {
+  normalizeQueueTrack,
+  withoutSmartShuffle,
+  type QueueAction,
+  type QueueSource,
+  type QueueTrackInput,
+  type RepeatMode,
+} from "./audioQueue.ts";
 import { isRecord } from "../../../lib/isRecord.ts";
 import { unknownList } from "../../../lib/unknownList.ts";
 import { serverScoped } from "./server.ts";
@@ -9,11 +17,11 @@ export const QUEUE_STORAGE_KEY = serverScoped("aurral.player.queue.v1");
 const VERSION = 1;
 const MAX_STORED_TRACKS = 200;
 const HISTORY_KEPT = 20;
-const REPEAT_MODES = new Set<unknown>(["off", "all", "one"]);
 
 type RestoreQueueAction = Extract<QueueAction, { type: "RESTORE_QUEUE" }>;
 
-const isRepeatMode = (value: unknown): value is RepeatMode => REPEAT_MODES.has(value);
+const isRepeatMode = (value: unknown): value is RepeatMode =>
+  REPEAT_MODES.some((mode) => mode === value);
 
 type QueueTrack = { entryId?: unknown } & Record<string, unknown>;
 
@@ -61,21 +69,129 @@ function storedTrack(track: QueueTrack) {
   return authFields.length > 0 ? { ...rest, authFields } : rest;
 }
 
-function restoredTrack(track: Record<string, unknown>, token: string | null | undefined) {
+const stringOrNull = (value: unknown) => (typeof value === "string" ? value : null);
+const numberOrNull = (value: unknown) => (typeof value === "number" ? value : null);
+const idOrNull = (value: unknown) =>
+  typeof value === "string" || typeof value === "number" ? value : null;
+function restoredQuality(value: unknown): QueueTrackInput["quality"] {
+  if (typeof value === "string") return value;
+  if (!isRecord(value)) return null;
+  const nestedQuality = isRecord(value.quality)
+    ? { ...value.quality, name: stringOrNull(value.quality.name) }
+    : null;
+  return {
+    ...value,
+    format: stringOrNull(value.format),
+    bitrate: numberOrNull(value.bitrate),
+    sampleRate: numberOrNull(value.sampleRate),
+    bitsPerSample: numberOrNull(value.bitsPerSample),
+    audioFormat: stringOrNull(value.audioFormat),
+    quality: nestedQuality,
+  };
+}
+
+function restoredDownload(value: unknown): QueueTrackInput["download"] {
+  if (!isRecord(value)) return undefined;
+  return {
+    artistName: typeof value.artistName === "string" ? value.artistName : "",
+    trackName: typeof value.trackName === "string" ? value.trackName : "",
+    albumName: typeof value.albumName === "string" ? value.albumName : "",
+    artistMbid: typeof value.artistMbid === "string" ? value.artistMbid : "",
+    albumMbid: typeof value.albumMbid === "string" ? value.albumMbid : "",
+    releaseMbid: stringOrNull(value.releaseMbid),
+    trackMbid: typeof value.trackMbid === "string" ? value.trackMbid : "",
+    releaseYear: stringOrNull(value.releaseYear),
+    durationMs: numberOrNull(value.durationMs),
+    trackNumber: numberOrNull(value.trackNumber),
+    discNumber: numberOrNull(value.discNumber),
+    reason: stringOrNull(value.reason),
+    libraryTrackId: idOrNull(value.libraryTrackId),
+    libraryAlbumId: idOrNull(value.libraryAlbumId),
+    artistAliases: [],
+  };
+}
+
+function restoredTrack(
+  track: Record<string, unknown> & { src: string },
+  token: string | null | undefined,
+): RestoreQueueAction["queue"][number] {
   const { authFields, ...rest } = track;
-  if (typeof rest.src === "string") {
-    rest.src = rest.src.replace("/library/canonical-stream/", "/library/stream/");
-  }
+  rest.src = track.src.replace("/library/canonical-stream/", "/library/stream/");
   for (const key of unknownList(authFields)) {
     if (typeof key !== "string") continue;
     const value = rest[key];
     if (typeof value === "string") rest[key] = withToken(value, token);
   }
-  return rest;
+  const normalized = normalizeQueueTrack({
+    id: idOrNull(rest.id),
+    trackId: idOrNull(rest.trackId),
+    mbid: stringOrNull(rest.mbid),
+    title: stringOrNull(rest.title),
+    trackName: stringOrNull(rest.trackName),
+    name: stringOrNull(rest.name),
+    artist: stringOrNull(rest.artist),
+    artistName: stringOrNull(rest.artistName),
+    artistId: idOrNull(rest.artistId),
+    artistMbid: idOrNull(rest.artistMbid),
+    album: stringOrNull(rest.album),
+    albumName: stringOrNull(rest.albumName),
+    albumId: idOrNull(rest.albumId),
+    albumMbid: idOrNull(rest.albumMbid),
+    releaseGroupMbid: stringOrNull(rest.releaseGroupMbid),
+    artwork: stringOrNull(rest.artwork),
+    artworkUrl: stringOrNull(rest.artworkUrl),
+    artworkSource: stringOrNull(rest.artworkSource),
+    coverUrl: stringOrNull(rest.coverUrl),
+    customArtworkUrl: stringOrNull(rest.customArtworkUrl),
+    src: stringOrNull(rest.src),
+    streamFormat: stringOrNull(rest.streamFormat),
+    quality: restoredQuality(rest.quality),
+    finalPath: stringOrNull(rest.finalPath),
+    durationMs: numberOrNull(rest.durationMs),
+    recordHistory: rest.recordHistory === true,
+    isPreview: rest.isPreview === true,
+    download: restoredDownload(rest.download),
+    trackMbid: stringOrNull(rest.trackMbid),
+    libraryTrackId: idOrNull(rest.libraryTrackId),
+    libraryAlbumId: idOrNull(rest.libraryAlbumId),
+    libraryArtistId: idOrNull(rest.libraryArtistId),
+    favoriteId: stringOrNull(rest.favoriteId),
+  });
+  return { ...rest, ...normalized };
 }
 
 const positionOrZero = (position: number) =>
   Number.isFinite(position) && position > 0 ? position : 0;
+
+type SavedTrack = {
+  src?: string | null;
+  trackMbid?: string | null;
+  download?: { trackMbid?: string | null } | null;
+  isPreview?: boolean;
+};
+
+function recordingRef(track: SavedTrack) {
+  const mbid = (track.trackMbid?.trim() || track.download?.trackMbid?.trim())?.toLowerCase();
+  return mbid ? { songId: `song:recording:${mbid}` } : {};
+}
+
+export function stableQueueRef(track: SavedTrack) {
+  if (track.isPreview) return null;
+  const path = apiPathOf(track.src ?? "");
+  if (!path) return null;
+  const recording = recordingRef(track);
+  const jobId = /^\/playlists\/stream\/([^/]+)$/.exec(path)?.[1];
+  if (jobId) {
+    try {
+      return { jobId: decodeURIComponent(jobId), ...recording };
+    } catch {
+      return null;
+    }
+  }
+  const library = /^\/library\/stream\/(\d+)\/(\d+)$/.exec(path);
+  if (!library) return null;
+  return { trackId: Number(library[2]), albumId: Number(library[1]), ...recording };
+}
 
 function storedWindow(state: Pick<QueueSnapshot, "currentIndex" | "playbackOrder">) {
   const start = Math.max(
@@ -111,8 +227,7 @@ export function remoteQueueStep(
   return queued ? "offer" : "load";
 }
 
-export const deviceName = (device: string) =>
-  /^(Aurral .+) [0-9a-f]{4,8}$/.exec(device)?.[1] ?? device;
+export const deviceName = (device: string) => /^(.+) [0-9a-f]{4,8}$/.exec(device)?.[1] ?? device;
 
 export function serializeQueue(
   state: QueueSnapshot,
@@ -157,38 +272,47 @@ function isPermutation(order: unknown, length: number): order is number[] {
   );
 }
 
-export function parseStoredQueue(
-  raw: string | null,
-  { owner, token }: { owner: string | null; token?: string | null },
-): (Omit<RestoreQueueAction, "type"> & { position: number; seen: number }) | null {
-  if (!raw || owner == null) return null;
+function parseStoredQueueJson(raw: string, owner: string) {
   let stored: unknown;
   try {
     stored = JSON.parse(raw);
   } catch {
     return null;
   }
-  if (!isRecord(stored) || stored.version !== VERSION || stored.owner !== String(owner))
-    return null;
+  if (!isRecord(stored) || stored.version !== VERSION || stored.owner !== owner) return null;
+  return stored;
+}
+
+function isValidQueueIndex(index: unknown, length: number): index is number {
+  return typeof index === "number" && Number.isInteger(index) && index >= 0 && index < length;
+}
+
+function parseStoredQueueMetadata(stored: Record<string, unknown>) {
+  return {
+    isShuffleEnabled: stored.isShuffleEnabled === true,
+    repeatMode: isRepeatMode(stored.repeatMode) ? stored.repeatMode : ("off" as const),
+    source: isQueueSource(stored.source) ? withoutSmartShuffle(stored.source) : null,
+    position: typeof stored.position === "number" ? positionOrZero(stored.position) : 0,
+    seen: typeof stored.seen === "number" && Number.isFinite(stored.seen) ? stored.seen : 0,
+  };
+}
+
+export function parseStoredQueue(
+  raw: string | null,
+  { owner, token }: { owner: string | null; token?: string | null },
+): (Omit<RestoreQueueAction, "type"> & { position: number; seen: number }) | null {
+  if (!raw || owner == null) return null;
+  const stored = parseStoredQueueJson(raw, String(owner));
+  if (!stored) return null;
   const { playbackOrder, currentIndex } = stored;
   const tracks = unknownList(stored.tracks);
   if (tracks.length === 0 || !tracks.every(isStoredTrack)) return null;
   if (!isPermutation(playbackOrder, tracks.length)) return null;
-  if (
-    typeof currentIndex !== "number" ||
-    !Number.isInteger(currentIndex) ||
-    currentIndex < 0 ||
-    currentIndex >= tracks.length
-  )
-    return null;
+  if (!isValidQueueIndex(currentIndex, tracks.length)) return null;
   return {
-    queue: tracks.map((track) => restoredTrack(track, token)) as RestoreQueueAction["queue"],
+    queue: tracks.map((track) => restoredTrack(track, token)),
     playbackOrder,
     currentIndex,
-    isShuffleEnabled: stored.isShuffleEnabled === true,
-    repeatMode: isRepeatMode(stored.repeatMode) ? stored.repeatMode : "off",
-    source: isQueueSource(stored.source) ? stored.source : null,
-    position: typeof stored.position === "number" ? positionOrZero(stored.position) : 0,
-    seen: typeof stored.seen === "number" && Number.isFinite(stored.seen) ? stored.seen : 0,
+    ...parseStoredQueueMetadata(stored),
   };
 }

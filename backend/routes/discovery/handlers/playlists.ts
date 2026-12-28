@@ -12,12 +12,20 @@ import {
   getPlaylistShelf,
   saveBrowsePlaylist,
 } from "../../../services/discovery/browsePlaylists.ts";
+import { weeklyCards, musicNeighbor } from "../../../services/discovery/listenBrainz.ts";
+import { getExplorePage } from "../../../services/discovery/explore.ts";
 import { browseCoverFile } from "../../../services/discovery/browseCovers.ts";
+import {
+  getCatalogShelf,
+  getPlaylistDirectory,
+} from "../../../services/discovery/catalogPlaylists.ts";
 import { sendImageFile } from "../../shared/sendImageFile.ts";
 import { resolveEditorialTrackLinks } from "../../../services/discovery/editorialPlaylists.ts";
 import { logger, safeLogDiagnostic } from "../../../services/logger.ts";
 import { errorStatus } from "../../shared/errorStatus.ts";
 import { asAppError } from "../../../../lib/errors.ts";
+
+import { timeZone } from "../../shared/timeZone.ts";
 
 const sendPlaylistError = <E extends AppEnv>(c: Context<E>, error: unknown, fallback: string) => {
   const failure = asAppError(error);
@@ -42,28 +50,104 @@ const linksQuery = v.object({
   track: v.optional(v.string()),
 });
 
-const shelfQuery = v.object({ scope: v.optional(v.picklist(["featured", "all"])) });
+const shelfQuery = v.object({
+  scope: v.optional(v.picklist(["featured", "all"])),
+  catalog: v.optional(v.literal("aurral")),
+  category: v.optional(v.pipe(v.string(), v.maxLength(200))),
+});
 
 const playlistParams = v.object({ provider: browseProviderSchema, playlistId: v.string() });
 
 export default new Hono<AppEnv>()
+  .get("/playlists/listenbrainz", requireAuth, async (c) => {
+    c.header("Cache-Control", "no-store");
+    try {
+      return c.json({ playlists: await weeklyCards(c.var.user.id) }, 200);
+    } catch (error) {
+      logger.warn("discovery", "Failed to load ListenBrainz weekly mixes", {
+        reason: safeLogDiagnostic(error),
+      });
+      return c.json({ playlists: [] }, 200);
+    }
+  })
+  .get("/music-neighbor", requireAuth, async (c) => {
+    c.header("Cache-Control", "no-store");
+    try {
+      return c.json({ neighbor: await musicNeighbor(c.var.user.id) }, 200);
+    } catch (error) {
+      logger.warn("discovery", "Failed to load ListenBrainz music neighbor", {
+        reason: safeLogDiagnostic(error),
+      });
+      return c.json({ neighbor: null }, 200);
+    }
+  })
   .get("/playlists", requireAuth, validate("query", shelfQuery), async (c) => {
     try {
-      return c.json(await getPlaylistShelf(c.var.user, c.req.valid("query").scope), 200);
+      c.header("Cache-Control", "no-store");
+      const { scope, catalog, category } = c.req.valid("query");
+      return c.json(
+        catalog === "aurral"
+          ? await getCatalogShelf(c.var.user.id, scope, category)
+          : await getPlaylistShelf(c.var.user, scope),
+        200,
+      );
     } catch (error) {
       return sendPlaylistError(c, error, "Failed to load playlists");
     }
   })
-  .get("/playlists/made-for-you", requireAuth, async (c) => {
+  .get(
+    "/playlists/explore",
+    requireAuth,
+    validate(
+      "query",
+      v.object({
+        category: shelfQuery.entries.category,
+        section: v.optional(v.pipe(v.string(), v.maxLength(40))),
+        timeZone: v.optional(timeZone),
+      }),
+    ),
+    async (c) => {
+      try {
+        c.header("Cache-Control", "no-store");
+        const { category, section, timeZone: tz } = c.req.valid("query");
+        return c.json(await getExplorePage(c.var.user.id, category, section, tz), 200);
+      } catch (error) {
+        return sendPlaylistError(c, error, "Failed to load Explore");
+      }
+    },
+  )
+  .get("/playlists/directory", requireAuth, async (c) => {
     try {
       c.header("Cache-Control", "no-store");
-      return c.json(await getMadeForYou(c.var.user), 200);
+      return c.json(await getPlaylistDirectory(c.var.user.id), 200);
     } catch (error) {
-      return sendPlaylistError(c, error, "Failed to load your playlists");
+      return sendPlaylistError(c, error, "Failed to load genres");
     }
   })
-  .get("/playlists/community", requireAuth, async (c) =>
-    c.json({ playlists: await getCommunityPlaylists() }, 200),
+  .get(
+    "/playlists/made-for-you",
+    requireAuth,
+    validate("query", v.object({ timeZone: v.optional(timeZone) })),
+    async (c) => {
+      try {
+        c.header("Cache-Control", "no-store");
+        return c.json(await getMadeForYou(c.var.user, c.req.valid("query").timeZone), 200);
+      } catch (error) {
+        return sendPlaylistError(c, error, "Failed to load your playlists");
+      }
+    },
+  )
+  .get(
+    "/playlists/community",
+    requireAuth,
+    validate("query", v.object({ catalog: v.optional(v.literal("aurral")) })),
+    async (c) => {
+      c.header("Cache-Control", "no-store");
+      return c.json(
+        await getCommunityPlaylists(c.req.valid("query").catalog ? c.var.user.id : undefined),
+        200,
+      );
+    },
   )
   .get("/playlists/links", requireAuth, validate("query", linksQuery), async (c) => {
     const { artist, album, albumId, track } = c.req.valid("query");

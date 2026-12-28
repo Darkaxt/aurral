@@ -1,15 +1,13 @@
-import type { ComponentProps, ReactNode } from "react";
-import { ReleaseCoverImage } from "../../../components/ReleaseCoverImage";
-import AddActionButton from "../../../components/AddActionButton";
-import SearchLibraryCheck from "../../../components/SearchLibraryCheck";
+import { resolveAuthenticatedApiAssetUrl } from "../../../utils/api/core.ts";
+import { albumPath } from "../../../../../lib/albumPath.ts";
+import { AlbumCard } from "../../../components/AlbumCard";
 import Tooltip from "../../../components/Tooltip";
-import { OptionalLink } from "../../../components/RouteLink";
-import { Clock, Music } from "../../../components/icons";
-import { getAlbumAddAction } from "../../../utils/albumAddAction";
-import type { ArtistDetailsLibrary } from "../hooks/useArtistDetailsLibrary.ts";
-import { getReleaseYear, isNewReleaseGroup } from "../utils";
+import { type CatalogPlayback } from "../../../hooks/useCatalogPlayback";
+import { getReleaseGroupLink } from "../../../utils/searchNavigation";
+import type { ArtistDetailsLibrary } from "../hooks/useArtistDetailsLibrary";
+import { getReleaseGroupCoverUrl, getReleaseYear, isNewReleaseGroup } from "../utils";
+import { Headphones, Star } from "../../../components/icons";
 import type { ReleaseGroup, ReleaseMetricValue } from "../utils";
-import { ReleaseMetric } from "./ReleaseMetric";
 
 type AlbumStatus = ReturnType<ArtistDetailsLibrary["getAlbumStatus"]>;
 
@@ -21,17 +19,20 @@ function MetaMetric({
   separated: boolean;
 }) {
   if (!metric?.label) return null;
+  const Icon = metric.type === "rating" ? Star : Headphones;
   return (
     <Tooltip content={metric.title}>
       <span className="artist-release-meta__metric">
         {separated ? <span aria-hidden="true">·</span> : null}
-        <ReleaseMetric metric={metric} />
+        <Icon className="artist-release-metric-icon" aria-hidden="true" />
+        <span aria-hidden="true">{metric.label}</span>
+        <span className="sr-only">{metric.title}</span>
       </span>
     </Tooltip>
   );
 }
 
-export function ReleaseMeta({
+function ReleaseMeta({
   releaseGroup,
   credit = null,
   type,
@@ -66,128 +67,82 @@ export function ReleaseMeta({
   );
 }
 
-function ReleaseStatusLine({
-  status,
-  busy,
-  meta,
-  metric,
-}: {
-  status: AlbumStatus;
-  busy: boolean;
-  meta: ReactNode;
-  metric: ReleaseMetricValue | null;
-}) {
-  const statusMetric = <MetaMetric metric={metric} separated />;
-  if (busy) {
-    return (
-      <p className="artist-release-tile__meta is-busy">
-        <span className="artist-release-meta__text">Downloading</span>
-        {statusMetric}
-      </p>
-    );
-  }
-  if (status?.status === "available" && status.partial) {
-    const { trackCount = 0, trackFileCount = 0 } = status;
-    return (
-      <p className="artist-release-tile__meta">
-        <SearchLibraryCheck size="sm" className="library-check--partial" aria-hidden="true" />
-        <span className="artist-release-meta__text is-partial">
-          {trackCount > 0 ? `${trackFileCount} of ${trackCount} tracks` : "Incomplete"}
-        </span>
-        {statusMetric}
-      </p>
-    );
-  }
-  if (status?.status === "available") {
-    return (
-      <p className="artist-release-tile__meta">
-        <SearchLibraryCheck size="sm" />
-        {meta}
-      </p>
-    );
-  }
-  if (status?.status === "waiting") {
-    return (
-      <p className="artist-release-tile__meta">
-        <Clock className="is-scheduled" aria-hidden="true" />
-        <span className="artist-release-meta__text is-scheduled">{status.label}</span>
-        {statusMetric}
-      </p>
-    );
-  }
-  return <p className="artist-release-tile__meta">{meta}</p>;
+function releaseInfo(
+  releaseGroup: ReleaseGroup,
+  artist: { id?: string; name: string },
+  fallbackCoverUrl?: string | null,
+) {
+  const name = releaseGroup.title || "Untitled release";
+  const coverUrl = getReleaseGroupCoverUrl(releaseGroup);
+  const artistId = releaseGroup["artist-credit"]?.[0]?.artist?.id || artist.id;
+  const artistName = releaseGroup["artist-credit"]?.[0]?.name || artist.name;
+  const link = releaseGroup.libraryAlbumId
+    ? { to: albumPath(releaseGroup.libraryAlbumId) }
+    : getReleaseGroupLink(releaseGroup, {
+        artistMbid: artistId,
+        artistName,
+        coverUrl: coverUrl || fallbackCoverUrl || "",
+      });
+  return { name, artistId, artistName, coverUrl, link };
 }
 
 export function ArtistReleaseCard({
   releaseGroup,
-  coverUrl,
-  fallbackCoverUrl = null,
-  link,
-  credit = null,
+  artist,
+  fallbackCoverUrl,
+  credit,
   type,
   status,
   busy,
   onDownload,
-  metric = null,
-  headingLevel: Heading = "h3",
+  metric,
+  playbackFor,
+  row,
 }: {
   releaseGroup: ReleaseGroup;
-  coverUrl: string | null | undefined;
+  artist: { id?: string; name: string };
   fallbackCoverUrl?: string | null;
-  link: ComponentProps<typeof OptionalLink>["link"];
   credit?: string | null;
-  type: string | null | undefined;
+  type?: string | null;
   status: AlbumStatus;
   busy: boolean;
   onDownload: (() => void) | null;
   metric?: ReleaseMetricValue | null;
-  headingLevel?: "h2" | "h3";
+  playbackFor: CatalogPlayback;
+  row?: boolean;
 }) {
-  const title = releaseGroup.title || "Untitled release";
-  const canDownload =
-    onDownload && (!status || status.status === "monitored" || status.status === "unmonitored");
+  const { name, artistId, artistName, coverUrl, link } = releaseInfo(
+    releaseGroup,
+    artist,
+    fallbackCoverUrl,
+  );
+  const partial = status?.partial;
+  const detail =
+    partial && status.trackCount ? (
+      `${status.trackFileCount} of ${status.trackCount} tracks`
+    ) : (
+      <span className="artist-release-meta">
+        <ReleaseMeta releaseGroup={releaseGroup} credit={credit} type={type} metric={metric} />
+      </span>
+    );
   return (
-    <article className="artist-release-tile" data-artwork-scope>
-      <div className="artist-release-tile__cover" data-artwork>
-        <ReleaseCoverImage
-          src={coverUrl}
-          fallback={fallbackCoverUrl}
-          alt=""
-          loading="lazy"
-          decoding="async"
-          placeholder={
-            <span className="artist-release-tile__placeholder" aria-hidden="true">
-              <Music />
-            </span>
-          }
-        />
-        {canDownload || busy ? (
-          <AddActionButton
-            {...getAlbumAddAction({ releaseDate: releaseGroup["first-release-date"] })}
-            className={`artist-release-tile__get${busy ? " is-busy" : ""}`}
-            aria-label={`Download ${title}`}
-            onAdd={() => onDownload?.()}
-            isLoading={busy}
-            loadingLabel="Downloading"
-            disabled={busy}
-          />
-        ) : null}
-      </div>
-      <Heading className="artist-release-tile__title">
-        <OptionalLink link={link} className="card-link">
-          <Tooltip content={title}>
-            <span className="card-link__label">{title}</span>
-          </Tooltip>
-        </OptionalLink>
-      </Heading>
-      <ReleaseStatusLine
-        status={status}
-        busy={busy}
-        meta={
-          <ReleaseMeta releaseGroup={releaseGroup} credit={credit} type={type} metric={metric} />
-        }
-        metric={metric}
-      />
-    </article>
+    <AlbumCard
+      name={name}
+      artistName={artistName}
+      artistId={artistId}
+      mbid={releaseGroup.id}
+      libraryId={status?.libraryId || releaseGroup.libraryAlbumId}
+      releaseDate={releaseGroup["first-release-date"] || releaseGroup.releaseDate}
+      coverUrl={resolveAuthenticatedApiAssetUrl(status?.coverUrl) || coverUrl}
+      fallback={status?.coverUrl ? coverUrl : fallbackCoverUrl}
+      link={link}
+      row={row}
+      busy={busy}
+      partial={partial}
+      waiting={status?.status === "waiting"}
+      playbackFor={playbackFor}
+      onAdd={onDownload}
+      detail={detail}
+    />
   );
 }

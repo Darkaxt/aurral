@@ -6,6 +6,7 @@ import { sendFile } from "./fileResponses.ts";
 
 const AUDIO_CONTENT_TYPES = {
   aac: "audio/aac",
+  aif: "audio/x-aiff",
   aiff: "audio/x-aiff",
   flac: "audio/flac",
   m4a: "audio/mp4",
@@ -32,8 +33,9 @@ export async function sendAudioFile(
   res: ServerResponse,
   filePath: string,
   loudnessPath = filePath,
+  { includeLoudness = true }: { includeLoudness?: boolean } = {},
 ) {
-  if (req.method === "HEAD") {
+  if (includeLoudness && req.method === "HEAD") {
     const lufs = await fileLoudness(loudnessPath);
     if (lufs != null) res.setHeader("X-Aurral-Loudness", lufs.toFixed(1));
   }

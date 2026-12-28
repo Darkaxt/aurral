@@ -1,6 +1,5 @@
-import crypto from "crypto";
 import * as v from "valibot";
-import { db, dbHelpers } from "../../config/db-sqlite.ts";
+import { db, dbHelpers, getDatabaseDataVersion } from "../../config/db-sqlite.ts";
 import { decryptIntegrations, encryptIntegrations } from "../../config/encryption.ts";
 import { normalizePathMappings, syncPathMappings } from "../../services/pathMappings.ts";
 import {
@@ -8,26 +7,24 @@ import {
   validateDownloadFolderPath,
 } from "../../services/downloadFolderConfig.ts";
 import { normalizeDateTimeFormat } from "../../config/constants.ts";
-import type { defaultData } from "../../config/constants.ts";
 import { normalizeQualityProfile } from "../../services/qualityProfileModel.ts";
+import { flowPlaylistConfig } from "../../services/playlists/flowPlaylistConfig.ts";
 import type { SettingsRow } from "../rows.ts";
 import type { CacheOps } from "./cache.ts";
 import type { DiscoveryCacheOps } from "./discovery.ts";
 import type { ArtistOverrideOps } from "./overrides.ts";
 import type { AurralHistoryOps } from "./history.ts";
-import type { InboxOps } from "./inbox.ts";
 import {
   readIntegrationSettings,
   warnUnreadableIntegrationSettings,
   type StoredIntegrations,
 } from "./integrationSettings.ts";
+import { getJSONSetting, getSettingsEncryptionKey, setJSONSetting } from "./rawSettings.ts";
 import { lenient } from "./storedSchemas.ts";
 
 export type { StoredIntegrations } from "./integrationSettings.ts";
 
 export type SettingsPlaylistWorker = ReturnType<typeof normalizePlaylistWorkerSettings>;
-
-type SettingsInbox = typeof defaultData.settings.inbox;
 
 const flag = lenient(v.boolean());
 
@@ -45,16 +42,6 @@ export interface StoredPlaylistWorker {
   paused?: unknown;
 }
 
-const inboxSchema = v.looseObject({
-  releases: flag,
-  shows: flag,
-  news: flag,
-  recommendedNews: flag,
-  discoveries: flag,
-});
-
-type StoredInbox = v.InferOutput<typeof inboxSchema>;
-
 export type QualityProfile = ReturnType<typeof normalizeQualityProfile>;
 
 export interface AppSettings {
@@ -65,7 +52,6 @@ export interface AppSettings {
   downloadFolderPath: string | null;
   pathMappings: ReturnType<typeof normalizePathMappings>;
   playlistWorker: SettingsPlaylistWorker;
-  inbox: SettingsInbox;
   onboardingComplete: boolean;
 }
 
@@ -74,7 +60,6 @@ export interface SettingsUpdate {
   dateTimeFormat?: string | null;
   qualityProfile?: unknown;
   security?: StoredSecurity;
-  inbox?: StoredInbox;
   downloadFolderPath?: string | null;
   pathMappings?: unknown;
   flows?: unknown;
@@ -105,11 +90,21 @@ export type DbOps = SettingsOps &
   CacheOps &
   DiscoveryCacheOps &
   ArtistOverrideOps &
-  AurralHistoryOps &
-  InboxOps;
+  AurralHistoryOps;
 
-const getSettingStmt = db.prepare<[string], Pick<SettingsRow, "value">>(
-  "SELECT value FROM settings WHERE key = ?",
+const SETTINGS_KEYS = [
+  "_encryptionKey",
+  "integrations",
+  "dateTimeFormat",
+  "security",
+  "downloadFolderPath",
+  "pathMappings",
+  "playlistWorker",
+  "onboardingComplete",
+  "qualityProfile",
+] as const;
+const getSettingsBatchStmt = db.prepare<[], Pick<SettingsRow, "key" | "value">>(
+  `SELECT key, value FROM settings WHERE key IN (${SETTINGS_KEYS.map((key) => `'${key}'`).join(", ")})`,
 );
 const upsertSettingStmt = db.prepare<[string, string | null]>(
   "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
@@ -118,9 +113,6 @@ const deleteSettingStmt = db.prepare<[string]>("DELETE FROM settings WHERE key =
 const deleteSettingsByPrefixStmt = db.prepare<[string]>(
   "DELETE FROM settings WHERE key LIKE ? || '%'",
 );
-
-const readStoredSettingJson = <Schema extends v.GenericSchema>(schema: Schema, key: string) =>
-  dbHelpers.readJSON(schema, getSettingStmt.get(key)?.value, key);
 
 function normalizePlaylistWorkerSettings(raw: StoredPlaylistWorker | null | undefined) {
   const worker: StoredPlaylistWorker = raw && typeof raw === "object" ? raw : {};
@@ -143,53 +135,54 @@ function normalizePlaylistWorkerSettings(raw: StoredPlaylistWorker | null | unde
   };
 }
 
-function getOrCreateEncryptionKey() {
-  const row = getSettingStmt.get("_encryptionKey");
-  if (row?.value) {
-    return Buffer.from(row.value, "base64");
-  }
-  const key = crypto.randomBytes(32);
-  upsertSettingStmt.run("_encryptionKey", key.toString("base64"));
-  return key;
-}
-
 let settingsCache: AppSettings | null = null;
 let settingsCacheTime = 0;
+let settingsCacheDataVersion = -1;
 const SETTINGS_CACHE_TTL = 60000;
 
-export const dbOps = {
+function readWorkerDataVersion() {
+  return process.env.AURRAL_BACKGROUND_WORKER_GROUP
+    ? getDatabaseDataVersion()
+    : settingsCacheDataVersion;
+}
+
+export const settingsOps: SettingsOps = {
   invalidateSettingsCache() {
     settingsCache = null;
     settingsCacheTime = 0;
+    settingsCacheDataVersion = -1;
   },
 
   getJSONSetting(key, schema) {
-    return dbHelpers.readJSON(schema, getSettingStmt.get(key)?.value, key);
+    return getJSONSetting(key, schema);
   },
 
   setJSONSetting(key, value) {
-    upsertSettingStmt.run(key, dbHelpers.stringifyJSON(value));
+    setJSONSetting(key, value);
   },
 
   getUserDiscoverLayout(userId) {
-    return dbOps.getJSONSetting(`user:${parseInt(String(userId), 10)}:discoverLayout`, v.unknown());
+    return settingsOps.getJSONSetting(
+      `user:${parseInt(String(userId), 10)}:discoverLayout`,
+      v.unknown(),
+    );
   },
 
   setUserDiscoverLayout(userId, layout) {
-    dbOps.setJSONSetting(`user:${parseInt(String(userId), 10)}:discoverLayout`, layout);
+    settingsOps.setJSONSetting(`user:${parseInt(String(userId), 10)}:discoverLayout`, layout);
   },
 
   getUserTheme(userId) {
-    return dbOps.getJSONSetting(`user:${parseInt(String(userId), 10)}:theme`, v.unknown());
+    return settingsOps.getJSONSetting(`user:${parseInt(String(userId), 10)}:theme`, v.unknown());
   },
 
   setUserTheme(userId, theme) {
-    dbOps.setJSONSetting(`user:${parseInt(String(userId), 10)}:theme`, theme);
+    settingsOps.setJSONSetting(`user:${parseInt(String(userId), 10)}:theme`, theme);
   },
 
   getUserPlaylistOrder(userId) {
     return (
-      dbOps.getJSONSetting(
+      settingsOps.getJSONSetting(
         `user:${parseInt(String(userId), 10)}:playlistOrder`,
         v.array(v.string()),
       ) ?? []
@@ -197,7 +190,7 @@ export const dbOps = {
   },
 
   setUserPlaylistOrder(userId, ids) {
-    dbOps.setJSONSetting(`user:${parseInt(String(userId), 10)}:playlistOrder`, ids);
+    settingsOps.setJSONSetting(`user:${parseInt(String(userId), 10)}:playlistOrder`, ids);
   },
 
   deleteUserSettings(userId) {
@@ -206,36 +199,36 @@ export const dbOps = {
 
   getSettings() {
     const now = Date.now();
-    const cacheTtl = process.env.AURRAL_BACKGROUND_WORKER_GROUP ? 2000 : SETTINGS_CACHE_TTL;
-    if (settingsCache && now - settingsCacheTime < cacheTtl) {
+    const dataVersion = readWorkerDataVersion();
+    if (
+      settingsCache &&
+      now - settingsCacheTime < SETTINGS_CACHE_TTL &&
+      dataVersion === settingsCacheDataVersion
+    ) {
       return settingsCache;
     }
 
-    const encKey = getOrCreateEncryptionKey();
+    const stored = new Map(getSettingsBatchStmt.all().map((row) => [row.key, row.value]));
+    const rawKey = stored.get("_encryptionKey");
+    const encKey = rawKey ? Buffer.from(rawKey, "base64") : getSettingsEncryptionKey();
     const { integrations: decryptedIntegrations, unreadable } = readIntegrationSettings(
-      decryptIntegrations(dbHelpers.parseJSON(getSettingStmt.get("integrations")?.value), encKey),
+      decryptIntegrations(dbHelpers.parseJSON(stored.get("integrations")), encKey),
     );
     warnUnreadableIntegrationSettings(unreadable);
-    const dateTimeFormat = getSettingStmt.get("dateTimeFormat")?.value;
-    const security = dbHelpers.readJSON(
-      securitySchema,
-      getSettingStmt.get("security")?.value,
-      "security",
-    );
-    const downloadFolderPath = getSettingStmt.get("downloadFolderPath")?.value || null;
+    const dateTimeFormat = stored.get("dateTimeFormat");
+    const security = dbHelpers.readJSON(securitySchema, stored.get("security"), "security");
+    const downloadFolderPath = stored.get("downloadFolderPath") || null;
     syncDownloadFolderPath(downloadFolderPath);
     const pathMappings = normalizePathMappings(
-      dbHelpers.parseJSON(getSettingStmt.get("pathMappings")?.value) || [],
+      dbHelpers.parseJSON(stored.get("pathMappings")) || [],
     );
     syncPathMappings(pathMappings);
     const playlistWorker = normalizePlaylistWorkerSettings(
-      readStoredSettingJson(v.looseObject({}), "playlistWorker"),
+      dbHelpers.readJSON(v.looseObject({}), stored.get("playlistWorker"), "playlistWorker"),
     );
-    const inbox =
-      dbHelpers.readJSON(inboxSchema, getSettingStmt.get("inbox")?.value, "inbox") || {};
-    const onboardingComplete = getSettingStmt.get("onboardingComplete")?.value === "true";
+    const onboardingComplete = stored.get("onboardingComplete") === "true";
 
-    const storedQualityProfile = dbHelpers.parseJSON(getSettingStmt.get("qualityProfile")?.value);
+    const storedQualityProfile = dbHelpers.parseJSON(stored.get("qualityProfile"));
     const qualityProfile = normalizeQualityProfile(
       storedQualityProfile,
       decryptedIntegrations.slskd,
@@ -251,36 +244,56 @@ export const dbOps = {
       downloadFolderPath: downloadFolderPath || null,
       pathMappings,
       playlistWorker,
-      inbox: {
-        releases: inbox.releases !== false,
-        shows: inbox.shows !== false,
-        news: inbox.news !== false,
-        recommendedNews: inbox.recommendedNews === true,
-        discoveries: inbox.discoveries !== false,
-      },
       onboardingComplete: !!onboardingComplete,
     };
     settingsCache = result;
     settingsCacheTime = Date.now();
+    settingsCacheDataVersion = dataVersion;
     return result;
   },
 
   updateSettings(settings) {
     settingsCache = null;
+    const writeDownloadFolder = (rawPath: unknown) => {
+      const normalized = String(rawPath || "").trim();
+      if (!normalized) {
+        deleteSettingStmt.run("downloadFolderPath");
+        syncDownloadFolderPath(null);
+        return;
+      }
+      const validation = validateDownloadFolderPath(normalized, undefined, { create: true });
+      if (!validation.valid) throw new Error(validation.error);
+      upsertSettingStmt.run("downloadFolderPath", validation.path);
+      syncDownloadFolderPath(validation.path);
+    };
+    const writeStorageAndPlaylists = () => {
+      if (settings.downloadFolderPath !== undefined)
+        writeDownloadFolder(settings.downloadFolderPath);
+      if (settings.pathMappings !== undefined) {
+        const normalizedMappings = normalizePathMappings(settings.pathMappings);
+        upsertSettingStmt.run("pathMappings", dbHelpers.stringifyJSON(normalizedMappings));
+        syncPathMappings(normalizedMappings);
+      }
+      if (settings.flows !== undefined) flowPlaylistConfig.replaceFlows(settings.flows);
+      if (settings.staticPlaylists !== undefined) {
+        flowPlaylistConfig.replaceStaticPlaylists(settings.staticPlaylists);
+      }
+      if (settings.playlistWorker !== undefined) {
+        upsertSettingStmt.run(
+          "playlistWorker",
+          dbHelpers.stringifyJSON(normalizePlaylistWorkerSettings(settings.playlistWorker)),
+        );
+      }
+      if (settings.onboardingComplete !== undefined) {
+        upsertSettingStmt.run("onboardingComplete", settings.onboardingComplete ? "true" : "false");
+      }
+    };
     const updateFn = db.transaction(() => {
       if (settings.integrations) {
-        const encKey = getOrCreateEncryptionKey();
-        const existingSoulseek = dbHelpers.readJSON(
-          v.looseObject({ soulseek: v.optional(v.unknown()) }),
-          getSettingStmt.get("integrations")?.value,
-          "integrations",
-        )?.soulseek;
-        const nextIntegrations = { ...settings.integrations };
-        if (existingSoulseek && nextIntegrations.soulseek === undefined) {
-          nextIntegrations.soulseek = existingSoulseek;
-        }
-        const { integrations: savedIntegrations, unreadable } =
-          readIntegrationSettings(nextIntegrations);
+        const encKey = getSettingsEncryptionKey();
+        const { integrations: savedIntegrations, unreadable } = readIntegrationSettings(
+          settings.integrations,
+        );
         warnUnreadableIntegrationSettings(unreadable);
         upsertSettingStmt.run(
           "integrations",
@@ -301,59 +314,10 @@ export const dbOps = {
       if (settings.security !== undefined) {
         upsertSettingStmt.run("security", dbHelpers.stringifyJSON(settings.security));
       }
-      if (settings.inbox !== undefined) {
-        upsertSettingStmt.run(
-          "inbox",
-          dbHelpers.stringifyJSON({
-            releases: settings.inbox.releases !== false,
-            shows: settings.inbox.shows !== false,
-            news: settings.inbox.news !== false,
-            recommendedNews: settings.inbox.recommendedNews === true,
-            discoveries: settings.inbox.discoveries !== false,
-          }),
-        );
-      }
-      if (settings.downloadFolderPath !== undefined) {
-        const normalized = String(settings.downloadFolderPath || "").trim();
-        if (!normalized) {
-          deleteSettingStmt.run("downloadFolderPath");
-          syncDownloadFolderPath(null);
-        } else {
-          const validation = validateDownloadFolderPath(normalized, undefined, {
-            create: true,
-          });
-          if (!validation.valid) {
-            throw new Error(validation.error);
-          }
-          upsertSettingStmt.run("downloadFolderPath", validation.path);
-          syncDownloadFolderPath(validation.path);
-        }
-      }
-      if (settings.pathMappings !== undefined) {
-        const normalizedMappings = normalizePathMappings(settings.pathMappings);
-        upsertSettingStmt.run("pathMappings", dbHelpers.stringifyJSON(normalizedMappings));
-        syncPathMappings(normalizedMappings);
-      }
-      if (settings.flows !== undefined) {
-        upsertSettingStmt.run("flows", dbHelpers.stringifyJSON(settings.flows));
-      }
-      if (settings.staticPlaylists !== undefined) {
-        upsertSettingStmt.run("staticPlaylists", dbHelpers.stringifyJSON(settings.staticPlaylists));
-      }
-      if (settings.playlistWorker !== undefined) {
-        upsertSettingStmt.run(
-          "playlistWorker",
-          dbHelpers.stringifyJSON(normalizePlaylistWorkerSettings(settings.playlistWorker)),
-        );
-      }
-      if (settings.onboardingComplete !== undefined) {
-        upsertSettingStmt.run("onboardingComplete", settings.onboardingComplete ? "true" : "false");
-      }
+      writeStorageAndPlaylists();
     });
     updateFn();
   },
-} as DbOps;
+};
 
-export function getSettingsEncryptionKey() {
-  return getOrCreateEncryptionKey();
-}
+export { getSettingsEncryptionKey };

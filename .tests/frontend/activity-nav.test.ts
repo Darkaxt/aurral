@@ -1,10 +1,7 @@
 import { test } from "vite-plus/test";
 import assert from "node:assert/strict";
 
-import {
-  normalizeActivityView,
-  buildActivityPath,
-} from "../../frontend/src/navigation/activityNavConfig.ts";
+import { activitySearch, activityView } from "../../frontend/src/navigation/activityNavConfig.ts";
 import {
   buildActivityPage,
   getActivityStatus,
@@ -13,18 +10,19 @@ import {
   normalizeActivityStatus,
   matchesActivityView,
 } from "../../lib/activity.ts";
+import { getActivityPollIntervalMs } from "../../frontend/src/utils/requestScheduling.ts";
 import { activityRequest } from "./fixtures.ts";
 
-test("normalizeActivityView falls back to queue", () => {
-  assert.equal(normalizeActivityView(undefined), "queue");
-  assert.equal(normalizeActivityView("bogus"), "queue");
-  assert.equal(normalizeActivityView("review"), "queue");
-  assert.equal(normalizeActivityView("missing"), "missing");
-});
-
-test("buildActivityPath normalizes invalid views", () => {
-  assert.equal(buildActivityPath("history"), "/activity/history");
-  assert.equal(buildActivityPath("nope"), "/activity/queue");
+test("old Activity links open the corresponding page without dropping the underlying page filters", () => {
+  assert.equal(activityView("/activity", ""), "queue");
+  assert.equal(activityView("/activity/upgrades", ""), "upgrades");
+  assert.equal(activityView("/activity/history", ""), "history");
+  assert.equal(activityView("/activity/missing", "?tab=cutoff"), "upgrades");
+  assert.equal(activityView("/activity/queue", "?status=review"), "review");
+  assert.equal(
+    activitySearch(activitySearch("?page=3&tab=albums", "overview"), null),
+    "page=3&tab=albums",
+  );
 });
 
 test("blocked items with inQueue appear in the combined queue", () => {
@@ -43,6 +41,25 @@ test("processing items appear in queue not history", () => {
   assert.equal(matchesActivityView(active, "queue"), true);
   assert.equal(matchesActivityView(active, "review"), false);
   assert.equal(matchesActivityView(active, "history"), false);
+});
+
+test("Activity refreshes pending analysis even with the playlist socket connected", () => {
+  const overview = { isConnected: true, isListLikeView: true };
+  assert.equal(getActivityPollIntervalMs({ ...overview, hasPendingAnalysis: true }), 15_000);
+  assert.equal(getActivityPollIntervalMs({ ...overview, hasPendingAnalysis: false }), 60_000);
+});
+
+test("Activity polls a downloading track before its first percentage arrives", () => {
+  const interval = (status: string, progress: number | null) =>
+    getActivityPollIntervalMs({
+      isConnected: true,
+      isListLikeView: true,
+      items: [activityRequest({ status, progress })],
+    });
+  assert.equal(interval("processing", null), 5_000);
+  assert.equal(interval("processing", 0), 5_000);
+  assert.equal(interval("pending", 40), 60_000);
+  assert.equal(interval("completed", null), 60_000);
 });
 
 test("completed items appear in history", () => {

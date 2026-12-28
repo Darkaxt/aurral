@@ -1,9 +1,11 @@
 ---
-title: Docker setup
+title: Docker install and Compose setup
 description: Run Aurral in Docker and choose an image tag.
+sidebar:
+  label: Docker setup
 ---
 
-Aurral runs in Docker. It needs two mounts:
+Aurral runs in Docker (or as a standalone desktop app on macOS, Windows, and Linux with [Aurral Desktop](/using/desktop/)). In Docker, it needs two mounts:
 
 - `/config` for Aurral's database, settings, users, and jobs. Do not share it with another service.
 - `/data` for your music. Aurral keeps its Library folder here, at `/data/downloads/aurral` by default.
@@ -39,21 +41,17 @@ Open `http://localhost:3001`, create the admin account, and continue with [First
 
 ## Choose an image tag
 
-| Tag                   | Contents                                             | Use it when                                            |
-| --------------------- | ---------------------------------------------------- | ------------------------------------------------------ |
-| `latest`              | The newest stable release                            | You want a tested release.                             |
-| `2.10.0`, `2.10`, `2` | An exact version, or the newest release in that line | You pin versions or need to roll back.                 |
-| `nightly`             | The newest successfully published nightly build      | You want fixes and features early and can report bugs. |
-| `pr-<number>`         | The preview image for an open pull request           | A maintainer asked you to test a proposed change.      |
+| Tag                 | Contents                                             | Use it when                                            |
+| ------------------- | ---------------------------------------------------- | ------------------------------------------------------ |
+| `latest`            | The newest stable release                            | You want a tested release.                             |
+| `3.4.0`, `3.4`, `3` | An exact version, or the newest release in that line | You want to stay on a particular release or line.      |
+| `nightly`           | The newest published nightly build                   | You want fixes and features early and can report bugs. |
+| `pr-<number>`       | The preview image for an open pull request           | A maintainer asked you to test a proposed change.      |
 
-Every hour, Aurral checks aurral.org for a newer build in your channel. It sends only its version. When a newer build exists, an update icon appears in the top-right corner. Select it to read the changes and open the GitHub release or commit list.
-
-On nightly, the icon only offers images that finished publishing to GHCR, so changes still building or whose builds failed do not trigger it. If aurral.org cannot be reached, the icon stays hidden.
-
-On a nightly or preview image, the sidebar shows artwork for that channel. To hide it, turn off **Settings > Appearance > Environment art**.
+Aurral checks aurral.org once an hour for a newer build in your channel (sending only its version). When an update is ready, an icon appears in the top-right corner so you can see what changed.
 
 :::caution
-`nightly` is not a stable release. Back up `./config` before you switch to it.
+Nightly and preview builds can upgrade the database. [Back up your config](/admin/storage/#back-up-your-data) before switching. An older image may be unable to use the upgraded database.
 
 Nightly and preview images support `linux/amd64` only. On ARM, use `latest` or a version tag.
 :::
@@ -66,8 +64,8 @@ These docs match the latest stable release. Docs for nightly are at [nightly.doc
 
 The pull request conversation on GitHub gives the `pr-<number>` tag and the test steps.
 
-1. Back up `./config`.
+1. Stop Aurral and save a separate copy of the entire folder mounted at `/config`. [Back up your music](/admin/storage/#back-up-your-data) separately.
 2. Change the Aurral image to the preview tag.
 3. Run `docker compose pull aurral && docker compose up -d aurral`.
 4. Test the behavior that the pull request changes.
-5. Change the image back to the tag that you used before.
+5. To return to the previous version, stop the preview, set its config aside and restore the saved folder. Set the image to the matching version and run `docker compose up -d aurral`. Changes made in the preview will be absent from the restored database.

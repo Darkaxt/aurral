@@ -8,7 +8,7 @@ const NAMED = ["song", "artist", "album"] as const;
 const same = (left: string | null | undefined, right: string) =>
   left?.toLowerCase() === right.toLowerCase();
 
-export const playable = (song: WrappedSong) =>
+const playable = (song: WrappedSong) =>
   song.preview !== null || (song.libraryTrackId !== null && song.libraryAlbumId !== null);
 
 export function wrappedSongSource(song: WrappedSong) {
@@ -16,7 +16,9 @@ export function wrappedSongSource(song: WrappedSong) {
     song.preview === null
       ? buildAuthenticatedApiUrl(`/library/stream/${song.libraryAlbumId}/${song.libraryTrackId}`)
       : resolveApiPath(song.preview);
-  return new URL(path, window.location.href).href;
+  const url = new URL(path, window.location.href);
+  if (song.preview !== null) url.searchParams.set("download", "");
+  return url.href;
 }
 
 export function wrappedArtistSong(summary: WrappedRecap) {
@@ -32,7 +34,14 @@ export function wrappedAlbumSong(summary: WrappedRecap) {
   return (
     (album &&
       summary.topSongs.find(
-        (song) => playable(song) && same(song.album, album.name) && same(song.artist, album.artist),
+        (song) =>
+          playable(song) &&
+          ((typeof album.mbid === "string" &&
+            typeof song.albumMbid === "string" &&
+            same(song.albumMbid, album.mbid)) ||
+            (typeof album.libraryAlbumId === "number" &&
+              song.libraryAlbumId === album.libraryAlbumId) ||
+            (same(song.album, album.name) && same(song.artist, album.artist))),
       )) ??
     null
   );

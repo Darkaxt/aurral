@@ -19,10 +19,10 @@ import { allowedText, handleOf } from "./handles.ts";
 import { sha256Hex } from "./instances.ts";
 import type { PolarBillingInterval, PolarSubscriptionEvent } from "./polar.ts";
 
-export const CONNECT_AUTH_CODE_MS = 2 * 60 * 1000;
-export const CONNECT_CLIENT_TOKEN_MS = 30 * 24 * 60 * 60 * 1000;
+const CONNECT_AUTH_CODE_MS = 2 * 60 * 1000;
+const CONNECT_CLIENT_TOKEN_MS = 30 * 24 * 60 * 60 * 1000;
 
-export const CONNECT_CLIENTS = ["hosted", "desktop", "mobile"] as const;
+export const CONNECT_CLIENTS = ["hosted", "desktop", "mobile", "web"] as const;
 export type ConnectClientId = (typeof CONNECT_CLIENTS)[number];
 
 export type EntitlementStatus = "none" | "trial" | "active" | "past_due" | "canceled";
@@ -113,9 +113,9 @@ export type OwnedConnectServer = {
   lastSeenAt: number | null;
 };
 
-export const normalizeSlug = (input: string) => input.trim().toLowerCase();
+const normalizeSlug = (input: string) => input.trim().toLowerCase();
 
-export function checkSlug(slug: string): Exclude<SlugProblem, "taken"> | null {
+function checkSlug(slug: string): Exclude<SlugProblem, "taken"> | null {
   if (!CONNECT_SLUG_PATTERN.test(slug) || slug.startsWith("xn--")) return "invalid";
   if (RESERVED_SLUGS.has(slug) || OFFICIAL_SLUGS.some((name) => slug.includes(name))) {
     return "reserved";
@@ -124,7 +124,7 @@ export function checkSlug(slug: string): Exclude<SlugProblem, "taken"> | null {
   return null;
 }
 
-export const connectOriginFor = (slug: string, connectDomain: string) =>
+const connectOriginFor = (slug: string, connectDomain: string) =>
   `https://${slug}.${connectDomain}`;
 
 function parseLanHints(raw: string): string[] {
@@ -143,7 +143,7 @@ function normalizeStatus(status: string): EntitlementStatus {
   return "none";
 }
 
-export function isEntitlementActive(
+function isEntitlementActive(
   row: Pick<EntitlementRow, "status" | "current_period_end"> | null,
   now = Date.now(),
 ): boolean {
@@ -181,19 +181,67 @@ export async function getEntitlement(
   };
 }
 
+function baseSlugFromHandle(handle: string | null): string {
+  const cleaned = (handle ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .replace(/-{2,}/g, "-")
+    .slice(0, 26)
+    .replace(/-+$/, "");
+  return cleaned.length >= 3 ? cleaned : "home";
+}
+
+async function suggestConnectSlug(
+  db: D1Database,
+  claimant: SlugClaimant,
+  now: number,
+): Promise<string | null> {
+  const handle = await handleOf(db, claimant.ownerAccountId);
+  const base = baseSlugFromHandle(handle);
+  const candidates = [base, `${base}-2`, `${base}-3`, `${base}-4`, `${base}-5`];
+  const rows = (
+    await db
+      .prepare(
+        "SELECT slug, instance_id, released_at, released_by FROM connect_slugs WHERE slug IN (?, ?, ?, ?, ?)",
+      )
+      .bind(...candidates)
+      .all<SlugRow & { slug: string }>()
+  ).results;
+  const bySlug = new Map(rows.map((row) => [row.slug, row]));
+  for (const candidate of candidates) {
+    if (
+      checkSlug(candidate) === null &&
+      !isSlugHeld(bySlug.get(candidate) ?? null, claimant, now)
+    ) {
+      return candidate;
+    }
+  }
+  const suffix = toBase64Url(crypto.getRandomValues(new Uint8Array(4)))
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "")
+    .slice(0, 5);
+  const fallback = `${base.slice(0, 22).replace(/-+$/, "") || "home"}-${suffix || "home"}`;
+  return checkSlug(fallback) === null ? fallback : null;
+}
+
 export async function getConnectAccountSummary(
   db: D1Database,
   accountId: string,
+  instanceId?: string,
   now = Date.now(),
 ) {
-  const [entitlement, count] = await Promise.all([
+  const [entitlement, count, suggestedSlug] = await Promise.all([
     getEntitlement(db, accountId, now),
     db
       .prepare("SELECT COUNT(*) AS count FROM connect_servers WHERE owner_account_id = ?")
       .bind(accountId)
       .first<number>("count"),
+    instanceId
+      ? suggestConnectSlug(db, { instanceId, ownerAccountId: accountId }, now)
+      : Promise.resolve(null),
   ]);
-  return { entitlement, serverCount: count ?? 0 };
+  return { entitlement, serverCount: count ?? 0, suggestedSlug };
 }
 
 function normalizeBillingInterval(value: string | null | undefined): PolarBillingInterval | null {
@@ -365,6 +413,30 @@ async function accountExists(db: D1Database, id: string): Promise<boolean> {
   );
 }
 
+async function resolvePolarAccountId(
+  db: D1Database,
+  event: PolarSubscriptionEvent,
+): Promise<string | null> {
+  if (event.metadataAccountId) {
+    return (await accountExists(db, event.metadataAccountId)) ? event.metadataAccountId : null;
+  }
+  if (event.customerExternalId && (await accountExists(db, event.customerExternalId))) {
+    return event.customerExternalId;
+  }
+  const bySub = await db
+    .prepare("SELECT account_id FROM connect_entitlements WHERE polar_subscription_id = ?")
+    .bind(event.subscriptionId)
+    .first<string>("account_id");
+  if (bySub) return bySub;
+  if (!event.polarCustomerId) return null;
+  return (
+    (await db
+      .prepare("SELECT account_id FROM connect_entitlements WHERE polar_customer_id = ?")
+      .bind(event.polarCustomerId)
+      .first<string>("account_id")) ?? null
+  );
+}
+
 export async function applyPolarSubscriptionEvent(
   db: D1Database,
   event: PolarSubscriptionEvent,
@@ -389,25 +461,7 @@ export async function applyPolarSubscriptionEvent(
     return { applied: false as const, reason: "ignored_status" as const };
   }
 
-  let accountId: string | null = null;
-  if (event.metadataAccountId) {
-    accountId = (await accountExists(db, event.metadataAccountId)) ? event.metadataAccountId : null;
-  } else if (event.customerExternalId && (await accountExists(db, event.customerExternalId))) {
-    accountId = event.customerExternalId;
-  } else {
-    accountId =
-      (await db
-        .prepare("SELECT account_id FROM connect_entitlements WHERE polar_subscription_id = ?")
-        .bind(event.subscriptionId)
-        .first<string>("account_id")) ?? null;
-    if (!accountId && event.polarCustomerId) {
-      accountId =
-        (await db
-          .prepare("SELECT account_id FROM connect_entitlements WHERE polar_customer_id = ?")
-          .bind(event.polarCustomerId)
-          .first<string>("account_id")) ?? null;
-    }
-  }
+  const accountId = await resolvePolarAccountId(db, event);
   if (!accountId) {
     return { applied: false as const, reason: "unknown_account" as const };
   }
@@ -632,6 +686,46 @@ async function claimSlugForInstance(
   return { ok: true, slug };
 }
 
+async function upsertConnectServerRow(
+  db: D1Database,
+  params: { instanceId: string; ownerAccountId: string; name: string },
+  lanHintsJson: string,
+  maxServers: number,
+  now: number,
+): Promise<
+  | { ok: true; createdServer: boolean }
+  | { ok: false; error: "server_already_owned" | "server_limit_reached" }
+> {
+  const inserted = await db
+    .prepare(
+      `INSERT INTO connect_servers (instance_id, owner_account_id, name, lan_hints, online, last_seen_at, created_at, updated_at)
+       SELECT ?1, ?2, ?3, ?4, 0, NULL, ?5, ?5
+       WHERE NOT EXISTS (SELECT 1 FROM connect_servers WHERE instance_id = ?1)
+         AND (SELECT COUNT(*) FROM connect_servers WHERE owner_account_id = ?2) < ?6`,
+    )
+    .bind(params.instanceId, params.ownerAccountId, params.name, lanHintsJson, now, maxServers)
+    .run();
+  if (inserted.meta.changes > 0) return { ok: true, createdServer: true };
+
+  const updated = await db
+    .prepare(
+      "UPDATE connect_servers SET name = ?, lan_hints = ?, updated_at = ? WHERE instance_id = ? AND owner_account_id = ?",
+    )
+    .bind(params.name, lanHintsJson, now, params.instanceId, params.ownerAccountId)
+    .run();
+  if (updated.meta.changes > 0) return { ok: true, createdServer: false };
+
+  const owner = await db
+    .prepare("SELECT owner_account_id FROM connect_servers WHERE instance_id = ?")
+    .bind(params.instanceId)
+    .first<string>("owner_account_id");
+  return {
+    ok: false,
+    error:
+      owner && owner !== params.ownerAccountId ? "server_already_owned" : "server_limit_reached",
+  };
+}
+
 export async function registerConnectServer(
   db: D1Database,
   params: {
@@ -660,44 +754,15 @@ export async function registerConnectServer(
   if (!entitlement.active) return { ok: false as const, error: "subscription_required" as const };
 
   const lanHints = normalizeLanHints(params.lanHints ?? []);
-  const inserted = await db
-    .prepare(
-      `INSERT INTO connect_servers (instance_id, owner_account_id, name, lan_hints, online, last_seen_at, created_at, updated_at)
-       SELECT ?1, ?2, ?3, ?4, 0, NULL, ?5, ?5
-       WHERE NOT EXISTS (SELECT 1 FROM connect_servers WHERE instance_id = ?1)
-         AND (SELECT COUNT(*) FROM connect_servers WHERE owner_account_id = ?2) < ?6`,
-    )
-    .bind(
-      params.instanceId,
-      params.ownerAccountId,
-      params.name,
-      JSON.stringify(lanHints),
-      now,
-      entitlement.maxServers,
-    )
-    .run();
-  const createdServer = inserted.meta.changes > 0;
-  if (!createdServer) {
-    const updated = await db
-      .prepare(
-        "UPDATE connect_servers SET name = ?, lan_hints = ?, updated_at = ? WHERE instance_id = ? AND owner_account_id = ?",
-      )
-      .bind(params.name, JSON.stringify(lanHints), now, params.instanceId, params.ownerAccountId)
-      .run();
-    if (!updated.meta.changes) {
-      const owner = await db
-        .prepare("SELECT owner_account_id FROM connect_servers WHERE instance_id = ?")
-        .bind(params.instanceId)
-        .first<string>("owner_account_id");
-      return {
-        ok: false as const,
-        error:
-          owner && owner !== params.ownerAccountId
-            ? ("server_already_owned" as const)
-            : ("server_limit_reached" as const),
-      };
-    }
-  }
+  const upserted = await upsertConnectServerRow(
+    db,
+    params,
+    JSON.stringify(lanHints),
+    entitlement.maxServers,
+    now,
+  );
+  if (!upserted.ok) return upserted;
+  const { createdServer } = upserted;
 
   const claimed = await claimSlugForInstance(db, params, slug, now);
   if (!claimed.ok) {
@@ -906,15 +971,29 @@ export async function updateRelayStatus(
   );
 }
 
-export function isAllowedRedirectUri(
-  clientId: ConnectClientId,
-  redirectUri: string,
-  appOrigin: string,
-): boolean {
-  const normalizedApp = appOrigin.replace(/\/+$/, "");
-  if (clientId === "hosted") return redirectUri === `${normalizedApp}/connect/callback`;
-  if (clientId === "mobile") return redirectUri === "aurral://connect/callback";
-  if (redirectUri === "aurral://connect/callback") return true;
+export function isAllowedPopupOrigin(raw: string): string | null {
+  if (!raw || raw.length > 256) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    !url.hostname ||
+    url.username ||
+    url.password ||
+    url.pathname !== "/" ||
+    url.search ||
+    url.hash
+  ) {
+    return null;
+  }
+  return url.origin;
+}
+
+function isLoopbackCallbackUrl(redirectUri: string): boolean {
   let url: URL;
   try {
     url = new URL(redirectUri);
@@ -934,6 +1013,21 @@ export function isAllowedRedirectUri(
     !url.username &&
     !url.password
   );
+}
+
+export function isAllowedRedirectUri(
+  clientId: ConnectClientId,
+  redirectUri: string,
+  appOrigin: string,
+): boolean {
+  const normalizedApp = appOrigin.replace(/\/+$/, "");
+  if (redirectUri.startsWith("popup:") && (clientId === "web" || clientId === "hosted")) {
+    return isAllowedPopupOrigin(redirectUri.slice(6)) !== null;
+  }
+  if (clientId === "hosted") return redirectUri === `${normalizedApp}/connect/callback`;
+  if (clientId === "web") return false;
+  if (clientId === "mobile") return redirectUri === "aurral://connect/callback";
+  return redirectUri === "aurral://connect/callback" || isLoopbackCallbackUrl(redirectUri);
 }
 
 const randomToken = () => toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
@@ -970,6 +1064,29 @@ export async function createConnectAuthCode(
   return { code, expiresAt };
 }
 
+export async function createConnectClientToken(
+  db: D1Database,
+  params: {
+    accountId: string;
+    clientId: ConnectClientId;
+    now?: number;
+  },
+) {
+  const now = params.now ?? Date.now();
+  const token = randomToken();
+  const tokenHash = await sha256Hex(token);
+  const expiresAt = now + CONNECT_CLIENT_TOKEN_MS;
+  await db.batch([
+    db.prepare("DELETE FROM connect_client_tokens WHERE expires_at <= ?").bind(now),
+    db
+      .prepare(
+        "INSERT INTO connect_client_tokens (token_hash, account_id, client_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .bind(tokenHash, params.accountId, params.clientId, now, expiresAt),
+  ]);
+  return { token, expiresAt, accountId: params.accountId };
+}
+
 export async function exchangeConnectAuthCode(
   db: D1Database,
   params: {
@@ -988,7 +1105,7 @@ export async function exchangeConnectAuthCode(
     .bind(codeHash)
     .first<{
       account_id: string;
-      client_id: string;
+      client_id: ConnectClientId;
       redirect_uri: string;
       code_challenge: string;
       expires_at: number;
@@ -1005,18 +1122,25 @@ export async function exchangeConnectAuthCode(
     .run();
   if (!consumed.meta.changes) return null;
 
-  const token = randomToken();
-  const tokenHash = await sha256Hex(token);
-  const expiresAt = now + CONNECT_CLIENT_TOKEN_MS;
-  await db.batch([
-    db.prepare("DELETE FROM connect_client_tokens WHERE expires_at <= ?").bind(now),
-    db
-      .prepare(
-        "INSERT INTO connect_client_tokens (token_hash, account_id, client_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
-      )
-      .bind(tokenHash, row.account_id, row.client_id, now, expiresAt),
-  ]);
-  return { token, expiresAt, accountId: row.account_id };
+  return createConnectClientToken(db, {
+    accountId: row.account_id,
+    clientId: row.client_id,
+    now,
+  });
+}
+
+export async function resolveConnectClientSession(
+  db: D1Database,
+  token: string,
+  now = Date.now(),
+): Promise<{ accountId: string; createdAt: number } | null> {
+  const row = await db
+    .prepare(
+      "SELECT account_id, created_at FROM connect_client_tokens WHERE token_hash = ? AND expires_at > ?",
+    )
+    .bind(await sha256Hex(token), now)
+    .first<{ account_id: string; created_at: number }>();
+  return row ? { accountId: row.account_id, createdAt: row.created_at } : null;
 }
 
 export async function resolveConnectClientAccount(
@@ -1024,11 +1148,7 @@ export async function resolveConnectClientAccount(
   token: string,
   now = Date.now(),
 ): Promise<string | null> {
-  const row = await db
-    .prepare("SELECT account_id FROM connect_client_tokens WHERE token_hash = ? AND expires_at > ?")
-    .bind(await sha256Hex(token), now)
-    .first<string>("account_id");
-  return row ?? null;
+  return (await resolveConnectClientSession(db, token, now))?.accountId ?? null;
 }
 
 export async function revokeConnectClientToken(db: D1Database, token: string) {
@@ -1064,9 +1184,10 @@ export async function discoverConnectServers(
   params: { accountId: string; connectDomain: string; now?: number },
 ) {
   const now = params.now ?? Date.now();
-  const [handle, entitlement, rows] = await Promise.all([
+  const [handle, entitlement, hasLink, rows] = await Promise.all([
     handleOf(db, params.accountId),
     getEntitlement(db, params.accountId, now),
+    db.prepare("SELECT 1 FROM links WHERE account_id = ? LIMIT 1").bind(params.accountId).first(),
     db
       .prepare(
         `SELECT s.instance_id, s.owner_account_id, s.name, s.lan_hints, s.online, s.last_seen_at,
@@ -1131,6 +1252,7 @@ export async function discoverConnectServers(
   return {
     account: { id: params.accountId, handle },
     entitlement,
+    hasLinkedServers: Boolean(hasLink),
     servers,
   };
 }
@@ -1143,6 +1265,7 @@ export async function issueConnectAssertion(
     signingKey: string | undefined;
     hubOrigin: string;
     connectDomain: string;
+    authTimeMs?: number;
     now?: number;
   },
 ) {
@@ -1188,6 +1311,10 @@ export async function issueConnectAssertion(
 
   const iat = Math.floor(now / 1000);
   const exp = Math.floor((now + CONNECT_ASSERTION_TTL_MS) / 1000);
+  const authTime =
+    params.authTimeMs !== undefined && Number.isFinite(params.authTimeMs) && params.authTimeMs > 0
+      ? Math.floor(params.authTimeMs / 1000)
+      : undefined;
   const token = await signConnectToken(params.signingKey, {
     typ: "aurral-connect-auth" as const,
     iss: params.hubOrigin,
@@ -1197,6 +1324,7 @@ export async function issueConnectAssertion(
     jti: crypto.randomUUID(),
     iat,
     exp,
+    ...(authTime !== undefined && { auth_time: authTime }),
   });
   return {
     ok: true as const,

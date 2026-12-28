@@ -8,6 +8,12 @@ import {
   buildLibraryArtworkUrl,
   getLibraryArtworkVersions,
 } from "../../../services/libraryArtwork.ts";
+import {
+  buildCustomArtworkUrl,
+  getCustomArtworkMap,
+} from "../../../services/customArtworkService.ts";
+import { buildQueueTrack, getArtistAppearsOnTracks } from "../../../services/queueTracks.ts";
+import { musicbrainzArtistNameCache } from "../../../services/apiClients/musicbrainz.ts";
 import { getReleaseFeed, getReleaseRail } from "../../../services/discovery/releaseFeed.ts";
 import {
   getLibraryReadModelForAlbumReferences,
@@ -44,31 +50,32 @@ const libraryAlbumLookup = (albums: ReadAlbum[], reference: string) => {
   );
 };
 
-const libraryAlbumResult = (album: ReadAlbum, ownedTrackMbids: string[] = []) => ({
-  inLibrary: true,
-  fromLibraryIndex: true,
-  libraryAlbumId: String(album.id),
-  libraryArtistId: String(album.artistId),
-  status:
-    album.trackListComplete === false ||
-    Number(album.statistics?.trackCount || 0) > Number(album.statistics?.trackFileCount || 0)
-      ? "partial"
-      : album.available
-        ? "available"
-        : "partial",
-  monitored: album.monitored,
-  managed: Boolean(album.managed),
-  trackListComplete: album.trackListComplete !== false,
-  ...(album.trackListComplete !== false && {
-    percentOfTracks: Number(album.statistics?.percentOfTracks || 0),
-  }),
-  sizeOnDisk: Number(album.statistics?.sizeOnDisk || 0),
-  trackCount: Number(album.statistics?.trackCount || 0),
-  trackFileCount: Number(album.statistics?.trackFileCount || 0),
-  ownedTrackMbids,
-  albumName: String(album.albumName || album.title || "").trim(),
-  releaseDate: String(album.releaseDate || "").trim(),
-});
+const libraryAlbumStatus = (album: ReadAlbum) => {
+  const { trackCount, trackFileCount } = album.statistics;
+  if (album.trackListComplete === false || trackCount > trackFileCount) return "partial";
+  return album.available ? "available" : "partial";
+};
+
+const libraryAlbumResult = (album: ReadAlbum, ownedTrackMbids: string[] = []) => {
+  const { trackCount, trackFileCount, sizeOnDisk, percentOfTracks } = album.statistics;
+  return {
+    inLibrary: true,
+    fromLibraryIndex: true,
+    libraryAlbumId: String(album.id),
+    libraryArtistId: String(album.artistId),
+    status: libraryAlbumStatus(album),
+    monitored: album.monitored,
+    managed: Boolean(album.managed),
+    trackListComplete: album.trackListComplete !== false,
+    ...(album.trackListComplete !== false && { percentOfTracks }),
+    sizeOnDisk,
+    trackCount,
+    trackFileCount,
+    ownedTrackMbids,
+    albumName: String(album.albumName || album.title || "").trim(),
+    releaseDate: String(album.releaseDate || "").trim(),
+  };
+};
 
 const toLibraryArtist = (
   artist: ReturnType<typeof getLibraryArtistProjection>[number] | ReadArtist,
@@ -92,20 +99,101 @@ const ownedLibraryAlbums = (albums: ReadAlbum[]) => {
     "album",
     owned.map((album) => album.id),
   );
-  return owned.map((album) => ({
-    libraryId: String(album.id),
-    releaseGroupMbid: album.releaseGroupMbid,
-    title: album.title,
-    releaseDate: album.releaseDate,
-    partial:
-      album.trackListComplete === false ||
-      album.statistics.trackCount > album.statistics.trackFileCount,
-    coverUrl: buildLibraryArtworkUrl("album", album.id, versions.get(String(album.id))),
-  }));
+  const customArtwork = getCustomArtworkMap(
+    "album",
+    owned.map((album) => album.id),
+  );
+  return owned.map((album) => {
+    const custom = customArtwork.get(String(album.id));
+    return {
+      libraryId: String(album.id),
+      releaseGroupMbid: album.releaseGroupMbid,
+      title: album.title,
+      releaseDate: album.releaseDate,
+      partial:
+        album.trackListComplete === false ||
+        album.statistics.trackCount > album.statistics.trackFileCount,
+      coverUrl: custom
+        ? buildCustomArtworkUrl("album", album.id, custom)
+        : buildLibraryArtworkUrl("album", album.id, versions.get(String(album.id))),
+    };
+  });
 };
 
-export function getArtistLibraryLookup(mbid: string) {
-  const { artists, albums } = getLibraryReadModelForArtists({
+const ownedLibraryTracks = (
+  mbid: string,
+  albums: ReadAlbum[],
+  tracks: ReadTrack[],
+  ownedAlbums: ReturnType<typeof ownedLibraryAlbums>,
+) => {
+  const albumsById = new Map(albums.map((album) => [album.id, album]));
+  const albumCoverById = new Map(ownedAlbums.map((album) => [album.libraryId, album.coverUrl]));
+  const candidates = tracks
+    .flatMap((track) => {
+      if (!track.available) return [];
+      const album = albumsById.get(track.albumId);
+      if (!album) return [];
+      return [{ track, album, directlyOwned: album.artistMbid === mbid }];
+    })
+    .sort((left, right) => Number(right.directlyOwned) - Number(left.directlyOwned));
+  const customTrackArtwork = getCustomArtworkMap(
+    "track",
+    candidates.map(({ track }) => track.id),
+  );
+  return candidates.map(({ track, album }) => {
+    const custom = customTrackArtwork.get(String(track.id));
+    return buildQueueTrack({
+      id: track.id,
+      title: track.title,
+      artistName: track.artistName,
+      trackArtistMbid: track.artistMbid ?? null,
+      trackArtistMbids: track.artistMbids ?? null,
+      trackLibraryArtistId: track.libraryArtistId ?? null,
+      mbid: track.mbid,
+      albumId: album.id,
+      albumTitle: album.title,
+      albumMbid: album.mbid,
+      albumReleaseGroupMbid: album.releaseGroupMbid,
+      artistId: album.artistId,
+      artistMbid: album.artistMbid,
+      ownerArtistName: album.artistName,
+      streamFormat: track.streamFormat,
+      quality: track.quality,
+      durationMs: track.durationMs,
+      trackArtworkUrl: custom ? buildCustomArtworkUrl("track", track.id, custom) : null,
+      albumCoverUrl: albumCoverById.get(String(album.id)) ?? null,
+    });
+  });
+};
+
+function mergeOwnedAndAppearsOnTracks(
+  directAndShared: ReturnType<typeof ownedLibraryTracks>,
+  appearsOn: ReturnType<typeof getArtistAppearsOnTracks>,
+) {
+  const seen = new Set(
+    directAndShared.map((track) => `${track.libraryAlbumId}:${track.libraryTrackId}`),
+  );
+  return [
+    ...directAndShared,
+    ...appearsOn
+      .filter((track) => !seen.has(`${track.libraryAlbumId}:${track.libraryTrackId}`))
+      .map(({ albumArtist: _albumArtist, ...queueTrack }) => queueTrack),
+  ];
+}
+
+function resolveLookupArtistName(
+  artist: ReadArtist | undefined,
+  mbid: string,
+  artistName: string | null | undefined,
+) {
+  return artist?.name ?? (artistName?.trim() || musicbrainzArtistNameCache.get(mbid) || null);
+}
+
+export function getArtistLibraryLookup(
+  mbid: string,
+  { artistName = null }: { artistName?: string | null } = {},
+) {
+  const { artists, albums, tracks } = getLibraryReadModelForArtists({
     source: "all",
     availableOnly: false,
     mbids: [mbid],
@@ -114,29 +202,37 @@ export function getArtistLibraryLookup(mbid: string) {
   const artist = artists.find((candidate) => candidate.mbid === mbid);
   const libraryArtistId = artist ? String(artist.id) : null;
   const ownedAlbums = ownedLibraryAlbums(albums);
+  const directAndSharedTracks = ownedLibraryTracks(mbid, albums, tracks, ownedAlbums);
+  const appearsOnTracks = getArtistAppearsOnTracks({
+    artistId: artist?.id ?? null,
+    mbid,
+    name: resolveLookupArtistName(artist, mbid, artistName),
+    excludeAlbumIds: new Set(albums.map((album) => album.id)),
+  });
+  const ownedTracks = mergeOwnedAndAppearsOnTracks(directAndSharedTracks, appearsOnTracks);
   const found =
     getLibraryArtistProjection({ reference: mbid }).find(
       (candidate) => candidate.mbid === mbid && candidate.managed,
     ) ?? artist;
+  const shared = {
+    fromLibraryIndex: true,
+    libraryArtistId,
+    ownedAlbums,
+    ownedTracks,
+    appearsOnTracks,
+  };
   if (found) {
     return {
       exists: true,
       artist: toLibraryArtist(found, found.id),
       albums: albums.map((album) => toLibraryAlbum(album, album.id)),
-      fromLibraryIndex: true,
-      libraryArtistId,
-      ownedAlbums,
+      ...shared,
     };
   }
-  return {
-    exists: false,
-    artist: null,
-    albums: [],
-    fromLibraryIndex: true,
-    libraryArtistId,
-    ownedAlbums,
-  };
+  return { exists: false, artist: null, albums: [], ...shared };
 }
+
+const lookupQuery = v.object({ artistName: v.optional(v.string()) });
 
 const mbidsInput = v.object({ mbids: v.optional(v.array(v.nullable(v.string()))) });
 
@@ -146,11 +242,12 @@ const uniqueMbids = (mbids: (string | null)[]) => [
 
 export default new Hono<AppEnv>()
   .basePath("/library")
-  .get("/lookup/:mbid", async (c) => {
+  .get("/lookup/:mbid", validate("query", lookupQuery), async (c) => {
     try {
       const mbid = c.req.param("mbid");
       if (!UUID_REGEX.test(mbid)) return c.json({ error: "Invalid MBID format" }, 400);
-      return c.json(getArtistLibraryLookup(mbid), 200);
+      const { artistName } = c.req.valid("query");
+      return c.json(getArtistLibraryLookup(mbid, { artistName }), 200);
     } catch (error) {
       return c.json({ error: "Failed to lookup artist", message: asAppError(error)?.message }, 500);
     }

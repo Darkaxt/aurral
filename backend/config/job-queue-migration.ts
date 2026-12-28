@@ -14,6 +14,7 @@ export const JOB_TABLES_SQL = `
     state TEXT NOT NULL CHECK (state IN ('pending', 'running', 'done', 'failed', 'cancelled')),
     run_at INTEGER NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
+    claim_generation INTEGER NOT NULL DEFAULT 0,
     max_attempts INTEGER NOT NULL,
     worker_id TEXT,
     lease_until INTEGER,
@@ -26,6 +27,8 @@ export const JOB_TABLES_SQL = `
   CREATE INDEX IF NOT EXISTS jobs_ready ON jobs (queue, priority DESC, run_at, id)
     WHERE state = 'pending';
   CREATE INDEX IF NOT EXISTS jobs_leases ON jobs (lease_until) WHERE state = 'running';
+  CREATE INDEX IF NOT EXISTS jobs_active_by_queue ON jobs (queue, id)
+    WHERE state IN ('pending', 'running');
   CREATE INDEX IF NOT EXISTS jobs_finished ON jobs (finished_at)
     WHERE state IN ('done', 'failed', 'cancelled');
   CREATE UNIQUE INDEX IF NOT EXISTS jobs_dedupe ON jobs (queue, dedupe_key)
@@ -152,7 +155,10 @@ const renameKind = (kind: string) =>
 const renameLabel = (label: string) =>
   label.startsWith("shared-playlist") ? `static-${label.slice(7)}` : label;
 
-function mapLegacyJob(queue: string, payloadText: string) {
+function parseJsonRecord(payloadText: string): {
+  payload: unknown;
+  record: Record<string, unknown> | null;
+} {
   let payload: unknown = null;
   try {
     payload = JSON.parse(payloadText);
@@ -161,15 +167,25 @@ function mapLegacyJob(queue: string, payloadText: string) {
     typeof payload === "object" && payload !== null && !Array.isArray(payload)
       ? { ...payload }
       : null;
-  const legacyKind: unknown = record ? Reflect.get(record, "kind") : null;
-  const kind = typeof legacyKind === "string" ? renameKind(legacyKind) : null;
+  return { payload, record };
+}
+
+function resolveRenamedQueue(queue: string, legacyKind: string | null) {
+  if (queue === "system-task" && legacyKind && MOVED_SYSTEM_KINDS[legacyKind]) {
+    return MOVED_SYSTEM_KINDS[legacyKind];
+  }
+  return RENAMED_QUEUES[queue] ?? queue;
+}
+
+function mapLegacyJob(queue: string, payloadText: string) {
+  const { payload, record } = parseJsonRecord(payloadText);
+  const rawKind: unknown = record ? Reflect.get(record, "kind") : null;
+  const legacyKind = typeof rawKind === "string" ? rawKind : null;
+  const kind = legacyKind ? renameKind(legacyKind) : null;
   const label: unknown = record ? Reflect.get(record, "label") : null;
   if (record && kind) Reflect.set(record, "kind", kind);
   if (record && typeof label === "string") Reflect.set(record, "label", renameLabel(label));
-  const renamedQueue =
-    queue === "system-task" && typeof legacyKind === "string" && MOVED_SYSTEM_KINDS[legacyKind]
-      ? MOVED_SYSTEM_KINDS[legacyKind]
-      : (RENAMED_QUEUES[queue] ?? queue);
+  const renamedQueue = resolveRenamedQueue(queue, legacyKind);
   return {
     queue: renamedQueue,
     kind: kind ?? renamedQueue,

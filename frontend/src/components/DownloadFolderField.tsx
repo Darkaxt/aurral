@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { parseResponse } from "hono/client";
 import { filesystemClient } from "../utils/api/clients/filesystem.ts";
+import { desktop, onThisComputer } from "../utils/desktop.ts";
 import DownloadFolderPickerModal from "./DownloadFolderPickerModal";
 
 import { Folder } from "./icons";
@@ -36,10 +37,11 @@ export default function DownloadFolderField({
     onChangeRef.current = onChange;
   }, [onChange]);
 
-  useEffect(() => {
-    const nextValue = String(value || "").trim();
-    setDraft(nextValue);
-  }, [value]);
+  const [prevValue, setPrevValue] = useState(value);
+  if (prevValue !== value) {
+    setPrevValue(value);
+    setDraft(String(value || "").trim());
+  }
 
   useEffect(() => {
     if (!suggestFolder || prefilled || String(value || "").trim() || disabled) return;
@@ -64,11 +66,18 @@ export default function DownloadFolderField({
     };
   }, [autoApplySuggestion, disabled, prefilled, suggestFolder, value]);
 
-  const commitDraft = (nextValue: string) => {
+  const commitDraft = (nextValue?: string) => {
     const trimmed = String(nextValue ?? draft).trim();
     setDraft(trimmed);
     if (trimmed === String(value || "").trim()) return;
     onChange?.(trimmed);
+  };
+
+  const browse = () => {
+    if (!desktop || !onThisComputer) return setShowPicker(true);
+    void desktop.invoke("folder:choose").then((path) => {
+      if (path) commitDraft(path);
+    });
   };
 
   return (
@@ -96,7 +105,7 @@ export default function DownloadFolderField({
             <button
               type="button"
               className="download-folder-field__folder-btn"
-              onClick={() => setShowPicker(true)}
+              onClick={browse}
               disabled={disabled}
               aria-label="Browse folders"
             >

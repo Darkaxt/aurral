@@ -1,13 +1,32 @@
-import {
-  DOWNLOAD_CLIENTS,
-  lookupLabel,
-  type ActivityRequest,
-  type AlbumActivityRequest,
-} from "../../../../lib/activity.ts";
-import { formatDate, formatTime } from "../../utils/dateTime.ts";
+import { DOWNLOAD_CLIENTS, lookupLabel, type ActivityRequest } from "../../../../lib/activity.ts";
+import { formatTime } from "../../utils/dateTime.ts";
 
 export const downloadClientLabel = (request: ActivityRequest) =>
   request.sourceSummary || lookupLabel(DOWNLOAD_CLIENTS, request.source) || null;
+
+const collectionCause = ({ name, kind, syncedFrom }: NonNullable<ActivityRequest["cause"]>) => {
+  if (!name) return null;
+  if (kind === "flow") return `${name} · Flow refresh`;
+  return syncedFrom ? `${name} · Synced from ${syncedFrom}` : `For ${name}`;
+};
+
+const describeCauseKind = (
+  cause: NonNullable<ActivityRequest["cause"]>,
+  trackName: string | null | undefined,
+  albumName: string | null | undefined,
+  requestedBy: ActivityRequest["requestedBy"] | undefined,
+) => {
+  if (cause.kind === "flow" || cause.kind === "playlist") return collectionCause(cause);
+  if (cause.kind === "missing") {
+    return trackName && albumName ? `Missing from ${albumName}` : "Missing tracks";
+  }
+  if (cause.kind === "monitoring") return "Followed artist";
+  if (cause.kind === "request") {
+    return requestedBy?.username ? `Requested by ${requestedBy.username}` : "Requested";
+  }
+  if (cause.kind === "share") return "From a share link";
+  return null;
+};
 
 export const describeRequestCause = ({
   cause,
@@ -18,27 +37,11 @@ export const describeRequestCause = ({
 }: Partial<
   Pick<ActivityRequest, "cause" | "upgrade" | "trackName" | "albumName" | "requestedBy">
 >) => {
-  if (upgrade || cause?.kind === "upgrade")
+  if (upgrade || cause?.kind === "upgrade") {
     return upgrade?.fromQuality ? `Upgrade from ${upgrade.fromQuality}` : "Quality upgrade";
-  switch (cause?.kind) {
-    case "flow":
-    case "playlist":
-      return cause.name ? `For ${cause.name}` : null;
-    case "missing":
-      return trackName && albumName ? `Missing from ${albumName}` : "Missing tracks";
-    case "monitoring":
-      return "Artist monitoring";
-    case "request":
-      return requestedBy?.username ? `Requested by ${requestedBy.username}` : "Requested";
-    case "share":
-      return "From a share link";
-    default:
-      return null;
   }
+  return cause ? describeCauseKind(cause, trackName, albumName, requestedBy) : null;
 };
-
-export const isAlbumActivityRequest = (request: ActivityRequest): request is AlbumActivityRequest =>
-  request.kind === "album_download" && Boolean(request.children && request.albumGrab);
 
 export const formatTimelineTime = (value: string | number | null | undefined) => {
   if (value == null) return "";
@@ -50,72 +53,36 @@ export const formatTimelineTime = (value: string | number | null | undefined) =>
   });
 };
 
-const formatReviewDuration = (ms: number | undefined) => {
-  if (ms === undefined || !Number.isFinite(ms) || ms < 0) return null;
-  const totalSeconds = Math.round(ms / 1000);
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${minutes}:${String(seconds).padStart(2, "0")}`;
-};
-
-export const formatReviewReasonSummary = (subtitle: string | null | undefined) => {
-  const raw = String(subtitle || "").trim();
-  if (!raw) return null;
-  const colon = raw.indexOf(":");
-  const code = (colon === -1 ? raw : raw.slice(0, colon)).trim();
+const parseReviewFields = (raw: string) => {
   const fields = new Map<string, number>();
-  for (const part of (colon === -1 ? "" : raw.slice(colon + 1)).split(",")) {
+  for (const part of raw.split(",")) {
     const eq = part.indexOf("=");
     if (eq === -1) continue;
     const key = part.slice(0, eq).trim();
     const value = Number(part.slice(eq + 1).trim());
     if (key && Number.isFinite(value)) fields.set(key, value);
   }
-  const parts = [code.replace(/-/g, " ").replace(/^\w/, (c) => c.toUpperCase())];
-  for (const key of ["title", "artist", "album"]) {
-    if (fields.has(key)) parts.push(`${key} ${fields.get(key)}`);
-  }
-  const actual = formatReviewDuration(fields.get("actualDurationMs"));
-  const expected = formatReviewDuration(fields.get("expectedDurationMs"));
-  if (actual && expected) parts.push(`${actual} vs ${expected}`);
-  else if (actual) parts.push(actual);
-  return parts.join(" · ");
+  return fields;
 };
 
-const formatDateGroupLabel = (value: string | null | undefined) => {
-  if (value == null) return "Unknown date";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "Unknown date";
-  const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const startOfDate = new Date(date.getFullYear(), date.getMonth(), date.getDate());
-  const diffDays = Math.round(
-    (startOfToday.getTime() - startOfDate.getTime()) / (24 * 60 * 60 * 1000),
-  );
-  if (diffDays === 0) return "Today";
-  if (diffDays === 1) return "Yesterday";
-  return formatDate(date, {
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-    year: date.getFullYear() !== now.getFullYear() ? "numeric" : undefined,
-  });
-};
-
-export type ActivityListEntry =
-  | { type: "date"; label: string; key: string }
-  | { type: "item"; request: ActivityRequest; key: string };
-
-export const buildHistoryListEntries = (requests: ActivityRequest[]) => {
-  const groups: ActivityListEntry[] = [];
-  let currentLabel = null;
-  for (const request of requests) {
-    const label = formatDateGroupLabel(request.completedAt || request.requestedAt);
-    if (label !== currentLabel) {
-      currentLabel = label;
-      groups.push({ type: "date", label, key: `date-${label}` });
+export const formatReviewReasonSummary = (subtitle: string | null | undefined) => {
+  const raw = String(subtitle || "").trim();
+  if (!raw) return null;
+  const [code, details = ""] = raw.split(":", 2);
+  if (code === "blocked-duration-mismatch") {
+    const fields = parseReviewFields(details);
+    const actual = fields.get("actualDurationMs");
+    const expected = fields.get("expectedDurationMs");
+    if (actual && expected) {
+      const difference = Math.round((actual - expected) / 1000);
+      if (difference)
+        return `This version is ${Math.abs(difference)} ${Math.abs(difference) === 1 ? "second" : "seconds"} ${difference > 0 ? "longer" : "shorter"} than expected.`;
     }
-    groups.push({ type: "item", request, key: request.id });
+    return "The length differs from the requested track.";
   }
-  return groups;
+  if (code === "blocked-artist-mismatch") return "The artist name is different.";
+  if (code === "blocked-title-mismatch") return "The title is different.";
+  return raw
+    .replace(/^downloaded file /, "This version ")
+    .replace(/^\w/, (letter) => letter.toUpperCase());
 };

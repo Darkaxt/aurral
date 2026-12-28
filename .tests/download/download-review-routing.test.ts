@@ -15,6 +15,7 @@ import {
   resetDatabase,
 } from "../helpers/backendTestHarness.ts";
 import { requireFixture } from "../playlists/fixtures.ts";
+import { writeAudioFixture } from "../helpers/flacFixture.ts";
 
 type SourcePayload = import("../../backend/services/download/sourcePipeline.ts").SourcePayload;
 type PipelinePayload = import("../../backend/services/downloadPipeline.ts").PipelinePayload;
@@ -22,8 +23,7 @@ type PipelinePayload = import("../../backend/services/downloadPipeline.ts").Pipe
 const [
   isolatedState,
   { downloadTracker },
-  { buildResolvedJobTrack },
-  { ytdlpSource, isYtdlpLiveResult, hasEnoughCandidates },
+  { ytdlpSource, isYtdlpLiveResult },
   { usenetSource, downloadedAudioFiles },
   { deemixSource },
   { dbOps, userOps },
@@ -36,11 +36,11 @@ const [
   { getDownloadClient },
   { getScheduledLibraryScanJobId, scanRegistrySchema },
   { libraryScanQueue },
-  { processSourcePipelinePayload },
+  { processSourcePipelinePayload, resolveTrack },
+  { youtubeSongSearch },
 ] = await setupIsolatedBackend(
   "download-review-routing",
   () => import("../../backend/services/downloadJobs/downloadTracker.ts"),
-  () => import("../../backend/services/downloadUtils.ts"),
   () => import("../../backend/services/ytdlpSource.ts"),
   () => import("../../backend/services/usenetSource.ts"),
   () => import("../../backend/services/deemixSource.ts"),
@@ -55,6 +55,7 @@ const [
   () => import("../../backend/services/libraryScanWorker.ts"),
   () => import("../../backend/services/jobs/queues.ts"),
   () => import("../../backend/services/download/sourcePipeline.ts"),
+  () => import("../../backend/services/apiClients/youtube.ts"),
 );
 
 const { blockPipelineJobForReview, finalizePipelineJobSuccess } = pipelineHelpersModule;
@@ -70,24 +71,29 @@ test("yt-dlp keeps ordinary not-live results and excludes live statuses", () => 
   assert.equal(isYtdlpLiveResult({ liveStatus: "is_upcoming" }), true);
 });
 
-test("yt-dlp live results cannot satisfy the search early-exit check", () => {
-  const request = buildResolvedJobTrack({
-    artistName: "Artist Name",
-    trackName: "Correct Track",
-    durationMs: 1000,
+test("yt-dlp keeps searching for a recording when only a livestream matches", async () => {
+  const jobId = createTrackedJob(
+    downloadTracker,
+    { artistName: "Artist Name", trackName: "Correct Track", durationMs: 200000 },
+    "library",
+  );
+  const track = resolveTrack({}, trackedJob(downloadTracker, jobId));
+  const recording = ytdlpResult({
+    id: "recording",
+    title: "Artist Name - Correct Track",
+    channel: "Artist Name - Topic",
+    durationSec: 200,
   });
-  assert.equal(
-    hasEnoughCandidates(
-      [
-        ytdlpResult({
-          id: "live-video",
-          title: "Artist Name - Correct Track",
-          liveStatus: "is_live",
-        }),
-      ],
-      request,
-    ),
-    false,
+  vi.spyOn(youtubeSongSearch, "search").mockResolvedValue([]);
+  vi.spyOn(getDownloadClient("ytdlp"), "search").mockImplementation(async (query) =>
+    query === "Correct Track Artist Name"
+      ? [recording]
+      : [{ ...recording, id: "live-video", liveStatus: "is_live" }],
+  );
+  const results = await ytdlpSource.tracks.search(track, { denied: new Set(), upgrade: null });
+  assert.deepEqual(
+    results.map((result) => result.id),
+    ["recording"],
   );
 });
 
@@ -100,8 +106,12 @@ test("yt-dlp searches a compilation track by its own artist and reverses an empt
     channel: "Raspberries - Topic",
     durationSec: 203,
   });
-  vi.spyOn(client, "search").mockImplementation(async (query: string, options = {}) => {
-    queries.push(options.songs ? `songs: ${query}` : query);
+  vi.spyOn(youtubeSongSearch, "search").mockImplementation(async (query) => {
+    queries.push(`songs: ${query}`);
+    return [];
+  });
+  vi.spyOn(client, "search").mockImplementation(async (query) => {
+    queries.push(query);
     return query.startsWith("Go All the Way") ? [song] : [];
   });
   const jobId = createTrackedJob(
@@ -229,41 +239,14 @@ test("pipeline completion queues only committed files and settling does not expa
   assert.equal(registry.includeReadOnly, false);
 });
 
-async function writeOneSecondMp3(
+const writeOneSecondMp3 = (
   filePath: string,
   {
     title = "Correct Track",
     artist = "Artist Name",
     seconds = 1,
   }: { title?: string; artist?: string; seconds?: number } = {},
-) {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  const generated = spawnSync(
-    "ffmpeg",
-    [
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-f",
-      "lavfi",
-      "-i",
-      "anullsrc",
-      "-t",
-      String(seconds),
-      "-c:a",
-      "libmp3lame",
-      "-b:a",
-      "128k",
-      "-metadata",
-      `title=${title}`,
-      "-metadata",
-      `artist=${artist}`,
-      filePath,
-    ],
-    { encoding: "utf8" },
-  );
-  assert.equal(generated.status, 0, generated.stderr);
-}
+) => writeAudioFixture(filePath, { codec: "mp3", seconds, tags: { title, artist } });
 
 function addDurationMismatchJob(playlistId: string) {
   const jobId = createTrackedJob(
@@ -408,7 +391,7 @@ test("yt-dlp auto-rejects weak title matches instead of reviewing them", async (
           id: "video-weak-title",
           title: "Artist Name - Wrong Track",
         }),
-      } as NonNullable<SourcePayload["candidate"]>,
+      },
       candidateIndex: 0,
     },
     ytdlpSource,
@@ -540,26 +523,11 @@ test("Usenet tries its other releases before sending a file to review", async ()
 test("an automatic Usenet upgrade drops a file it cannot verify and keeps the Library copy", async () => {
   const completedDir = path.join(process.env.DOWNLOAD_FOLDER!, "usenet-upgrade-complete");
   const candidatePath = path.join(completedDir, "release", "01 Correct Track.flac");
-  await mkdir(path.dirname(candidatePath), { recursive: true });
-  const generated = spawnSync("ffmpeg", [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-f",
-    "lavfi",
-    "-i",
-    "anullsrc=r=44100:cl=stereo",
-    "-t",
-    "1",
-    "-c:a",
-    "flac",
-    "-metadata",
-    "title=Correct Track",
-    "-metadata",
-    "artist=Artist Name",
-    candidatePath,
-  ]);
-  assert.equal(generated.status, 0);
+  await writeAudioFixture(candidatePath, {
+    input: "anullsrc=r=44100:cl=stereo",
+    seconds: 1,
+    tags: { title: "Correct Track", artist: "Artist Name" },
+  });
   const originalPath = path.join(process.env.DOWNLOAD_FOLDER!, "upgrade-original.mp3");
   await writeOneSecondMp3(originalPath);
   finishedNzbs({ 1: path.dirname(candidatePath) });
@@ -637,6 +605,10 @@ test("upgrade duration mismatches remain available for review", async () => {
   assert.equal(result, true);
   assert.equal(downloadTracker.getJob(upgradeJobId)?.status, "blocked");
   assert.equal(downloadTracker.getJob(upgradeJobId)?.stagingPath, candidatePath);
+  const blockedHistory = dbOps
+    .getAurralHistory({ limit: 10 })
+    .find((entry) => entry.metadata?.jobId === upgradeJobId && entry.status === "blocked");
+  assert.equal(blockedHistory?.metadata?.sourceFilename, path.basename(candidatePath));
   await access(candidatePath);
 });
 
@@ -826,7 +798,7 @@ test("a yt-dlp file waits for review while the next source is tried", async (t) 
   const { denyBlockedJob } =
     await import("../../backend/services/downloadJobs/blockedJobReview.ts");
   await denyBlockedJob(jobId);
-  assert.deepEqual(trackedJob(downloadTracker, jobId)!.deniedRemoteSources!.at(-1), [
+  assert.deepEqual(trackedJob(downloadTracker, jobId).deniedRemoteSources!.at(-1), [
     "ytdlp",
     "video-held",
   ]);
@@ -1067,7 +1039,7 @@ test("a download is tagged after it reaches the Library, so a slow download fold
 
   const job = trackedJob(downloadTracker, slskdJobId);
   assert.equal(job.status, "done", job.error ?? "no error");
-  const { common } = await parseFile(job.finalPath!);
+  const { common } = await parseFile(job.finalPath);
   assert.deepEqual(
     [job.albumName, common.album, common.trackNumber],
     ["Album Name", "Album Name", 2],

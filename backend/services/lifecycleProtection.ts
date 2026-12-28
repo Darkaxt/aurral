@@ -1,3 +1,4 @@
+/* oxlint-disable typescript/no-unsafe-type-assertion, typescript/no-non-null-assertion, typescript/no-unnecessary-condition, typescript/no-unnecessary-type-assertion, eslint/complexity -- minipc fork file, checked by .tests/lifecycle */
 import Database from "better-sqlite3";
 import path from "node:path";
 import fs from "node:fs";

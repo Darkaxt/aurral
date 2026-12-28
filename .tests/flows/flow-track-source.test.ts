@@ -103,6 +103,27 @@ test("a plan fills each source's share, then backfills without repeating an arti
   );
 });
 
+test("a short flow backfills with every source's new artists before last run's", () => {
+  const source = new FlowTrackSource();
+  const plan = source._assembleFlowPlan({
+    candidateMap: {
+      discover: [],
+      mix: [candidate(source, "Library Fresh")],
+      trending: [],
+      focus: [candidate(source, "Focus Fresh"), candidate(source, "Focus Again")],
+      newReleases: [],
+    },
+    excludeArtistKeys: new Set(),
+    lastRunArtistKeys: new Set(["name:focus again"]),
+    targetSize: 2,
+    sourceTargets: { discover: 0, mix: 0, trending: 0, focus: 1, newReleases: 1 },
+  });
+  assert.deepEqual(
+    plan.primaryTracks.map((track) => track.artistName),
+    ["Focus Fresh", "Library Fresh"],
+  );
+});
+
 test("a source can fill the whole flow when another source comes up empty", async () => {
   const source = new FlowTrackSource();
   source._getLibraryArtistKeySet = async () => new Set<string>();
@@ -125,6 +146,65 @@ test("Library can fill a large flow on its own", async () => {
   const tracks = await source.getMixTracks(100);
 
   assert.equal(tracks.length, 100);
+});
+
+test("a flow run puts the last run's artists at the back of the line, except Trending", async () => {
+  const againMbid = "44444444-4444-4444-8444-444444444444";
+  const source = new FlowTrackSource();
+  source._getLibraryArtistKeySet = async () => new Set<string>();
+  source._getRecommendations = () => [
+    { name: "Discover Again", matchPercent: 90 },
+    { name: "Discover Fresh", matchPercent: 80 },
+  ];
+  source._getLibraryArtists = () => [
+    { id: 1, name: "Owned Again", artistMbid: againMbid },
+    { id: 2, name: "Owned Fresh" },
+  ];
+  source._getLibraryOwnership = async () => ({ ownedTitles: new Set(), ownedAlbums: new Set() });
+  source._getSimilarArtists = async () =>
+    [
+      { name: "Similar Again", mbid: "55555555-5555-4555-8555-555555555555" },
+      { name: "Similar Fresh", mbid: null },
+    ].map((artist) => ({ ...artist, match: 1, image: null }));
+  source._getTrendingChart = async () => [
+    { artistName: "Chart Again", trackName: "Hit", albumName: null, durationMs: null },
+    { artistName: "Chart Fresh", trackName: "Hit", albumName: null, durationMs: null },
+  ];
+  source._pickTrack = async (name) => ({ trackName: `${name} Song` });
+  const lastRunArtists = [
+    { artistName: "Discover Again" },
+    { artistName: "Renamed In Library", artistMbid: againMbid },
+    { id: "66666666-6666-4666-8666-666666666666", artistName: "Similar Again", artistMbid: null },
+    { artistName: "Chart Again" },
+  ];
+  const plan = (size: number) =>
+    source.buildFlowRunPlan(
+      {
+        size,
+        relatedArtists: ["Seed"],
+        mix: { discover: 1, mix: 1, focus: 1, trending: 1 },
+      },
+      lastRunArtists,
+    );
+  const artists = async (size: number) =>
+    (await plan(size)).primaryTracks.map((track) => track.artistName).sort();
+
+  assert.deepEqual(await artists(4), [
+    "Chart Again",
+    "Discover Fresh",
+    "Owned Fresh",
+    "Similar Fresh",
+  ]);
+  assert.deepEqual(await artists(8), [
+    "Chart Again",
+    "Chart Fresh",
+    "Discover Again",
+    "Discover Fresh",
+    "Owned Again",
+    "Owned Fresh",
+    "Similar Again",
+    "Similar Fresh",
+  ]);
 });
 
 test("a year range picks a popular track from a release first out in that range", async () => {
@@ -481,6 +561,37 @@ test("flow picks carry the release group from the catalogue track", async () => 
   );
 });
 
+test.each([
+  { deepDive: false, picked: ["Track 1", "Track 3", "Track 5", "Track 7", "Track 9"] },
+  {
+    deepDive: true,
+    picked: ["Track 9", "Track 11", "Track 13", "Track 15", "Track 17", "Track 19"],
+  },
+])(
+  "a flow picks any track with an album in its range (deeper cuts: $deepDive)",
+  async ({ deepDive, picked }) => {
+    const source = new FlowTrackSource();
+    source._getArtistTopTrackList = async () =>
+      Array.from({ length: 20 }, (_, rank) => ({
+        ...topTrack(`Track ${rank}`, rank % 2 ? "Album" : ""),
+        popularity: 100 - rank,
+      }));
+    const random = vi.spyOn(Math, "random");
+    const names = new Set<string | undefined>();
+    for (let step = 0; step < 20; step += 1) {
+      random.mockReturnValue(step / 20);
+      names.add(
+        (await source._pickTrack("Artist", source._buildFilters({}, new Set()), deepDive))
+          ?.trackName,
+      );
+    }
+    random.mockRestore();
+
+    assert.ok(names.size > 1);
+    assert.ok([...names].every((name) => name && picked.includes(name)));
+  },
+);
+
 test("mix album pick skips tracks and albums the Library already owns", () => {
   const source = new FlowTrackSource();
   const ownedTitles = new Set(["owned track"]);
@@ -558,4 +669,46 @@ test("new releases accept an artist top track only when the album matches", asyn
 
   assert.equal(track?.trackName, "Joe Gets Kicked");
   assert.equal(track?.albumName, "Teen of Denial (Joe's Story)");
+});
+
+test("the focus pool favors close and shared similar artists", async () => {
+  const source = new FlowTrackSource();
+  const names = (prefix: string) => Array.from({ length: 20 }, (_, index) => `${prefix}${index}`);
+  const lists: Record<string, string[]> = { a: names("A"), b: names("B") };
+  lists.a![2] = "Shared";
+  lists.b![2] = "Shared";
+  source._getSimilarArtists = async (seed: string) =>
+    lists[seed]!.map((name) => ({ name, mbid: null, match: 0, image: null }));
+
+  const filters = source._buildFilters({}, new Set());
+  const pool = await source._buildFocusArtistPool(["a", "b"], 10, filters);
+
+  assert.deepEqual(
+    pool.slice(0, 5).map((artist) => artist.name),
+    ["Shared", "A0", "B0", "A1", "B1"],
+  );
+  assert.equal(pool.filter((artist) => artist.name === "Shared").length, 1);
+
+  const singleListPool = await source._buildFocusArtistPool(["a"], 10, filters);
+  assert.deepEqual(
+    singleListPool.slice(0, 5).map((artist) => artist.name),
+    ["A0", "A1", "Shared", "A3", "A4"],
+  );
+});
+
+test("a name-only match does not combine distinct artists in a flow", async () => {
+  const source = new FlowTrackSource();
+  const first = "11111111-1111-4111-8111-111111111111";
+  const second = "22222222-2222-4222-8222-222222222222";
+  source._getSimilarArtists = async (seed) => [
+    { name: "Atlas", mbid: seed === "unknown" ? null : seed, match: 1, image: null },
+  ];
+  source._pickTrack = async (name) => ({ trackName: `${name} Song` });
+
+  const tracks = await source.getFocusTracks(2, { relatedArtists: [first, "unknown", second] });
+
+  assert.deepEqual(
+    tracks.map((track) => track.artistMbid),
+    [first, second],
+  );
 });

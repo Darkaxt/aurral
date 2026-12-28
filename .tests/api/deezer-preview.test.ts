@@ -1,3 +1,4 @@
+import "../helpers/unpacedMetadata.ts";
 import assert from "node:assert/strict";
 import { test, beforeAll, beforeEach, afterEach, afterAll, vi } from "vite-plus/test";
 import {
@@ -8,15 +9,6 @@ import {
 } from "../helpers/backendTestHarness.ts";
 import { listen } from "../helpers/honoApp.ts";
 
-vi.mock("../../backend/services/apiClients/rateLimiter.ts", async (importOriginal) => {
-  const { default: createRateLimiter } =
-    await importOriginal<typeof import("../../backend/services/apiClients/rateLimiter.ts")>();
-  return {
-    default: (_minTime: number, options: Parameters<typeof createRateLimiter>[1]) =>
-      createRateLimiter(0, options),
-  };
-});
-
 const [
   state,
   { db },
@@ -25,6 +17,7 @@ const [
   { deezerGetArtistTopTracksById, deezerGetAlbumTracks },
   { http },
   { createSession },
+  { clearItunesCaches },
 ] = await setupIsolatedBackend(
   "deezer-preview",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -33,6 +26,7 @@ const [
   () => import("../../backend/services/apiClients/index.ts"),
   () => import("../../lib/http.ts"),
   () => import("../../backend/config/session-helpers.ts"),
+  () => import("../../backend/services/apiClients/itunes.ts"),
 );
 
 let server: import("node:http").Server;
@@ -41,13 +35,13 @@ let baseUrl: string;
 const signedLink = (trackId: string, issuedAt: number) =>
   `https://cdnt-preview.dzcdn.net/${trackId}.mp3?hdnea=exp=${Math.floor(issuedAt / 1000) + 900}`;
 
-function stubDeezer(routes: Record<string, () => unknown>) {
+function stubDeezer(routes: Record<string, (query?: Record<string, unknown>) => unknown>) {
   const requests: string[] = [];
-  vi.spyOn(http, "get").mockImplementation(async (url) => {
+  vi.spyOn(http, "get").mockImplementation(async (url, config) => {
     requests.push(String(url));
     const route = routes[String(url)];
     if (!route) throw new Error(`unexpected request to ${url}`);
-    return { status: 200, statusText: "OK", headers: {}, data: route() };
+    return { status: 200, statusText: "OK", headers: {}, data: route(config?.query) };
   });
   return requests;
 }
@@ -61,6 +55,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   resetDatabase(db);
+  clearItunesCaches();
   dbOps.updateSettings({
     onboardingComplete: true,
     integrations: { general: { authUser: "test", authPassword: "password" } },
@@ -152,16 +147,23 @@ test("a downloaded preview comes from Aurral instead of redirecting to Deezer", 
   assert.equal(await response.text(), "clip");
 });
 
-test("a track found by artist and title plays its Deezer preview for a signed-in user", async () => {
-  const link = signedLink("13", Date.now());
-  const requests = stubDeezer({
-    "https://api.deezer.com/search": () => ({
-      data: [
-        { id: 14, title: "Night Drive", artist: { name: "Someone Else" }, preview: link },
-        { id: 13, title: "Night Drive", artist: { name: "Neon Coast" }, preview: link },
-      ],
-    }),
-    "https://api.deezer.com/track/13": () => ({ id: 13, title: "Night Drive", preview: link }),
+test("a track found by artist and title plays its iTunes preview for a signed-in user", async () => {
+  const link = "https://audio-ssl.itunes.apple.com/itunes-assets/preview-13.m4a";
+  const requests: string[] = [];
+  const realFetch = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.origin === baseUrl) return realFetch(input, init);
+    requests.push(`${url.origin}${url.pathname}`);
+    return Response.json(
+      {
+        results: [
+          { trackId: 14, trackName: "Night Drive", artistName: "Someone Else", previewUrl: link },
+          { trackId: 13, trackName: "Night Drive", artistName: "Neon Coast", previewUrl: link },
+        ],
+      },
+      { headers: { "content-type": "text/javascript; charset=utf-8" } },
+    );
   });
   const user = userOps.createUser("previewer", "password-hash");
   assert.ok(user);
@@ -172,24 +174,92 @@ test("a track found by artist and title plays its Deezer preview for a signed-in
 
   assert.equal(played.status, 302);
   assert.equal(played.headers.get("location"), link);
-  assert.deepEqual(requests, ["https://api.deezer.com/search", "https://api.deezer.com/track/13"]);
+  assert.deepEqual(requests, ["https://itunes.apple.com/search"]);
+});
+
+test("a preview request with a duration plays the copy of that length or none", async () => {
+  const short = "https://audio-ssl.itunes.apple.com/itunes-assets/preview-15.m4a";
+  const full = "https://audio-ssl.itunes.apple.com/itunes-assets/preview-16.m4a";
+  const requests = stubDeezer({
+    "https://itunes.apple.com/search": () => ({
+      results: [
+        {
+          trackId: 15,
+          trackName: "Slow Tide",
+          trackTimeMillis: 180000,
+          artistName: "Harbour",
+          previewUrl: short,
+        },
+        {
+          trackId: 16,
+          trackName: "Slow Tide",
+          trackTimeMillis: 242000,
+          artistName: "Harbour",
+          previewUrl: full,
+        },
+      ],
+    }),
+  });
+  const user = userOps.createUser("lengthchecker", "password-hash");
+  assert.ok(user);
+  const path = `/api/deezer/preview?artist=Harbour&track=Slow+Tide&token=${createSession(user.id).token}`;
+
+  const played = await requestPreview(`${path}&durationMs=242000`);
+  assert.equal(played.status, 302);
+  assert.equal(played.headers.get("location"), full);
+  assert.equal((await requestPreview(`${path}&durationMs=300000`)).status, 404);
+  assert.equal((await requestPreview(`${path}&durationMs=abc`)).status, 400);
+  assert.equal((await requestPreview(`${path}&durationMs=0`)).status, 400);
+  assert.deepEqual(requests, ["https://itunes.apple.com/search"]);
 });
 
 test("a friend's cover is looked up by name once, and a miss isn't asked again", async () => {
-  const cover = "https://cdn-images.dzcdn.net/images/cover/abc/1000x1000-000000-80-0-0.jpg";
+  const rawCover = "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/ab/cd/100x100bb.jpg";
+  const cover = "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/ab/cd/600x600bb.jpg";
   const albumMbid = "11111111-1111-4111-8111-111111111111";
   const catalogueCover =
     "https://coverartarchive.org/release/22222222-2222-4222-8222-222222222222/front";
+  const rawSoundtrack = "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/ef/gh/100x100bb.jpg";
+  const soundtrackCover = "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/ef/gh/600x600bb.jpg";
   const requests = stubDeezer({
     [`https://data.aurral.org/v1/album/${albumMbid}`]: () => ({
       id: albumMbid,
       title: "In Rainbows",
       cover: catalogueCover,
     }),
-    "https://api.deezer.com/search/album": () => ({
-      data: [{ id: 1, title: "In Rainbows", artist: { name: "Radiohead" }, cover_xl: cover }],
-    }),
     "https://data.aurral.org/v1/search/artist": () => ({ artists: [] }),
+    "https://itunes.apple.com/search": (query) => {
+      if (query?.entity === "album") {
+        return {
+          results: [
+            {
+              collectionId: 1,
+              collectionName: "In Rainbows",
+              artistName: "Radiohead",
+              artworkUrl100: rawCover,
+            },
+          ],
+        };
+      }
+      return {
+        results: [
+          {
+            trackId: 2,
+            trackName: "Overtown Lights",
+            artistName: "Stanley Clarke",
+            collectionName: "Grand Theft Auto VI: The Album",
+            artworkUrl100: rawSoundtrack,
+          },
+          {
+            trackId: 3,
+            trackName: "雪 2026",
+            artistName: "Bruno Wen-li",
+            collectionName: "冬 2026",
+            artworkUrl100: rawCover,
+          },
+        ],
+      };
+    },
   });
   const user = userOps.createUser("friend", "password-hash");
   assert.ok(user);
@@ -204,15 +274,27 @@ test("a friend's cover is looked up by name once, and a miss isn't asked again",
   assert.equal((await art("artist=nobody+here")).status, 404);
   assert.equal(
     (await art("artist=Radiohead&album=In+Rainbows&w=96")).headers.get("location"),
-    cover.replace("1000x1000", "120x120"),
+    cover.replace("600x600", "100x100"),
   );
   const identified = await art(`artist=Radiohead&album=In+Rainbows&mbid=${albumMbid}`);
   assert.equal(identified.status, 302);
   assert.notEqual(identified.headers.get("location"), cover);
+  const soundtrack = await art(
+    "artist=Stanley+Clarke%2C+Robert+Glasper&album=Grand+Theft+Auto+VI%3A+The+Album&track=Overtown+Lights",
+  );
+  assert.equal(soundtrack.headers.get("location"), soundtrackCover);
+  assert.equal(
+    (await art("artist=Bruno+Wen-li&album=%E5%A4%8F+2026&track=%E5%A4%9C+2026")).status,
+    404,
+  );
   assert.deepEqual(requests, [
-    "https://api.deezer.com/search/album",
+    "https://itunes.apple.com/search",
     "https://data.aurral.org/v1/search/artist",
     `https://data.aurral.org/v1/album/${albumMbid}`,
+    "https://itunes.apple.com/search",
+    "https://itunes.apple.com/search",
+    "https://itunes.apple.com/search",
+    "https://itunes.apple.com/search",
   ]);
 });
 
@@ -254,7 +336,7 @@ test("profile artwork matches mixed-case Library MBIDs across aliases and skips 
       if (transientFails) throw new Error("metadata outage");
       return { id: transientMbid, title: "Recovered", cover: groupCover };
     },
-    "https://api.deezer.com/search/album": () => ({ data: [] }),
+    "https://itunes.apple.com/search": () => ({ results: [] }),
   });
 
   const user = userOps.createUser("friend-mixed", "password-hash");

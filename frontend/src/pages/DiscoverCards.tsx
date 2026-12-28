@@ -1,346 +1,72 @@
-import ArtworkImage from "../components/ArtworkImage";
-import { memo, useState, useEffect, type ReactNode } from "react";
-import { getReleaseGroupCover, getArtistCover } from "../utils/api/endpoints/artists.ts";
-import { resolveAuthenticatedApiAssetUrl } from "../utils/api/core.ts";
-
-import { Music } from "../components/icons";
-import ReleaseWaitBadge from "../components/ReleaseWaitBadge";
-import ArtistImage from "../components/ArtistImage";
-import AddActionButton from "../components/AddActionButton";
-import { useActiveDownloads } from "../hooks/useActiveDownloads";
-import { ArtistContextMenu } from "../components/ArtistContextMenu";
-import SearchLibraryCheck from "../components/SearchLibraryCheck";
-import { getReleaseNavigationTarget } from "../utils/searchNavigation";
-import { getAlbumAddAction } from "../utils/albumAddAction";
+import { memo } from "react";
 import { isUnreleased } from "../../../lib/releaseDate.ts";
-import { formatDate, formatRelativeTime, parseCalendarDate } from "../utils/dateTime.ts";
-import { artworkHoverTint } from "../utils/imageColors.ts";
-import Tooltip from "../components/Tooltip";
+import { AlbumCard } from "../components/AlbumCard";
 import RouteLink from "../components/RouteLink";
-import type { DiscoverArtist } from "../utils/discoverUtils";
-import type { useDiscoverData } from "./useDiscoverData.ts";
+import { useActiveDownloads } from "../hooks/useActiveDownloads";
+import type { CatalogPlayback } from "../hooks/useCatalogPlayback";
+import { resolveAuthenticatedApiAssetUrl } from "../utils/api/core.ts";
+import { formatDate, parseCalendarDate } from "../utils/dateTime.ts";
+import { getReleaseNavigationTarget } from "../utils/searchNavigation";
 import type { RecentRelease, useReleaseAlbumAction } from "./useReleaseAlbumAction.ts";
 
-export type DiscoverCardArtist = Partial<DiscoverArtist> & {
-  libraryPath?: string | null;
-  imageUrl?: string | null;
-  metaText?: string;
-  subtitle?: string;
-  subtitleDetail?: string;
-};
-
-type DiscoverFeedbackHandler = ReturnType<typeof useDiscoverData>["handleDiscoveryFeedback"];
-type DiscoverAlbumAction = ReturnType<typeof useReleaseAlbumAction>["onAlbumAction"];
-type CardLink = { to: string; state?: unknown };
-
-const isRequested = (album: RecentRelease) => "requested" in album && album.requested;
-
-const formatReleaseStatus = (releaseDate: string | null | undefined) => {
+function releaseDateLabel(releaseDate: string | null) {
   const date = parseCalendarDate(releaseDate);
-  if (!date) return null;
-  const today = new Date();
-  const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-  const formattedDate = formatDate(date);
-  if (date > todayStart) {
-    return { text: `Releasing ${formattedDate}`, detail: formattedDate };
-  }
-  return { text: `Released ${formatRelativeTime(date, { unit: "day" })}`, detail: formattedDate };
-};
-
-function CardText({
-  link,
-  label,
-  children,
-}: {
-  link: CardLink | null;
-  label: string;
-  children: ReactNode;
-}) {
-  if (!link) return <div className="artist-discover-card__text">{children}</div>;
   return (
-    <RouteLink
-      to={link.to}
-      state={link.state}
-      className="artist-discover-card__text card-link"
-      aria-label={label}
-    >
-      {children}
-    </RouteLink>
+    date &&
+    formatDate(date, {
+      month: "short",
+      day: "numeric",
+      year: date.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
+    })
   );
 }
 
-export const ArtistCard = memo(
-  ({
-    artist,
-    isInLibrary,
-    getLibraryLink,
-    onFeedback,
-    feedbackUsed = {},
-    hideLibraryCheck = false,
-  }: {
-    artist: DiscoverCardArtist;
-    isInLibrary: boolean;
-    getLibraryLink?: (artist: DiscoverCardArtist) => { to: string } | null;
-    onFeedback?: DiscoverFeedbackHandler;
-    feedbackUsed?: Partial<Record<"more_like_this" | "less_like_this" | "block_artist", boolean>>;
-    hideLibraryCheck?: boolean;
-  }) => {
-    const navigateTo = artist.navigateTo || artist.id;
-    const hasValidMbid = navigateTo && navigateTo !== "null" && navigateTo !== "undefined";
-    const artistMetaText = artist.metaText;
-    const link = artist.libraryPath
-      ? { to: artist.libraryPath }
-      : hasValidMbid
-        ? {
-            to: `/artist/${navigateTo}`,
-            state: {
-              artistName: artist.name,
-              inLibrary: isInLibrary,
-              artistImage: artist.image || artist.imageUrl || undefined,
-            },
-          }
-        : null;
-    const canOpen = Boolean(link);
-    return (
-      <div
-        className={`artist-discover-card artist-discover-card--artist${canOpen ? "" : " is-disabled"}`}
-        data-artwork-scope
-        data-library-menu-target
-        {...artworkHoverTint}
-      >
-        <div className="artist-discover-card__cover" data-artwork>
-          <ArtistImage
-            src={artist.image || artist.imageUrl}
-            mbid={artist.id}
-            artistName={artist.name}
-            alt={artist.name ?? undefined}
-            className="artist-discover-card__image"
-            enablePreviewPlayback={Boolean(hasValidMbid)}
-            isInLibrary={isInLibrary}
-          />
-        </div>
+export function ReleaseCard({
+  album,
+  action,
+  playbackFor,
+}: {
+  album: RecentRelease;
+  action: ReturnType<typeof useReleaseAlbumAction>;
+  playbackFor: CatalogPlayback;
+}) {
+  const { isAlbumDownloading } = useActiveDownloads();
+  const { releaseGroupMbid, artistMbid, artistName, releaseDate, albumName } = album;
+  const coverUrl = resolveAuthenticatedApiAssetUrl(album.coverUrl);
+  const target = getReleaseNavigationTarget({
+    type: "album",
+    id: releaseGroupMbid,
+    artistMbid,
+    artistName,
+    title: albumName,
+    releaseDate,
+    coverUrl,
+  });
+  const released = releaseDateLabel(releaseDate);
+  const waiting = "requested" in album && album.requested && isUnreleased(releaseDate);
+  return (
+    <AlbumCard
+      name={albumName}
+      mbid={releaseGroupMbid}
+      artistId={artistMbid}
+      artistName={artistName}
+      libraryId={"libraryAlbumId" in album ? album.libraryAlbumId : null}
+      coverUrl={coverUrl}
+      releaseDate={releaseDate}
+      detail={[artistName, released].filter(Boolean).join(" · ")}
+      link={target ? { to: target.pathname, state: target.state } : null}
+      playbackFor={playbackFor}
+      busy={action.isPending(album) || isAlbumDownloading(releaseGroupMbid)}
+      waiting={waiting}
+      onAdd={
+        action.canAddAlbum && artistMbid && !album.available
+          ? () => action.onAlbumAction(album)
+          : null
+      }
+    />
+  );
+}
 
-        <div className="artist-discover-card__content">
-          <CardText link={link} label={`Open ${artist.name}`}>
-            <div className="artist-card-title-row--discover">
-              <Tooltip content={artist.name}>
-                <span className={`artist-card-title--discover${canOpen ? "" : " is-disabled"}`}>
-                  {artist.name}
-                </span>
-              </Tooltip>
-              {isInLibrary && !hideLibraryCheck && <SearchLibraryCheck size="discover" />}
-            </div>
-            {artistMetaText ? (
-              <Tooltip content={artistMetaText}>
-                <p className="artist-card-meta--discover">{artistMetaText}</p>
-              </Tooltip>
-            ) : null}
-            {artist.subtitle && (
-              <Tooltip content={artist.subtitleDetail || artist.subtitle}>
-                <p className="artist-card-meta--discover">{artist.subtitle}</p>
-              </Tooltip>
-            )}
-          </CardText>
-          <div className="artist-discover-card__menu">
-            <ArtistContextMenu
-              artist={artist}
-              isInLibrary={isInLibrary}
-              getLibraryLink={getLibraryLink}
-              onFeedback={onFeedback}
-              feedbackUsed={feedbackUsed}
-            />
-          </div>
-        </div>
-      </div>
-    );
-  },
-  (prevProps, nextProps) => {
-    return (
-      prevProps.artist.id === nextProps.artist.id &&
-      prevProps.artist.image === nextProps.artist.image &&
-      prevProps.artist.imageUrl === nextProps.artist.imageUrl &&
-      prevProps.artist.name === nextProps.artist.name &&
-      prevProps.artist.navigateTo === nextProps.artist.navigateTo &&
-      prevProps.artist.libraryPath === nextProps.artist.libraryPath &&
-      prevProps.artist.subtitle === nextProps.artist.subtitle &&
-      prevProps.artist.subtitleDetail === nextProps.artist.subtitleDetail &&
-      prevProps.artist.metaText === nextProps.artist.metaText &&
-      prevProps.hideLibraryCheck === nextProps.hideLibraryCheck &&
-      prevProps.isInLibrary === nextProps.isInLibrary &&
-      prevProps.feedbackUsed?.more_like_this === nextProps.feedbackUsed?.more_like_this &&
-      prevProps.feedbackUsed?.less_like_this === nextProps.feedbackUsed?.less_like_this &&
-      prevProps.feedbackUsed?.block_artist === nextProps.feedbackUsed?.block_artist &&
-      prevProps.getLibraryLink === nextProps.getLibraryLink &&
-      prevProps.onFeedback === nextProps.onFeedback
-    );
-  },
-);
-
-ArtistCard.displayName = "ArtistCard";
-export const AlbumCard = memo(
-  ({
-    album,
-    canAddAlbum = false,
-    isPending = false,
-    onAlbumAction,
-  }: {
-    album: RecentRelease;
-    canAddAlbum?: boolean;
-    isPending?: boolean;
-    onAlbumAction: DiscoverAlbumAction;
-  }) => {
-    const { releaseGroupMbid, artistMbid } = album;
-    const { isAlbumDownloading } = useActiveDownloads();
-    const downloading = isPending || isAlbumDownloading(releaseGroupMbid);
-    const [fetchedCover, setFetchedCover] = useState<string | null>(null);
-    const coverUrl = resolveAuthenticatedApiAssetUrl(album.coverUrl || fetchedCover) || null;
-
-    useEffect(() => {
-      if (album.coverUrl || fetchedCover) return;
-
-      const fetchCover = async () => {
-        if (releaseGroupMbid) {
-          try {
-            const data = await getReleaseGroupCover(releaseGroupMbid, {
-              artistName: album.artistName || "",
-              albumTitle: album.albumName || "",
-            });
-            if ("images" in data && data.images.length > 0) {
-              const front = data.images.find((img) => img.front) || data.images[0];
-              if (front?.image) {
-                setFetchedCover(front.image);
-                return;
-              }
-            }
-          } catch {}
-        }
-        if (artistMbid) {
-          try {
-            const data = await getArtistCover(artistMbid, album.artistName);
-            if (data?.images?.length > 0) {
-              const front = data.images.find((img) => img.front) || data.images[0];
-              if (front?.image) setFetchedCover(front.image);
-            }
-          } catch {}
-        }
-      };
-
-      fetchCover();
-    }, [
-      releaseGroupMbid,
-      artistMbid,
-      album.coverUrl,
-      album.artistName,
-      album.albumName,
-      fetchedCover,
-    ]);
-    const albumArtistText = album.artistName || "Unknown Artist";
-    const albumRelease = formatReleaseStatus(album.releaseDate);
-    const albumReleaseText = albumRelease?.text;
-    const isComplete = (album.statistics?.percentOfTracks || 0) > 0;
-    const awaitingRelease = isRequested(album) && isUnreleased(album.releaseDate);
-    const target = getReleaseNavigationTarget({
-      type: "album",
-      id: releaseGroupMbid,
-      artistMbid,
-      artistName: album.artistName,
-      title: album.albumName,
-      releaseDate: album.releaseDate,
-      coverUrl,
-    });
-    const link = target ? { to: target.pathname, state: target.state } : null;
-    const canOpen = Boolean(link);
-
-    return (
-      <div
-        className={`artist-discover-card artist-discover-card--album${canOpen ? "" : " is-disabled"}`}
-        data-artwork-scope
-        {...artworkHoverTint}
-      >
-        <div className="artist-discover-card__cover-wrap">
-          <div
-            className={`artist-discover-card__cover${canOpen ? "" : " is-disabled"}`}
-            data-artwork
-          >
-            {coverUrl ? (
-              <ArtworkImage
-                src={coverUrl}
-                alt={album.albumName}
-                className="artist-discover-card__image"
-                loading="lazy"
-                decoding="async"
-              />
-            ) : (
-              <div className="artist-media-placeholder--discover">
-                <Music className="artist-icon-lg" />
-              </div>
-            )}
-          </div>
-          {isComplete ? (
-            <div className="artist-discover-card__action">
-              <Tooltip content="In library">
-                <span className="artist-release-card__status">
-                  <SearchLibraryCheck size="overlay" />
-                  <span className="sr-only">In library</span>
-                </span>
-              </Tooltip>
-            </div>
-          ) : awaitingRelease ? (
-            <div className="artist-discover-card__action">
-              <ReleaseWaitBadge releaseDate={album.releaseDate} />
-            </div>
-          ) : canAddAlbum && typeof onAlbumAction === "function" ? (
-            <div className="artist-discover-card__action">
-              <AddActionButton
-                {...getAlbumAddAction(album)}
-                onAdd={() => onAlbumAction(album)}
-                isLoading={downloading}
-                loadingLabel="Downloading"
-                disabled={downloading}
-              />
-            </div>
-          ) : null}
-        </div>
-
-        <div className="artist-discover-card__content">
-          <CardText link={link} label={`Open ${album.albumName}`}>
-            <div className="artist-card-title-row--discover">
-              <Tooltip content={album.albumName}>
-                <span className={`artist-card-title--discover${canOpen ? "" : " is-disabled"}`}>
-                  {album.albumName}
-                </span>
-              </Tooltip>
-            </div>
-            <Tooltip content={albumArtistText}>
-              <p className="artist-card-meta--discover">{albumArtistText}</p>
-            </Tooltip>
-            {albumReleaseText && (
-              <Tooltip content={albumRelease.detail}>
-                <p className="artist-card-meta--discover">{albumReleaseText}</p>
-              </Tooltip>
-            )}
-          </CardText>
-        </div>
-      </div>
-    );
-  },
-  (prevProps, nextProps) => {
-    return (
-      prevProps.album.releaseGroupMbid === nextProps.album.releaseGroupMbid &&
-      prevProps.album.albumName === nextProps.album.albumName &&
-      prevProps.album.artistName === nextProps.album.artistName &&
-      prevProps.album.coverUrl === nextProps.album.coverUrl &&
-      prevProps.album.releaseDate === nextProps.album.releaseDate &&
-      isRequested(prevProps.album) === isRequested(nextProps.album) &&
-      prevProps.album.statistics?.percentOfTracks === nextProps.album.statistics?.percentOfTracks &&
-      prevProps.canAddAlbum === nextProps.canAddAlbum &&
-      prevProps.isPending === nextProps.isPending &&
-      prevProps.onAlbumAction === nextProps.onAlbumAction
-    );
-  },
-);
-
-AlbumCard.displayName = "AlbumCard";
 export const ViewAllCard = memo(({ to, label = "Show all" }: { to: string; label?: string }) => {
   return (
     <RouteLink to={to} className="artist-view-all-card--discover">

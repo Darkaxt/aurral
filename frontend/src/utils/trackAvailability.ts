@@ -1,3 +1,5 @@
+import { deezerPreviewSearchPath } from "../../../lib/deezerPreview.ts";
+
 export type PlaylistTrackStatus =
   | "pending"
   | "downloading"
@@ -16,25 +18,68 @@ export interface PlaylistTrack {
   qualityOwned?: boolean;
   qualityState?: string | null;
   libraryOwned?: boolean;
+  libraryTrackId?: number | string | null;
+  libraryAlbumId?: number | string | null;
   isPreview?: boolean;
 }
 
+export const isPlaylistPreview = (track: { status?: PlaylistTrackStatus; isPreview?: boolean }) =>
+  track.status === "saved" || track.isPreview === true;
+
 export const canPlayTrack = (track: PlaylistTrack) =>
-  (track.status === "done" || track.status === "saved") && Boolean(track.streamUrl);
+  (track.status === "done" || isPlaylistPreview(track)) && Boolean(track.streamUrl);
 
-export const queueTrackOverrides = (track: PlaylistTrack, recordHistory: boolean) =>
-  track.status === "saved"
-    ? { recordHistory: false, streamFormat: "mp3" }
-    : { recordHistory: recordHistory && !track.isPreview };
-
-export function countAvailableTracks(tracks: PlaylistTrack[]) {
-  return tracks.filter((track) => track.status === "done" && track.streamUrl).length;
+export function withSyncedPreviews<
+  T extends PlaylistTrack & {
+    artistName: string;
+    durationMs?: number | null;
+  },
+>(tracks: readonly T[], resolve: (path: string) => string) {
+  return tracks.map((track): T & { isPreview?: boolean; streamUrl?: string | null } => {
+    const { status, artistName, trackName, durationMs } = track;
+    if (!artistName || !trackName || !["pending", "downloading", "failed"].includes(status))
+      return track;
+    return {
+      ...track,
+      isPreview: true,
+      streamUrl: resolve(deezerPreviewSearchPath(artistName, trackName, durationMs)),
+    };
+  });
 }
 
-export function countMissingTracks(tracks: PlaylistTrack[]) {
+export function playlistQueue<T extends PlaylistTrack>(
+  tracks: readonly T[],
+  filter?: "owned" | "previews",
+) {
   return tracks.filter(
-    (track) => track.status !== "saved" && getTrackAvailability(track).status === "failed",
-  ).length;
+    (track) =>
+      canPlayTrack(track) && (!filter || isPlaylistPreview(track) === (filter === "previews")),
+  );
+}
+
+export const formatTrackTotal = (count: number) => `${count} ${count === 1 ? "track" : "tracks"}`;
+
+export function flowPlaybackCounts({
+  total,
+  done,
+  saved = 0,
+}: {
+  total: number;
+  done: number;
+  saved?: number;
+}) {
+  return { full: done, previews: saved, unavailable: total - done - saved };
+}
+
+export function playlistPlaybackCounts(tracks: readonly PlaylistTrack[]) {
+  let full = 0;
+  let previews = 0;
+  for (const track of tracks) {
+    if (!canPlayTrack(track)) continue;
+    if (isPlaylistPreview(track)) previews++;
+    else full++;
+  }
+  return { full, previews, unavailable: tracks.length - full - previews };
 }
 
 export function getTrackAvailability(track: PlaylistTrack) {
@@ -47,12 +92,29 @@ export function getTrackAvailability(track: PlaylistTrack) {
   return { status: "failed", label: "Missing" };
 }
 
-export function getTrackSearchAction(track: PlaylistTrack, showTrackAvailability = false) {
-  if (track.status === "failed" || track.status === "saved") return "research";
-  if (track.status !== "done") return null;
-  if (showTrackAvailability) return track.streamUrl ? null : "research";
-  return track.qualityOwned === true && track.qualityState !== "preferred" ? "upgrade" : null;
+// A flow row that plays one of the Library's own files is that Library song,
+// so it is re-searched and replaced through the Library, never the flow.
+export function flowLibraryFile(track: PlaylistTrack, source: "playlist" | "flow") {
+  if (source !== "flow" || track.status !== "done" || track.qualityOwned !== true) return null;
+  if (track.libraryTrackId == null || track.libraryAlbumId == null) return null;
+  return { trackId: track.libraryTrackId, albumId: track.libraryAlbumId };
 }
+
+export function getTrackSearchAction(
+  track: PlaylistTrack,
+  source: "playlist" | "flow" = "playlist",
+) {
+  if (track.status === "failed" || track.status === "saved") return "research";
+  if (source === "playlist" && track.status === "cancelled") return "research";
+  if (track.status !== "done" || track.isPreview) return null;
+  if (source === "playlist" && !track.streamUrl) return "research";
+  return offersUpgrade(track, source) ? "upgrade" : null;
+}
+
+const offersUpgrade = (track: PlaylistTrack, source: "playlist" | "flow") =>
+  track.qualityOwned === true &&
+  track.qualityState !== "preferred" &&
+  !flowLibraryFile(track, source);
 
 export function shouldShowAddToLibrary(
   track: PlaylistTrack | null | undefined,

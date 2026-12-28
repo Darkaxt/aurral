@@ -1,6 +1,6 @@
-import path from "node:path";
 import {
   downloadTracker,
+  isFailedTrackRequest,
   type DownloadJob,
   type JobFields,
 } from "./downloadJobs/downloadTracker.ts";
@@ -18,7 +18,17 @@ import { asAppError } from "../../lib/errors.ts";
 import { downloadPipelineQueue } from "./jobs/queues.ts";
 import { db } from "../config/db-sqlite.ts";
 import { replaceAlbumDownloadLeaderInTransaction } from "./downloadJobs/downloadOwnership.ts";
-import { recordTrackJobSearching } from "./aurralHistoryService.ts";
+import type { RequestUser } from "../middleware/requestUser.ts";
+import { canControlJob } from "./downloadJobs/jobAccess.ts";
+import { dbOps } from "../db/helpers/index.ts";
+import {
+  recordTrackJobCancelled,
+  recordTrackJobSearching,
+  stableId,
+  requesterFromMetadata,
+} from "./aurralHistoryService.ts";
+import { clearAutomaticRejections } from "./downloadJobs/rejectedSources.ts";
+import { discardReviewFile } from "./downloadJobs/reviewFiles.ts";
 
 export const ACTIVE_JOB_STATUSES = new Set<DownloadJob["status"]>([
   "pending",
@@ -56,9 +66,7 @@ export function indexAlbumJobs(albumMbids: AlbumMbids) {
   const jobsByAlbum = new Map<string, DownloadJob[]>();
   const position = new Map<DownloadJob, number>();
   if (requested.size > 0) {
-    for (const job of downloadTracker.getByAlbumMbid((albumMbid) =>
-      requested.has(normalizeKey(albumMbid)),
-    )) {
+    for (const job of downloadTracker.getByAlbumMbids(requested)) {
       if (!isAlbumJob(job)) continue;
       const albumKey = normalizeKey(job.albumMbid);
       const jobs = jobsByAlbum.get(albumKey) || [];
@@ -70,7 +78,7 @@ export function indexAlbumJobs(albumMbids: AlbumMbids) {
   return (mbids: AlbumMbids) =>
     [...albumKeys(mbids)]
       .flatMap((key) => jobsByAlbum.get(key) || [])
-      .sort((left, right) => position.get(left)! - position.get(right)!);
+      .sort((left, right) => (position.get(left) ?? 0) - (position.get(right) ?? 0));
 }
 
 export function findAlbumJobs(albumMbids: AlbumMbids) {
@@ -104,6 +112,45 @@ type AlbumRecovery = {
 
 type AlbumCounts = Record<DownloadJob["status"] | "total" | "available" | "missing", number>;
 
+function selectMissingOrFailedStatus(
+  counts: AlbumCounts,
+  {
+    sourceConfigured,
+    sourceMessage,
+    failedError,
+    unavailable,
+  }: {
+    sourceConfigured: boolean;
+    sourceMessage: string | null;
+    failedError: string | null;
+    unavailable: number;
+  },
+): { status: AlbumStatus; recovery?: AlbumRecovery | null } {
+  if (!sourceConfigured && unavailable > 0) {
+    return {
+      status: "blocked",
+      recovery: {
+        code: "download_source_missing",
+        message: sourceMessage || "No download source is configured.",
+        action: "configure-download-source",
+      },
+    };
+  }
+  const sourceFailed: AlbumRecovery | null =
+    counts.failed > 0
+      ? {
+          code: "source_failed",
+          message: failedError || "No download source could provide the missing tracks.",
+          action: "retry-album",
+        }
+      : null;
+  if (counts.failed > 0 && counts.available === 0) {
+    return { status: "failed", recovery: sourceFailed };
+  }
+  if (counts.available > 0) return { status: "partial", recovery: sourceFailed };
+  return { status: "missing" };
+}
+
 function selectStatus(
   counts: AlbumCounts,
   {
@@ -136,44 +183,18 @@ function selectStatus(
     };
   }
   if (counts.cancelled > 0) return { status: "cancelled" };
-  if (!sourceConfigured && unavailable > 0) {
-    return {
-      status: "blocked",
-      recovery: {
-        code: "download_source_missing",
-        message: sourceMessage!,
-        action: "configure-download-source",
-      },
-    };
-  }
-  const sourceFailed: AlbumRecovery | null =
-    counts.failed > 0
-      ? {
-          code: "source_failed",
-          message: failedError || "No download source could provide the missing tracks.",
-          action: "retry-album",
-        }
-      : null;
-  if (counts.failed > 0 && counts.available === 0) {
-    return { status: "failed", recovery: sourceFailed };
-  }
-  if (counts.available > 0) return { status: "partial", recovery: sourceFailed };
-  return { status: "missing" };
+  return selectMissingOrFailedStatus(counts, {
+    sourceConfigured,
+    sourceMessage,
+    failedError,
+    unavailable,
+  });
 }
 
-export function summarizeAlbum({
-  tracks = [],
-  jobs = [],
-  sourceConfigured,
-  sourceMessage,
-  unreleased = false,
-}: {
-  tracks?: Pick<LibraryTrack, "mbid" | "title" | "available" | "monitored">[];
-  jobs?: DownloadJob[];
-  sourceConfigured: boolean;
-  sourceMessage: string | null;
-  unreleased?: boolean;
-}) {
+function countAlbumTrackStatuses(
+  tracks: Pick<LibraryTrack, "mbid" | "title" | "available" | "monitored">[],
+  jobs: DownloadJob[],
+) {
   const counts = {
     total: tracks.length,
     available: 0,
@@ -207,6 +228,23 @@ export function summarizeAlbum({
     if (job.status === "failed" && !failedError) failedError = job.error || null;
     if (!latestJob || Number(job.createdAt) >= Number(latestJob.createdAt)) latestJob = job;
   }
+  return { counts, latestJob, failedError };
+}
+
+export function summarizeAlbum({
+  tracks = [],
+  jobs = [],
+  sourceConfigured,
+  sourceMessage,
+  unreleased = false,
+}: {
+  tracks?: Pick<LibraryTrack, "mbid" | "title" | "available" | "monitored">[];
+  jobs?: DownloadJob[];
+  sourceConfigured: boolean;
+  sourceMessage: string | null;
+  unreleased?: boolean;
+}) {
+  const { counts, latestJob, failedError } = countAlbumTrackStatuses(tracks, jobs);
   const { status, recovery = null } = selectStatus(counts, {
     sourceConfigured,
     sourceMessage,
@@ -231,9 +269,12 @@ async function cancelActiveJobs(
   }
 
   const jobIds = activeJobs.map((job) => job.id);
+  await Promise.all(
+    activeJobs.filter((job) => job.status === "blocked").map((job) => discardReviewFile(job)),
+  );
   cancelDownloadJobs(jobIds);
   for (const job of activeJobs) {
-    if (job.status === "pending") {
+    if (job.status === "pending" || job.status === "blocked") {
       downloadTracker.setCancelled(job.id);
     } else {
       downloadTracker.setCancelRequested(job.id);
@@ -257,11 +298,38 @@ async function cancelActiveJobs(
   return { cancelledJobIds: jobIds, cleanupFailed: false };
 }
 
-export async function cancelAlbumJobs(albumMbid: AlbumMbids) {
-  return cancelActiveJobs(
-    findAlbumJobs(albumMbid).filter((job) => ACTIVE_JOB_STATUSES.has(job.status)),
-    albumMbid,
+// A track held for review still belongs to its album's download, so stopping
+// the album cancels it and discards the file it holds.
+const ALBUM_CANCELLATION_STATUSES = new Set<DownloadJob["status"]>([
+  ...ACTIVE_JOB_STATUSES,
+  "blocked",
+]);
+
+export function cancellableAlbumJobs(jobs: DownloadJob[], user?: RequestUser) {
+  const active = jobs.filter((job) => ALBUM_CANCELLATION_STATUSES.has(job.status));
+  if (!active.length || !user || user.role === "admin") return active;
+  const history = dbOps.getAurralHistoryByIds(
+    active.map((job) => stableId("track_download", job.id)),
   );
+  return active.filter((job) =>
+    canControlJob(
+      user,
+      job,
+      () =>
+        requesterFromMetadata(history.get(stableId("track_download", job.id))?.metadata)?.userId,
+    ),
+  );
+}
+
+export function cancelAlbumJobs(albumMbid: AlbumMbids): ReturnType<typeof cancelActiveJobs>;
+export function cancelAlbumJobs(
+  albumMbid: AlbumMbids,
+  user: RequestUser,
+): ReturnType<typeof cancelActiveJobs> | null;
+export function cancelAlbumJobs(albumMbid: AlbumMbids, user?: RequestUser) {
+  const own = cancellableAlbumJobs(findAlbumJobs(albumMbid), user);
+  if (user && user.role !== "admin" && !own.length) return null;
+  return cancelActiveJobs(own, albumMbid);
 }
 
 export async function cancelTrackDownload(jobId: string) {
@@ -270,6 +338,10 @@ export async function cancelTrackDownload(jobId: string) {
   return withPlaylistMutationLock(job.playlistId || job.playlistType, async () => {
     const current = downloadTracker.getJob(jobId);
     if (!current) return { statusCode: 404, error: "Track not found" };
+    if (isFailedTrackRequest(current) && downloadTracker.setCancelled(jobId)) {
+      recordTrackJobCancelled(downloadTracker.getJob(jobId));
+      return { jobId, status: "cancelled", cleanupFailed: false };
+    }
     if (!ACTIVE_JOB_STATUSES.has(current.status)) {
       return {
         statusCode: 409,
@@ -355,23 +427,22 @@ export async function retryTrackDownload(jobId: string) {
       return { statusCode: 409, error: "Track download cannot be retried", status: current.status };
     }
 
-    if (current.status === "cancelled" || current.status === "failed") {
-      try {
-        await cancelDownloadWorkForJobs([current], { lock: false });
-      } catch {
-        return {
-          statusCode: 409,
-          error: "The previous download attempt could not be stopped",
-          message:
-            "Aurral kept the job cancelled until its existing provider work can be cleaned up.",
-          status: current.status,
-          cleanupFailed: true,
-        };
-      }
+    try {
+      await cancelDownloadWorkForJobs([current], { lock: false });
+    } catch {
+      return {
+        statusCode: 409,
+        error: "The previous download attempt could not be stopped",
+        message:
+          "Aurral kept the job cancelled until its existing provider work can be cleaned up.",
+        status: current.status,
+        cleanupFailed: true,
+      };
     }
 
     setActiveDownloadAttemptId(jobId, null);
     restoreDownloadJobCancellations([jobId]);
+    clearAutomaticRejections(current);
     if (!downloadTracker.setPending(jobId, "Retry requested", { asRetryCycle: true })) {
       cancelDownloadJobs([jobId]);
       return { statusCode: 500, error: "Failed to queue track download" };
@@ -384,39 +455,38 @@ export async function retryTrackDownload(jobId: string) {
   return result;
 }
 
+export async function retryTrackDownloads(jobIds: string[]) {
+  let retried = 0;
+  for (const jobId of jobIds) {
+    const result = await retryTrackDownload(jobId);
+    if (!result.statusCode) retried += 1;
+  }
+  return { retried, skipped: jobIds.length - retried };
+}
+
 export async function cancelLibraryTrackJobs(
   track: Pick<LibraryTrack, "mbid" | "title" | "artistName">,
   ownerNames: string[] = [],
 ) {
   const artistNames = new Set([track.artistName, ...ownerNames].map(normalizeKey));
+  const matches = downloadTracker
+    .getPlaylistSummaries("library", [...ACTIVE_JOB_STATUSES])
+    .filter(
+      (job) =>
+        jobMatchesTrack(job, track) &&
+        (Boolean(job.trackMbid) || artistNames.has(normalizeKey(job.artistName))),
+    );
   return cancelActiveJobs(
-    downloadTracker
-      .getAll()
-      .filter(
-        (job) =>
-          job.playlistType === "library" &&
-          ACTIVE_JOB_STATUSES.has(job.status) &&
-          jobMatchesTrack(job, track) &&
-          (Boolean(job.trackMbid) || artistNames.has(normalizeKey(job.artistName))),
-      ),
+    [...downloadTracker.getJobs(matches.map((job) => job.id)).values()],
     null,
   );
 }
 
 export async function cancelFileUpgradeJobs(filePaths: string[]) {
-  const paths = new Set(filePaths.map((filePath) => path.resolve(filePath)));
-  const upgradedPath = (job: DownloadJob) => downloadTracker.getJob(job.upgradeForJobId)?.finalPath;
   return cancelActiveJobs(
     downloadTracker
-      .getAll()
-      .filter(
-        (job) =>
-          job.upgradeForJobId &&
-          !job.manualReplacementSearch &&
-          ACTIVE_JOB_STATUSES.has(job.status) &&
-          upgradedPath(job) &&
-          paths.has(path.resolve(upgradedPath(job)!)),
-      ),
+      .getUpgradesForFiles(filePaths)
+      .filter((job) => !job.manualReplacementSearch && ACTIVE_JOB_STATUSES.has(job.status)),
     null,
   );
 }

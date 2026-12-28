@@ -4,7 +4,7 @@ import { emailConfig, sendMagicLinkEmail } from "./email.ts";
 import type { Bindings } from "./index.ts";
 import { normalizeCode } from "./links.ts";
 
-export const identityEmail = (provider: string, id: string) => `${provider}-${id}@users.aurral.org`;
+const identityEmail = (provider: string, id: string) => `${provider}-${id}@users.aurral.org`;
 
 const asIdentity = (provider: string, id: string) => ({
   email: identityEmail(provider, id),
@@ -25,10 +25,29 @@ const withoutTokens = {
 const configured = (id: string | undefined, secret: string | undefined) =>
   id && secret ? { clientId: id, clientSecret: secret } : null;
 
+export const normalizeNext = (input: string | undefined | null) => {
+  if (!input || input.length > 1024 || /[\r\n\\]/.test(input)) return null;
+  return input.startsWith("/connect/authorize?") ||
+    input.startsWith("/sign-in?") ||
+    input.startsWith("/account/popup-complete?")
+    ? input
+    : null;
+};
+
 export function socialProviders(env: Bindings) {
+  const google = configured(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET);
   const github = configured(env.GITHUB_CLIENT_ID, env.GITHUB_CLIENT_SECRET);
   const discord = configured(env.DISCORD_CLIENT_ID, env.DISCORD_CLIENT_SECRET);
   return {
+    ...(google && {
+      google: {
+        ...google,
+        disableDefaultScope: true,
+        includeGrantedScopes: false,
+        scope: ["openid"],
+        mapProfileToUser: (profile: { sub: string }) => asIdentity("google", profile.sub),
+      },
+    }),
     ...(github && {
       github: {
         ...github,
@@ -73,15 +92,10 @@ const magicLinkPlugin = (env: Bindings) =>
       const verifyUrl = new URL(`${origin}/account/sign-in/email/verify`);
       verifyUrl.searchParams.set("token", token);
       const rawCode = typeof metadata?.code === "string" ? normalizeCode(metadata.code) : null;
-      const rawNext =
-        typeof metadata?.next === "string" &&
-        metadata.next.startsWith("/connect/authorize?") &&
-        metadata.next.length <= 1024 &&
-        !/[\r\n\\]/.test(metadata.next)
-          ? metadata.next
-          : null;
+      const rawNext = typeof metadata?.next === "string" ? normalizeNext(metadata.next) : null;
       const isHostedNext =
         rawNext !== null &&
+        rawNext.startsWith("/connect/authorize?") &&
         new URL(rawNext, "https://aurral.local").searchParams.get("client_id") === "hosted";
       if (rawCode) verifyUrl.searchParams.set("code", rawCode);
       if (isHostedNext) {

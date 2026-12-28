@@ -32,3 +32,20 @@ test("a track deemix is still downloading keeps waiting", async () => {
   queue({ track_1_1: { status: "downloading" } });
   assert.deepEqual(await deemixSource.status({ id: "track_1_1", directory }), { done: false });
 });
+
+test("deemix names the downloads its queue still holds unfinished, listing the queue once", async () => {
+  const listed = queue({
+    track_1_1: { status: "downloading" },
+    track_1_2: { status: "completed" },
+    track_1_3: { status: "inQueue" },
+  });
+
+  assert.deepEqual(
+    await deemixSource.inFlight(["track_1_1", "track_1_2", "track_1_3", "track_1_4"]),
+    new Map([
+      ["track_1_1", null],
+      ["track_1_3", null],
+    ]),
+  );
+  assert.equal(listed.mock.calls.length, 1);
+});

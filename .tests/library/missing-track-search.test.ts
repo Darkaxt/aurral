@@ -193,13 +193,13 @@ const trackMonitored = (trackId: number) =>
   db
     .prepare<
       unknown[],
-      { monitored: import("../../backend/db/rows.ts").LibraryTracksRow["monitored"] }
-    >("SELECT monitored FROM library_tracks WHERE id = ?")
+      { monitored: import("../../backend/db/rows.ts").LibraryAlbumTracksRow["monitored"] }
+    >("SELECT MAX(monitored) AS monitored FROM library_album_tracks WHERE track_id = ?")
     .get(trackId)?.monitored;
 
 const setTrackMonitored = (trackId: number, monitored: boolean) =>
   db
-    .prepare("UPDATE library_tracks SET monitored = ? WHERE id = ?")
+    .prepare("UPDATE library_album_tracks SET monitored = ? WHERE track_id = ?")
     .run(monitored ? 1 : 0, trackId);
 
 const albumJobs = (albumMbid: string | null) =>
@@ -245,6 +245,57 @@ afterAll(async () => {
   downloadWorker.start = originalWorkerStart;
   dbOps.updateSettings(originalSettings);
   await cleanupIsolatedState(isolatedState);
+});
+
+test("a failed standalone Library request retries the same job a day after each failure", async () => {
+  const track = { artistName: "Slowdive", trackName: "Spanish Air", albumMbid: "just-for-a-day" };
+  const id = requireFixture(
+    downloadTracker.addJob(track, "library", {
+      cause: { kind: "request", playlistId: null },
+    }),
+  );
+  atTime(Date.now() - DAY_MS, () => downloadTracker.setFailed(id, "No match"));
+
+  await runMissingTrackSearch();
+  assert.equal(downloadTracker.getJob(id)?.status, "pending");
+  assert.equal(downloadTracker.getJob(id)?.retryCycle, true);
+  downloadTracker.setFailed(id, "Still missing");
+  await runMissingTrackSearch();
+  assert.equal(downloadTracker.getJob(id)?.status, "failed");
+  assert.equal(downloadTracker.getAll().length, 1);
+});
+
+test("standalone retries respect cancellations, later requests, existing files and opt-outs", async () => {
+  const album = createAlbum({ tracks: ["available", "missing", "missing"], monitored: false });
+  const request = (trackName: string, trackMbid?: string, albumMbid?: string | null) =>
+    requireFixture(
+      downloadTracker.addJob(
+        { artistName: album.artist.name, trackName, trackMbid, albumMbid },
+        "library",
+        { cause: { kind: "request", playlistId: null } },
+      ),
+    );
+  setTrackMonitored(requireFixture(album.tracks[0]).id, true);
+  const due = atTime(Date.now() - 2 * DAY_MS, () => {
+    assert.ok(downloadTracker.setCancelled(request("Cancelled")));
+    const failed = [
+      request("Replaced"),
+      request("Repeated"),
+      request("Track 1", requireFixture(album.tracks[0]).mbid),
+      request("Track 2", undefined, album.albumMbid),
+      request("Track 3", requireFixture(album.tracks[2]).mbid),
+      request("Repeated"),
+    ];
+    for (const id of failed) downloadTracker.setFailed(id, "No match");
+    return failed.at(-1);
+  });
+  assert.ok(downloadTracker.setCancelled(request("Replaced")));
+
+  await runMissingTrackSearch();
+  assert.deepEqual(
+    downloadTracker.getByStatus("pending").map((job) => job.id),
+    [due],
+  );
 });
 
 test("a due album gets its failed and missing tracks queued and an Activity entry", async () => {
@@ -580,6 +631,7 @@ test("searching an album leaves cancelled tracks alone, including an older cance
     albumJobs(albumMbid).find((job) => job.trackMbid === requireFixture(tracks[2]).mbid)?.status,
     "pending",
   );
+  assert.ok(!("error" in result), JSON.stringify(result));
   assert.equal(result.queuedTrackCount, 2);
 });
 
@@ -636,7 +688,9 @@ test("an album asked for before it comes out waits, then is searched once when i
   try {
     await libraryManager.addAlbum(artist.id, requireFixture(albumMbid), album.title, {});
     assert.equal(albumJobs(albumMbid).length, 0);
-    assert.equal(libraryManager.getAlbumStatus(album.id).status, "unreleased");
+    const status = libraryManager.getAlbumStatus(album.id);
+    assert.ok(!("error" in status), JSON.stringify(status));
+    assert.equal(status.status, "unreleased");
     assert.equal(await runMissingTrackSearch(), 0);
 
     vi.useFakeTimers({ toFake: ["Date"], now: releasedAt });
@@ -661,6 +715,222 @@ test("the scheduled system task searches due albums", async () => {
   assert.deepEqual(
     albumJobs(albumMbid).map((job) => job.status),
     ["pending", "pending"],
+  );
+});
+
+function listedTrack(id: string, recordingId: string, title: string, trackPosition: number) {
+  return {
+    id,
+    recordingId,
+    oldRecordingIds: [],
+    title,
+    trackNumber: trackPosition,
+    trackPosition,
+    mediumNumber: 1,
+    durationMs: null,
+    artistId: null,
+  };
+}
+
+test("listing tracks or switching edition on an unwatched single-track album never watches or searches missing tracks", async () => {
+  const artistMbid = "eeeeeeee-eeee-4eee-8eee-000000000001";
+  const albumMbid = "eeeeeeee-eeee-4eee-8eee-000000000002";
+  const recOwned = "eeeeeeee-eeee-4eee-8eee-100000000001";
+  const recMissingA = "eeeeeeee-eeee-4eee-8eee-100000000002";
+  const recMissingB = "eeeeeeee-eeee-4eee-8eee-100000000003";
+  const root = path.join(isolatedState.dataDir, "single-track-edition");
+  const filePath = path.join(root, "yuyoyuppe", "Story of Hope", "01 Story of Hope.flac");
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, "audio");
+
+  await scanMusicRoot({
+    rootPath: root,
+    source: "aurral",
+    filePaths: [filePath],
+    metadataEnricher: () => ({
+      artistMbid,
+      albumMbid,
+      trackMbid: recOwned,
+    }),
+    metadataReader: async () => ({
+      common: {
+        albumArtist: "yuyoyuppe",
+        artist: "yuyoyuppe",
+        album: "Story of Hope",
+        title: "Story of Hope",
+        trackNumber: 1,
+        trackTotal: 2,
+        mbAlbumArtistId: [artistMbid],
+        mbReleaseGroupId: albumMbid,
+        mbRecordingId: recOwned,
+      },
+      format: {},
+    }),
+  });
+
+  const albumId = db
+    .prepare<[string], number>("SELECT id FROM library_albums WHERE release_group_mbid = ?")
+    .pluck()
+    .get(albumMbid);
+  assert.ok(albumId != null);
+
+  libraryStore.storeLibraryAlbumTrackList(albumId, {
+    release: {
+      id: "standard-release",
+      title: "Story of Hope",
+      tracks: [
+        listedTrack("t1", recOwned, "Story of Hope", 1),
+        listedTrack("t2", recMissingA, "ALONE", 2),
+      ],
+    },
+  });
+
+  libraryStore.chooseLibraryAlbumEdition(
+    albumId,
+    {
+      id: "pseudo-release",
+      title: "Story of Hope",
+      tracks: [
+        listedTrack("p1", recOwned, "Story of Hope", 1),
+        listedTrack("p2", recMissingA, "ALONE", 2),
+        listedTrack("p3", recMissingB, "The last 8 bars", 3),
+      ],
+    },
+    "standard",
+  );
+
+  const meta = JSON.parse(
+    String(
+      db
+        .prepare<[number], string>("SELECT metadata_json FROM library_albums WHERE id = ?")
+        .pluck()
+        .get(albumId),
+    ),
+  ) as Record<string, unknown>;
+  assert.notEqual(meta.trackListComplete, true);
+  assert.equal(meta.requestedRelease, "pseudo-release");
+  assert.equal(
+    libraryStore.storeLibraryAlbumTrackList(albumId, {
+      release: {
+        id: "stale-standard-release",
+        title: "Stale Title",
+        tracks: [listedTrack("s1", recOwned, "Story of Hope", 1)],
+      },
+      basis: "stale-scan",
+    }),
+    false,
+  );
+  assert.equal(
+    db
+      .prepare<[number], string>(
+        "SELECT json_extract(metadata_json, '$.trackList.release') FROM library_albums WHERE id = ?",
+      )
+      .pluck()
+      .get(albumId),
+    "pseudo-release",
+  );
+
+  const monitoredByTitle = db
+    .prepare<[number], { title: string; monitored: number }>(
+      `SELECT track.title, link.monitored
+       FROM library_album_tracks AS link
+       JOIN library_tracks AS track ON track.id = link.track_id
+       WHERE link.album_id = ?
+       ORDER BY link.track_number`,
+    )
+    .all(albumId);
+  assert.deepEqual(monitoredByTitle, [
+    { title: "Story of Hope", monitored: 1 },
+    { title: "ALONE", monitored: 0 },
+    { title: "The last 8 bars", monitored: 0 },
+  ]);
+
+  assert.equal(await runMissingTrackSearch(), 0);
+  assert.equal(albumJobs(albumMbid).length, 0);
+
+  const requestedSingle = await libraryManager.monitorTrack({
+    trackMbid: recMissingA,
+    albumMbid,
+    albumName: "Story of Hope",
+  });
+  assert.ok(requestedSingle && requestedSingle.queuedJobIds.length === 1);
+  const singleJobId = requireFixture(requestedSingle.queuedJobIds[0]);
+  assert.equal(getJob(singleJobId).requestGroupId, null);
+  atTime(Date.now() - 2 * DAY_MS, () => downloadTracker.setFailed(singleJobId, "No match"));
+
+  assert.equal(await runMissingTrackSearch(), 1);
+  assert.equal(getJob(singleJobId).status, "pending");
+  assert.deepEqual(
+    albumJobs(albumMbid).map((job) => job.trackMbid),
+    [recMissingA],
+  );
+
+  const staleAutoJobId = requireFixture(
+    downloadTracker.addJob(
+      {
+        artistName: "yuyoyuppe",
+        trackName: "The last 8 bars",
+        albumName: "Story of Hope",
+        albumMbid,
+        trackMbid: recMissingB,
+        requestGroupId: "stale-auto-group",
+      },
+      "library",
+      { requestKind: "album", cause: { kind: "missing", playlistId: null } },
+    ),
+  );
+  downloadTracker.setFailed(staleAutoJobId, "No match");
+  const retriedSingle = await libraryManager.monitorTrack({
+    trackMbid: recMissingB,
+    albumMbid,
+    albumName: "Story of Hope",
+  });
+  assert.deepEqual(retriedSingle?.queuedJobIds, [staleAutoJobId]);
+  assert.equal(getJob(staleAutoJobId).requestGroupId, null);
+  assert.equal(getJob(staleAutoJobId).requestKind, "track");
+  atTime(Date.now() - 2 * DAY_MS, () => downloadTracker.setFailed(staleAutoJobId, "Still missing"));
+
+  assert.equal(await runMissingTrackSearch(), 1);
+  assert.equal(getJob(staleAutoJobId).status, "pending");
+});
+
+test("switching edition respects whether an owned album is watched or unwatched", async () => {
+  const unwatched = createAlbum({ tracks: ["available"] });
+  await libraryManager.setAlbumMonitoring(unwatched.album.id, { monitored: false });
+  const watched = createAlbum({ tracks: ["available"] });
+  const unwatchedBonus = "ffffffff-ffff-4fff-8fff-100000000001";
+  const watchedBonus = "ffffffff-ffff-4fff-8fff-100000000002";
+
+  libraryStore.chooseLibraryAlbumEdition(
+    unwatched.album.id,
+    {
+      id: "unwatched-deluxe",
+      title: unwatched.album.title,
+      tracks: [
+        listedTrack("u1", requireFixture(unwatched.tracks[0]).mbid, "Track 1", 1),
+        listedTrack("u2", unwatchedBonus, "Bonus Unwatched", 2),
+      ],
+    },
+    "expanded",
+  );
+  libraryStore.chooseLibraryAlbumEdition(
+    watched.album.id,
+    {
+      id: "watched-deluxe",
+      title: watched.album.title,
+      tracks: [
+        listedTrack("w1", requireFixture(watched.tracks[0]).mbid, "Track 1", 1),
+        listedTrack("w2", watchedBonus, "Bonus Watched", 2),
+      ],
+    },
+    "expanded",
+  );
+
+  assert.equal(await runMissingTrackSearch(), 1);
+  assert.equal(albumJobs(unwatched.albumMbid).length, 0);
+  assert.deepEqual(
+    albumJobs(watched.albumMbid).map((job) => job.trackMbid),
+    [watchedBonus],
   );
 });
 

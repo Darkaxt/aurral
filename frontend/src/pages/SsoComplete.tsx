@@ -1,3 +1,4 @@
+import "./AuthPages.css";
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { useAuth } from "../contexts/AuthContext";
@@ -9,6 +10,7 @@ import { useDocumentTitle } from "../hooks/useDocumentTitle";
 import { useSiteLogo } from "../hooks/useSiteLogo";
 import { DotLoader } from "../components/DotLoader";
 import { consumeShareImport } from "../utils/shareLink.ts";
+import { readApiError } from "../utils/api/errors.ts";
 
 const readHashParams = () => {
   const hash = String(window.location.hash || "").replace(/^#/, "");
@@ -31,35 +33,36 @@ const consumeSsoParams = () => {
   return consumedSsoParams;
 };
 
+const exchangeSsoCode = (provider: string, code: string) => {
+  if (provider === "google") {
+    return parseResponse(authClient.google.exchange.$post({ json: { code } }));
+  }
+  if (provider === "hub") {
+    return parseResponse(authClient.hub.exchange.$post({ json: { code } }));
+  }
+  return parseResponse(authClient.oidc.exchange.$post({ json: { code } }));
+};
+
 const SsoComplete = () => {
   useDocumentTitle("Signing in");
   const logo = useSiteLogo();
   const navigate = useNavigate();
   const { refreshAuth } = useAuth();
-  const [error, setError] = useState("");
+  const [ssoParams] = useState(consumeSsoParams);
+  const [error, setError] = useState(
+    () => ssoParams.error || (!ssoParams.code ? "Missing SSO session" : ""),
+  );
 
   useEffect(() => {
     let cancelled = false;
-    const { code, error: hashError, provider } = consumeSsoParams();
+    const { code, error: hashError, provider } = ssoParams;
+    if (hashError || !code) return undefined;
 
-    if (hashError) {
-      setError(hashError);
-      return undefined;
-    }
-
-    if (!code) {
-      setError("Missing SSO session");
-      return undefined;
-    }
-
-    const exchange =
-      provider === "google"
-        ? parseResponse(authClient.google.exchange.$post({ json: { code } }))
-        : parseResponse(authClient.oidc.exchange.$post({ json: { code } }));
+    const exchange = exchangeSsoCode(provider, code);
 
     exchange
       .then((result) => {
-        if (result?.linked) {
+        if ("linked" in result && result.linked) {
           if (!cancelled) {
             navigate(`/?settings=profile&connected=${provider}`, { replace: true });
           }
@@ -78,14 +81,16 @@ const SsoComplete = () => {
           setError("Signed in, but could not load your account. Try again.");
         }
       })
-      .catch(() => {
-        if (!cancelled) setError("Failed to complete SSO sign-in");
+      .catch((err) => {
+        if (!cancelled) {
+          setError(readApiError(err).error || "Failed to complete sign-in");
+        }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [navigate, refreshAuth]);
+  }, [navigate, refreshAuth, ssoParams]);
 
   if (error) {
     return (

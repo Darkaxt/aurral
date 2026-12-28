@@ -1,16 +1,21 @@
 import crypto from "crypto";
 import dns from "node:dns";
+import nodeHttp from "node:http";
+import nodeHttps from "node:https";
 import type { LookupFunction } from "node:net";
 import fs from "fs";
 import path from "path";
-import { Agent, fetch as undiciFetch, type Response as UndiciResponse } from "undici";
 import PQueue from "p-queue";
 import * as v from "valibot";
 import getSharp from "./sharpConfig.ts";
+import { requestMediaWorker, shouldOffloadMedia } from "./mediaWorkerClient.ts";
 import BoundedMap from "./boundedMap.ts";
 import { resolveAurralDataDir } from "../config/data-dir.ts";
-import { dbHelpers } from "../config/db-sqlite.ts";
+import { db, dbHelpers } from "../config/db-sqlite.ts";
+import { withLock } from "./jobs/queue.ts";
 import { lenient } from "../db/helpers/storedSchemas.ts";
+import { headersForHost } from "../../lib/deezer.ts";
+import { preferredImage } from "../../lib/imageSizes.ts";
 import { isOwnKey } from "../../lib/ownKey.ts";
 import { isPrivateAddress, isPrivateHostname } from "../../lib/publicUrl.ts";
 
@@ -38,15 +43,40 @@ const IMAGE_PROXY_MAX_BYTES = (() => {
   const parsed = Number(process.env.AURRAL_IMAGE_PROXY_MAX_BYTES);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 256 * 1024 * 1024;
 })();
+export const IMAGE_WORK_CONCURRENCY = 6;
+const IMAGE_RESIZE_CONCURRENCY = 6;
+const CACHE_SCAN_CONCURRENCY = 16;
 const inflightRequests = new Map<string, Promise<CachedImageEntry>>();
-const imageWorkQueue = new PQueue({ concurrency: 2 });
-const resizeQueue = new PQueue({ concurrency: 2 });
+const imageWorkQueue = new PQueue({ concurrency: IMAGE_WORK_CONCURRENCY });
+const resizeQueue = new PQueue({ concurrency: IMAGE_RESIZE_CONCURRENCY });
 const cacheEntriesByKey: Map<string, CachedImageEntry> = new BoundedMap(256);
+
+type DiskCacheEntry = {
+  extension: string;
+  imageBytes: number;
+  metaBytes: number;
+  mtimeMs: number;
+};
+
+const CACHE_LOCK_NAME = "image-proxy-cache";
+const readCacheRevStmt = db.prepare<[], { value: string }>(
+  "SELECT value FROM settings WHERE key = 'imageProxyCacheRev'",
+);
+const writeCacheRevStmt = db.prepare<[string]>(
+  "INSERT OR REPLACE INTO settings (key, value) VALUES ('imageProxyCacheRev', ?)",
+);
+
+const diskCacheIndex = new Map<string, DiskCacheEntry>();
+let totalImageBytes = 0;
+let totalCacheBytes = 0;
+let extraImageBytes = 0;
+let localCacheRev: string | null = null;
 let cacheIndexInitialized = false;
 let indexBuildPromise: Promise<void> | null = null;
 
 const runImageWork = (workKey: string, work: () => Promise<CachedImageEntry>) => {
-  if (inflightRequests.has(workKey)) return inflightRequests.get(workKey)!;
+  const existing = inflightRequests.get(workKey);
+  if (existing) return existing;
   const request = imageWorkQueue.add(work).finally(() => inflightRequests.delete(workKey));
   inflightRequests.set(workKey, request);
   return request;
@@ -92,49 +122,214 @@ const OPTIMIZABLE_CONTENT_TYPES = new Set([
   "image/svg+xml",
 ]);
 
-const safeLookup = (
-  hostname: string,
-  options: dns.LookupOptions,
-  callback: (
-    err: NodeJS.ErrnoException | null,
-    address?: string | dns.LookupAddress[],
-    family?: number,
-  ) => void,
-) => {
+const safeLookup: LookupFunction = (hostname, options, callback) => {
   dns.lookup(hostname, { ...options, all: true }, (error, addresses) => {
-    if (error) return callback(error);
+    if (error) return callback(error, []);
     const publicAddresses = addresses.filter(({ address }) => !isPrivateAddress(address));
     const [first] = publicAddresses;
     if (!first) {
       const lookupError: NodeJS.ErrnoException = new Error("Refusing to connect to a private host");
       lookupError.code = "EHOSTUNREACH";
-      return callback(lookupError);
+      return callback(lookupError, []);
     }
-    if (options?.all) return callback(null, publicAddresses);
+    if (options.all) return callback(null, publicAddresses);
     return callback(null, first.address, first.family);
   });
 };
 
-const imageProxyDispatcher = new Agent({
-  connections: 8,
-  autoSelectFamily: true,
-  keepAliveTimeout: 30_000,
-  keepAliveMaxTimeout: 60_000,
-  maxResponseSize: MAX_SOURCE_IMAGE_BYTES,
-  connect: { lookup: safeLookup as LookupFunction },
+const imageProxyHttpAgent = new nodeHttp.Agent({
+  keepAlive: true,
+  maxSockets: 8,
+  keepAliveMsecs: 30_000,
+});
+const imageProxyHttpsAgent = new nodeHttps.Agent({
+  keepAlive: true,
+  maxSockets: 8,
+  keepAliveMsecs: 30_000,
 });
 const usesNativeFetch = () =>
   Function.prototype.toString.call(globalThis.fetch).includes("internal/deps/undici");
 
 const ensureCacheDir = () => fs.promises.mkdir(IMAGE_PROXY_DIR, { recursive: true });
 
+const recordDiskCacheEntry = (cacheKey: string, entry: DiskCacheEntry) => {
+  const existing = diskCacheIndex.get(cacheKey);
+  if (existing) {
+    totalImageBytes -= existing.imageBytes;
+    totalCacheBytes -= existing.imageBytes + existing.metaBytes;
+    diskCacheIndex.delete(cacheKey);
+  }
+  diskCacheIndex.set(cacheKey, entry);
+  totalImageBytes += entry.imageBytes;
+  totalCacheBytes += entry.imageBytes + entry.metaBytes;
+};
+
+const deleteDiskCacheEntry = (cacheKey: string) => {
+  const existing = diskCacheIndex.get(cacheKey);
+  if (!existing) return;
+  totalImageBytes -= existing.imageBytes;
+  totalCacheBytes -= existing.imageBytes + existing.metaBytes;
+  diskCacheIndex.delete(cacheKey);
+};
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+) {
+  let cursor = 0;
+  const count = Math.min(limit, items.length);
+  await Promise.all(
+    Array.from({ length: count }, async () => {
+      while (cursor < items.length) {
+        const index = cursor;
+        cursor += 1;
+        if (index < items.length) {
+          const current = items[index];
+          if (current !== undefined) await worker(current);
+        }
+      }
+    }),
+  );
+}
+
+const statFileSize = async (filePath: string) => {
+  const stat = await fs.promises.stat(filePath).catch(() => null);
+  return stat ? Number(stat.size || 0) : 0;
+};
+
+const pickCacheExtension = async (cacheKey: string, metaPath: string, exts: readonly string[]) => {
+  const fallback = exts[0];
+  if (!fallback || exts.length <= 1) return fallback ?? null;
+  const text = await fs.promises.readFile(metaPath, "utf8").catch(() => null);
+  const meta = text === null ? null : readCacheMetadata(text, metaPath);
+  return meta?.extension && exts.includes(meta.extension) ? meta.extension : fallback;
+};
+
+const statCacheImageExtensions = async (
+  cacheKey: string,
+  exts: readonly string[],
+  chosenExt: string | null,
+) => {
+  let chosenStat: fs.Stats | null = null;
+  for (const ext of exts) {
+    const stat = await fs.promises
+      .stat(path.join(IMAGE_PROXY_DIR, `${cacheKey}.${ext}`))
+      .catch(() => null);
+    if (!stat) continue;
+    if (ext === chosenExt) chosenStat = stat;
+    else extraImageBytes += Number(stat.size || 0);
+  }
+  return chosenStat;
+};
+
+const indexCacheBucket = async (
+  cacheKey: string,
+  bucket: { hasMeta: boolean; imageExts: string[] },
+  discovered: Array<{ cacheKey: string; entry: DiskCacheEntry }>,
+) => {
+  if (bucket.imageExts.length === 0) return;
+  const metaPath = path.join(IMAGE_PROXY_DIR, `${cacheKey}.json`);
+  const metaStat = bucket.hasMeta ? await fs.promises.stat(metaPath).catch(() => null) : null;
+  if (!metaStat) {
+    await statCacheImageExtensions(cacheKey, bucket.imageExts, null);
+    return;
+  }
+  const chosenExt = await pickCacheExtension(cacheKey, metaPath, bucket.imageExts);
+  const chosenStat = chosenExt
+    ? await statCacheImageExtensions(cacheKey, bucket.imageExts, chosenExt)
+    : null;
+  if (!chosenExt || !chosenStat) return;
+  discovered.push({
+    cacheKey,
+    entry: {
+      extension: chosenExt,
+      imageBytes: Number(chosenStat.size || 0),
+      metaBytes: Number(metaStat.size || 0),
+      mtimeMs: Math.max(Number(chosenStat.mtimeMs) || 0, Number(metaStat.mtimeMs) || 0),
+    },
+  });
+};
+
+const scanAndIndexCacheDir = async () => {
+  diskCacheIndex.clear();
+  totalImageBytes = 0;
+  totalCacheBytes = 0;
+  extraImageBytes = 0;
+
+  const grouped = new Map<string, { hasMeta: boolean; imageExts: string[] }>();
+  const strayFiles: string[] = [];
+  const dir = await fs.promises.opendir(IMAGE_PROXY_DIR);
+  for await (const file of dir) {
+    if (!file.isFile() || file.name.startsWith(".")) continue;
+    const match = /^([a-f0-9]{64})\.([a-z0-9]+)$/i.exec(file.name);
+    const keyPart = match?.[1];
+    const extPart = match?.[2];
+    if (!keyPart || !extPart) {
+      if (!file.name.endsWith(".json")) strayFiles.push(file.name);
+      continue;
+    }
+    const cacheKey = keyPart.toLowerCase();
+    const ext = extPart.toLowerCase();
+    let bucket = grouped.get(cacheKey);
+    if (!bucket) {
+      bucket = { hasMeta: false, imageExts: [] };
+      grouped.set(cacheKey, bucket);
+    }
+    if (ext === "json") bucket.hasMeta = true;
+    else bucket.imageExts.push(ext);
+  }
+
+  const discovered: Array<{ cacheKey: string; entry: DiskCacheEntry }> = [];
+  await runWithConcurrency(strayFiles, CACHE_SCAN_CONCURRENCY, async (name) => {
+    extraImageBytes += await statFileSize(path.join(IMAGE_PROXY_DIR, name));
+  });
+  await runWithConcurrency([...grouped.entries()], CACHE_SCAN_CONCURRENCY, ([cacheKey, bucket]) =>
+    indexCacheBucket(cacheKey, bucket, discovered),
+  );
+
+  discovered.sort(
+    (a, b) => a.entry.mtimeMs - b.entry.mtimeMs || a.cacheKey.localeCompare(b.cacheKey),
+  );
+  for (const { cacheKey, entry } of discovered) {
+    recordDiskCacheEntry(cacheKey, entry);
+  }
+};
+
+const readCacheRev = () => readCacheRevStmt.get()?.value ?? "";
+
+const writeCacheRev = (rev: string) => {
+  writeCacheRevStmt.run(rev);
+  localCacheRev = rev;
+};
+
+const withCacheIndexLock = <T>(work: () => Promise<T>) =>
+  withLock(
+    CACHE_LOCK_NAME,
+    async () => {
+      await ensureCacheDir();
+      return work();
+    },
+    { ttlMs: 30_000, waitTimeoutMs: 15_000, retryDelayMs: 50 },
+  );
+
+const syncDiskCacheIndex = async () => {
+  const diskRev = readCacheRev();
+  if (localCacheRev !== null && diskRev === localCacheRev) return;
+  await scanAndIndexCacheDir();
+  localCacheRev = diskRev;
+};
+
 const initializeCacheIndex = () => {
   if (cacheIndexInitialized) return;
   cacheIndexInitialized = true;
   indexBuildPromise = (async () => {
     try {
-      await ensureCacheDir();
-      await pruneImageProxyCacheToLimit();
+      await withCacheIndexLock(async () => {
+        await syncDiskCacheIndex();
+        const pruned = await pruneImageProxyCacheToLimit();
+        if (pruned) writeCacheRev(crypto.randomUUID());
+      });
     } catch {}
   })();
 };
@@ -142,27 +337,40 @@ const initializeCacheIndex = () => {
 export const clearImageProxyCache = async () => {
   if (indexBuildPromise) await indexBuildPromise;
   await Promise.allSettled([...inflightRequests.values()]);
-  await fs.promises.rm(IMAGE_PROXY_DIR, { recursive: true, force: true });
-  await ensureCacheDir();
+  await withCacheIndexLock(async () => {
+    const names: string[] = [];
+    const dir = await fs.promises.opendir(IMAGE_PROXY_DIR);
+    for await (const file of dir) {
+      names.push(file.name);
+    }
+    const removalState = { failed: false };
+    await runWithConcurrency(names, CACHE_SCAN_CONCURRENCY, async (name) => {
+      await fs.promises
+        .rm(path.join(IMAGE_PROXY_DIR, name), { recursive: true, force: true })
+        .catch(() => {
+          removalState.failed = true;
+        });
+    });
+    cacheEntriesByKey.clear();
+    diskCacheIndex.clear();
+    totalImageBytes = 0;
+    totalCacheBytes = 0;
+    extraImageBytes = 0;
+    writeCacheRev(crypto.randomUUID());
+    if (removalState.failed) localCacheRev = null;
+  });
 
-  cacheEntriesByKey.clear();
   inflightRequests.clear();
   cacheIndexInitialized = false;
   indexBuildPromise = null;
 };
 
 export const getImageProxyCacheSizeBytes = async () => {
-  let total = 0;
-  try {
-    await ensureCacheDir();
-    const dir = await fs.promises.opendir(IMAGE_PROXY_DIR);
-    for await (const entry of dir) {
-      if (entry.isFile() && !entry.name.endsWith(".json")) {
-        total += (await fs.promises.stat(path.join(IMAGE_PROXY_DIR, entry.name))).size;
-      }
-    }
-  } catch {}
-  return total;
+  await awaitCacheIndexReady();
+  return withCacheIndexLock(async () => {
+    await syncDiskCacheIndex();
+    return totalImageBytes + extraImageBytes;
+  });
 };
 
 const removeCacheEntryFromDisk = async (cacheKey: string, extension: string) => {
@@ -173,59 +381,34 @@ const removeCacheEntryFromDisk = async (cacheKey: string, extension: string) => 
   await Promise.allSettled([
     imagePath ? fs.promises.unlink(imagePath) : Promise.resolve(),
     fs.promises.unlink(metaPath),
-    removeStaleCachedFiles(normalizedKey, null),
   ]);
   cacheEntriesByKey.delete(normalizedKey);
 };
 
 const pruneImageProxyCacheToLimit = async () => {
-  let entries = [];
-  try {
-    await ensureCacheDir();
-    const dir = await fs.promises.opendir(IMAGE_PROXY_DIR);
-    for await (const file of dir) {
-      if (!file.isFile() || !/^[a-f0-9]{64}\.json$/i.test(file.name)) continue;
-      const cacheKey = file.name.slice(0, 64).toLowerCase();
-      const metaPath = path.join(IMAGE_PROXY_DIR, file.name);
-      const text = await fs.promises.readFile(metaPath, "utf8").catch(() => null);
-      const meta = text === null ? null : readCacheMetadata(text, metaPath);
-      if (!meta) continue;
-      const extension = meta.extension || "webp";
-      const imagePath = path.join(IMAGE_PROXY_DIR, `${cacheKey}.${extension}`);
-      let imageStat = null;
-      let metaStat = null;
-      try {
-        imageStat = await fs.promises.stat(imagePath);
-        metaStat = await fs.promises.stat(metaPath);
-      } catch {
-        continue;
-      }
-      entries.push({
-        cacheKey,
-        extension,
-        mtimeMs: Math.max(Number(imageStat.mtimeMs) || 0, Number(metaStat.mtimeMs) || 0),
-        bytes: Number(imageStat.size || 0) + Number(metaStat.size || 0),
-      });
-    }
-  } catch {
-    return;
+  if (totalCacheBytes <= IMAGE_PROXY_MAX_BYTES) return false;
+  const victims: Array<{ cacheKey: string; extension: string }> = [];
+  for (const [cacheKey, entry] of diskCacheIndex) {
+    if (totalCacheBytes <= IMAGE_PROXY_MAX_BYTES) break;
+    deleteDiskCacheEntry(cacheKey);
+    victims.push({ cacheKey, extension: entry.extension });
   }
-
-  const evictableEntries = entries;
-  let total = evictableEntries.reduce((sum, entry) => sum + entry.bytes, 0);
-  if (total <= IMAGE_PROXY_MAX_BYTES) return;
-
-  evictableEntries.sort((a, b) => a.mtimeMs - b.mtimeMs || a.cacheKey.localeCompare(b.cacheKey));
-  for (const entry of evictableEntries) {
-    if (total <= IMAGE_PROXY_MAX_BYTES) break;
-    await removeCacheEntryFromDisk(entry.cacheKey, entry.extension);
-    total -= entry.bytes;
-  }
+  if (victims.length === 0) return false;
+  await Promise.allSettled(
+    victims.map(({ cacheKey, extension }) => removeCacheEntryFromDisk(cacheKey, extension)),
+  );
+  return true;
 };
 
-const touchCacheEntry = (imagePath: string) => {
+const touchCacheEntry = (cacheKey: string, imagePath: string) => {
   if (!imagePath) return;
-  const now = new Date();
+  const nowMs = Date.now();
+  const existing = diskCacheIndex.get(cacheKey);
+  if (existing) {
+    diskCacheIndex.delete(cacheKey);
+    diskCacheIndex.set(cacheKey, { ...existing, mtimeMs: nowMs });
+  }
+  const now = new Date(nowMs);
   fs.promises.utimes(imagePath, now, now).catch(() => {});
 };
 
@@ -280,15 +463,6 @@ const getCachePaths = (cacheKey: string) => ({
   metaPath: path.join(IMAGE_PROXY_DIR, `${cacheKey}.json`),
   baseImagePath: path.join(IMAGE_PROXY_DIR, `${cacheKey}`),
 });
-
-const removeStaleCachedFiles = (cacheKey: string, keepExtension: string | null) =>
-  Promise.allSettled(
-    [...new Set([...Object.values(MIME_EXTENSION_MAP), "img"])]
-      .filter((extension) => extension !== keepExtension)
-      .map((extension) =>
-        fs.promises.unlink(path.join(IMAGE_PROXY_DIR, `${cacheKey}.${extension}`)),
-      ),
-  );
 
 const buildLocalImageUrl = (cacheKey: string, extension: string) =>
   `${IMAGE_PROXY_ROUTE}/${cacheKey}.${extension}`;
@@ -351,8 +525,8 @@ const getCachedEntryFromKey = (cacheKey: string) => {
   return {
     ...entry,
     isFresh:
-      Number(entry.meta?.fetchedAt || 0) > 0 &&
-      Date.now() - Number(entry.meta?.fetchedAt || 0) < CACHE_TTL_MS,
+      Number(entry.meta.fetchedAt || 0) > 0 &&
+      Date.now() - Number(entry.meta.fetchedAt || 0) < CACHE_TTL_MS,
   };
 };
 
@@ -372,6 +546,7 @@ const writeCacheEntry = async (
   sourceUrl: string | null,
   imageProfile = "library",
 ) => {
+  await awaitCacheIndexReady();
   await ensureCacheDir();
   const profile = normalizeImageProfile(imageProfile);
   const normalizedSourceUrl = normalizeKnownImageUrl(sourceUrl) || sourceUrl;
@@ -389,10 +564,8 @@ const writeCacheEntry = async (
     size: buffer.length,
     profile,
   };
+  const metaJson = JSON.stringify(meta);
 
-  await removeStaleCachedFiles(cacheKey, extension);
-  await fs.promises.writeFile(imagePath, buffer);
-  await fs.promises.writeFile(metaPath, JSON.stringify(meta));
   const entry = {
     cacheKey,
     meta,
@@ -400,8 +573,26 @@ const writeCacheEntry = async (
     localUrl: buildLocalImageUrl(cacheKey, extension),
     isFresh: true,
   };
-  cacheEntriesByKey.set(cacheKey, entry);
-  await pruneImageProxyCacheToLimit();
+  await withCacheIndexLock(async () => {
+    await syncDiskCacheIndex();
+    const previous = diskCacheIndex.get(cacheKey);
+    if (previous && previous.extension !== extension) {
+      await fs.promises.unlink(`${baseImagePath}.${previous.extension}`).catch(() => {});
+    }
+    await Promise.all([
+      fs.promises.writeFile(imagePath, buffer),
+      fs.promises.writeFile(metaPath, metaJson),
+    ]);
+    cacheEntriesByKey.set(cacheKey, entry);
+    recordDiskCacheEntry(cacheKey, {
+      extension,
+      imageBytes: buffer.length,
+      metaBytes: Buffer.byteLength(metaJson),
+      mtimeMs: fetchedAt,
+    });
+    await pruneImageProxyCacheToLimit();
+    writeCacheRev(crypto.randomUUID());
+  });
   return entry;
 };
 
@@ -412,7 +603,7 @@ type CachedImageEntryWithContentType = CachedImageEntry & {
 const shouldNormalizeCachedEntry = (
   entry: CachedImageEntry | null,
 ): entry is CachedImageEntryWithContentType => {
-  if (!entry?.imagePath || !entry?.meta?.contentType) return false;
+  if (!entry?.imagePath || !entry.meta.contentType) return false;
   if (!OPTIMIZABLE_CONTENT_TYPES.has(entry.meta.contentType)) return false;
   const profile = IMAGE_PROFILES[normalizeImageProfile(entry.meta.profile)];
   return entry.meta.contentType !== "image/webp" || Number(entry.meta.size || 0) > profile.maxBytes;
@@ -424,17 +615,29 @@ export const inspectImageBuffer = async (buffer: Uint8Array, contentType: string
   }
   const expectedFormats = IMAGE_FORMATS_BY_CONTENT_TYPE[contentType];
 
-  let metadata;
+  let metadata: { width?: number; height?: number; format?: string };
   try {
-    const sharp = await getSharp();
-    metadata = await sharp(buffer, {
-      animated: false,
-      limitInputPixels: MAX_SOURCE_IMAGE_PIXELS,
-    }).metadata();
+    if (shouldOffloadMedia()) {
+      const encoded = Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength).toString(
+        "base64",
+      );
+      metadata = await requestMediaWorker("inspectImage", [encoded, MAX_SOURCE_IMAGE_PIXELS]);
+    } else {
+      const sharp = await getSharp();
+      metadata = await sharp(buffer, {
+        animated: false,
+        limitInputPixels: MAX_SOURCE_IMAGE_PIXELS,
+      }).metadata();
+    }
   } catch {
     throw new Error("Invalid or oversized image data");
   }
-  if (!metadata.width || !metadata.height || !expectedFormats.has(metadata.format)) {
+  if (
+    !metadata.width ||
+    !metadata.height ||
+    !metadata.format ||
+    !expectedFormats.has(metadata.format)
+  ) {
     throw new Error("Image data does not match its content type");
   }
   return metadata;
@@ -450,11 +653,91 @@ export const optimizeImageBuffer = async <B extends Uint8Array>(
   }
   const profile = IMAGE_PROFILES[normalizeImageProfile(imageProfile)];
 
+  let optimizedBuffer: Buffer;
+  if (shouldOffloadMedia()) {
+    const encoded = Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength).toString(
+      "base64",
+    );
+    const result = await requestMediaWorker("optimizeImage", [
+      encoded,
+      profile.maxPx,
+      profile.quality,
+      MAX_SOURCE_IMAGE_PIXELS,
+    ]);
+    optimizedBuffer = Buffer.from(result, "base64");
+  } else {
+    const sharp = await getSharp();
+    optimizedBuffer = await sharp(buffer, {
+      animated: false,
+      limitInputPixels: MAX_SOURCE_IMAGE_PIXELS,
+    })
+      .rotate()
+      .resize({
+        width: profile.maxPx,
+        height: profile.maxPx,
+        fit: "inside",
+        withoutEnlargement: true,
+      })
+      .webp({ quality: profile.quality })
+      .toBuffer();
+  }
+
+  return { buffer: optimizedBuffer, contentType: "image/webp" };
+};
+
+const inspectAndOptimizeInWorker = async <B extends Uint8Array>(
+  buffer: B,
+  contentType: string,
+  expectedFormats: Set<string>,
+  optimize: boolean,
+  profile: (typeof IMAGE_PROFILES)[keyof typeof IMAGE_PROFILES],
+) => {
+  const encoded = Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength).toString(
+    "base64",
+  );
+  let result: Awaited<ReturnType<typeof requestMediaWorker<"inspectAndOptimizeImage">>>;
+  try {
+    result = await requestMediaWorker("inspectAndOptimizeImage", [
+      encoded,
+      [...expectedFormats],
+      optimize,
+      profile.maxPx,
+      profile.quality,
+      MAX_SOURCE_IMAGE_PIXELS,
+    ]);
+  } catch {
+    throw new Error("Invalid or oversized image data");
+  }
+  if (result.mismatch) throw new Error("Image data does not match its content type");
+  if (!optimize || !result.optimizedBase64) return { buffer, contentType };
+  return { buffer: Buffer.from(result.optimizedBase64, "base64"), contentType: "image/webp" };
+};
+
+const inspectAndOptimizeLocally = async <B extends Uint8Array>(
+  buffer: B,
+  contentType: string,
+  expectedFormats: Set<string>,
+  optimize: boolean,
+  profile: (typeof IMAGE_PROFILES)[keyof typeof IMAGE_PROFILES],
+) => {
   const sharp = await getSharp();
-  const optimizedBuffer = await sharp(buffer, {
-    animated: false,
-    limitInputPixels: MAX_SOURCE_IMAGE_PIXELS,
-  })
+  const image = sharp(buffer, { animated: false, limitInputPixels: MAX_SOURCE_IMAGE_PIXELS });
+  let metadata: { width?: number; height?: number; format?: string };
+  try {
+    metadata = await image.metadata();
+  } catch {
+    throw new Error("Invalid or oversized image data");
+  }
+  if (
+    !metadata.width ||
+    !metadata.height ||
+    !metadata.format ||
+    !expectedFormats.has(metadata.format)
+  ) {
+    throw new Error("Image data does not match its content type");
+  }
+  if (!optimize) return { buffer, contentType };
+  const optimizedBuffer = await image
     .rotate()
     .resize({
       width: profile.maxPx,
@@ -464,12 +747,35 @@ export const optimizeImageBuffer = async <B extends Uint8Array>(
     })
     .webp({ quality: profile.quality })
     .toBuffer();
-
   return { buffer: optimizedBuffer, contentType: "image/webp" };
+};
+
+export const inspectAndOptimizeImageBuffer = async <B extends Uint8Array>(
+  buffer: B,
+  contentType: string,
+  imageProfile = "library",
+) => {
+  if (!isOwnKey(IMAGE_FORMATS_BY_CONTENT_TYPE, contentType)) {
+    throw new Error("Unsupported image content type");
+  }
+  const expectedFormats = IMAGE_FORMATS_BY_CONTENT_TYPE[contentType];
+  const optimize = OPTIMIZABLE_CONTENT_TYPES.has(contentType);
+  const profile = IMAGE_PROFILES[normalizeImageProfile(imageProfile)];
+  return shouldOffloadMedia()
+    ? inspectAndOptimizeInWorker(buffer, contentType, expectedFormats, optimize, profile)
+    : inspectAndOptimizeLocally(buffer, contentType, expectedFormats, optimize, profile);
 };
 
 export const resizeImageFile = (filePath: string, width: number) =>
   resizeQueue.add(async () => {
+    if (shouldOffloadMedia()) {
+      const result = await requestMediaWorker("resizeImageFile", [
+        filePath,
+        width,
+        MAX_SOURCE_IMAGE_PIXELS,
+      ]);
+      return result ? Buffer.from(result, "base64") : null;
+    }
     const sharp = await getSharp();
     const image = sharp(filePath, { animated: false, limitInputPixels: MAX_SOURCE_IMAGE_PIXELS });
     const { width: sourceWidth = 0, height: sourceHeight = 0 } = await image.metadata();
@@ -525,10 +831,62 @@ const parseSafeRemoteUrl = (value: string, baseUrl?: string | URL) => {
   return parsed;
 };
 
-const readBoundedResponse = async (response: Response | UndiciResponse) => {
+type RemoteImageResponse = {
+  status: number;
+  ok: boolean;
+  headers: Headers;
+  body: AsyncIterable<Uint8Array> | null;
+  cancel: () => Promise<void> | void;
+};
+
+const fetchImageHopViaNode = (
+  url: URL,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<RemoteImageResponse> =>
+  new Promise((resolve, reject) => {
+    const isHttps = url.protocol === "https:";
+    const transport = isHttps ? nodeHttps : nodeHttp;
+    const req = transport.request(
+      url,
+      {
+        method: "GET",
+        headers,
+        signal,
+        agent: isHttps ? imageProxyHttpsAgent : imageProxyHttpAgent,
+        lookup: safeLookup,
+      },
+      (res) => {
+        const responseHeaders = new Headers();
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (value === undefined) continue;
+          if (Array.isArray(value)) {
+            for (const entry of value) responseHeaders.append(key, entry);
+          } else {
+            responseHeaders.set(key, value);
+          }
+        }
+        const status = res.statusCode ?? 0;
+        resolve({
+          status,
+          ok: status >= 200 && status < 300,
+          headers: responseHeaders,
+          body: res,
+          cancel: () => {
+            res.resume();
+            res.destroy();
+          },
+        });
+      },
+    );
+    req.on("error", (error) => reject(new TypeError("fetch failed", { cause: error })));
+    req.end();
+  });
+
+const readBoundedResponse = async (response: RemoteImageResponse) => {
   const contentLength = response.headers.get("content-length");
   if (contentLength && Number(contentLength) > MAX_SOURCE_IMAGE_BYTES) {
-    await response.body?.cancel();
+    await response.cancel();
     throw new Error("Upstream image exceeds the size limit");
   }
 
@@ -539,6 +897,7 @@ const readBoundedResponse = async (response: Response | UndiciResponse) => {
     const buffer = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     totalBytes += buffer.length;
     if (totalBytes > MAX_SOURCE_IMAGE_BYTES) {
+      await response.cancel();
       throw new Error("Upstream image exceeds the size limit");
     }
     chunks.push(buffer);
@@ -560,22 +919,34 @@ const fetchRemoteImageOnce = async (sourceUrl: string) => {
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
   try {
+    const headers = {
+      Accept: "image/avif,image/webp,image/apng,image/svg+xml,image/png,image/jpeg,image/gif",
+      "Accept-Encoding": "identity",
+      "User-Agent": "Aurral Local Image Cache",
+    };
     for (let redirectCount = 0; redirectCount <= MAX_REDIRECTS; redirectCount += 1) {
-      const requestFetch = usesNativeFetch() ? undiciFetch : globalThis.fetch;
-      const response = await requestFetch(currentUrl, {
-        redirect: "manual",
-        signal: controller.signal,
-        dispatcher: imageProxyDispatcher,
-        headers: {
-          Accept: "image/avif,image/webp,image/apng,image/svg+xml,image/png,image/jpeg,image/gif",
-          "Accept-Encoding": "identity",
-          "User-Agent": "Aurral Local Image Cache",
-        },
-      });
+      const requestHeaders = headersForHost(currentUrl.hostname, headers);
+      let response: RemoteImageResponse;
+      if (usesNativeFetch()) {
+        response = await fetchImageHopViaNode(currentUrl, requestHeaders, controller.signal);
+      } else {
+        const fetched = await globalThis.fetch(currentUrl, {
+          redirect: "manual",
+          signal: controller.signal,
+          headers: requestHeaders,
+        });
+        response = {
+          status: fetched.status,
+          ok: fetched.ok,
+          headers: fetched.headers,
+          body: fetched.body,
+          cancel: () => fetched.body?.cancel(),
+        };
+      }
 
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         const location = response.headers.get("location");
-        await response.body?.cancel();
+        await response.cancel();
         if (!location || redirectCount === MAX_REDIRECTS) {
           throw new Error("Too many upstream image redirects");
         }
@@ -583,7 +954,7 @@ const fetchRemoteImageOnce = async (sourceUrl: string) => {
         continue;
       }
       if (!response.ok) {
-        await response.body?.cancel();
+        await response.cancel();
         throw Object.assign(
           new Error(`Upstream image request failed with status ${response.status}`),
           { status: response.status },
@@ -593,13 +964,12 @@ const fetchRemoteImageOnce = async (sourceUrl: string) => {
       const [mediaType = ""] = String(response.headers.get("content-type") || "").split(";");
       const contentType = mediaType.trim().toLowerCase();
       if (!isOwnKey(IMAGE_FORMATS_BY_CONTENT_TYPE, contentType)) {
-        await response.body?.cancel();
+        await response.cancel();
         throw new Error("Upstream response is not a supported image");
       }
 
       const buffer = await readBoundedResponse(response);
-      const metadata = await inspectImageBuffer(buffer, contentType);
-      return { buffer, contentType, metadata };
+      return { buffer, contentType };
     }
   } finally {
     clearTimeout(timer);
@@ -608,7 +978,13 @@ const fetchRemoteImageOnce = async (sourceUrl: string) => {
   throw new Error("Too many upstream image redirects");
 };
 
-export const fetchRemoteImage = async (sourceUrl: string) => {
+const fetchRemoteImageRaw = async (sourceUrl: string) => {
+  const preferred = preferredImage(sourceUrl);
+  if (preferred !== sourceUrl) {
+    try {
+      return await fetchRemoteImageOnce(preferred);
+    } catch {}
+  }
   try {
     return await fetchRemoteImageOnce(sourceUrl);
   } catch (error) {
@@ -622,10 +998,16 @@ export const fetchRemoteImage = async (sourceUrl: string) => {
   }
 };
 
+export const fetchRemoteImage = async (sourceUrl: string) => {
+  const { buffer, contentType } = await fetchRemoteImageRaw(sourceUrl);
+  const metadata = await inspectImageBuffer(buffer, contentType);
+  return { buffer, contentType, metadata };
+};
+
 export const fetchOptimizedImage = (sourceUrl: string) =>
   imageWorkQueue.add(async () => {
-    const image = await fetchRemoteImage(normalizeKnownImageUrl(sourceUrl));
-    return optimizeImageBuffer(image.buffer, image.contentType);
+    const image = await fetchRemoteImageRaw(normalizeKnownImageUrl(sourceUrl));
+    return inspectAndOptimizeImageBuffer(image.buffer, image.contentType);
   });
 
 const fetchAndCacheImage = (sourceUrl: string, imageProfile = "library") =>
@@ -640,8 +1022,12 @@ const fetchAndWriteImage = async (sourceUrl: string, imageProfile = "library") =
   }
   const profile = normalizeImageProfile(imageProfile);
 
-  const sourceImage = await fetchRemoteImage(normalizedSourceUrl);
-  const optimized = await optimizeImageBuffer(sourceImage.buffer, sourceImage.contentType, profile);
+  const sourceImage = await fetchRemoteImageRaw(normalizedSourceUrl);
+  const optimized = await inspectAndOptimizeImageBuffer(
+    sourceImage.buffer,
+    sourceImage.contentType,
+    profile,
+  );
 
   return writeCacheEntry(
     buildImageCacheKey(normalizedSourceUrl, profile),
@@ -657,43 +1043,54 @@ export const findCachedImageUrl = (sourceUrl: string) => {
   return entry?.imagePath && fs.existsSync(entry.imagePath) ? entry.localUrl : null;
 };
 
+const hasExistingCachedFile = (
+  entry: CachedImageEntry | null | undefined,
+): entry is CachedImageEntry => Boolean(entry?.imagePath && fs.existsSync(entry.imagePath));
+
+const readMetaSourceUrl = (cacheKey: string) => {
+  const meta = _readCacheMetadata(path.join(IMAGE_PROXY_DIR, `${cacheKey}.json`));
+  const sourceUrl = normalizeKnownImageUrl(meta?.sourceUrl) || meta?.sourceUrl || null;
+  return { meta, sourceUrl };
+};
+
+const isClientOnlyImageUrl = (value: string) =>
+  value.startsWith("/") || value.startsWith("data:") || value.startsWith("blob:");
+
+async function warmLocalCachedImage(
+  cacheKey: string,
+  profile: ReturnType<typeof normalizeImageProfile>,
+) {
+  await awaitCacheIndexReady();
+  const cachedLocal = getCachedEntryFromKey(cacheKey);
+  if (hasExistingCachedFile(cachedLocal)) {
+    return normalizeCachedEntryIfNeeded(cachedLocal);
+  }
+  const { sourceUrl } = readMetaSourceUrl(cacheKey);
+  if (sourceUrl) return fetchAndCacheImage(sourceUrl, profile);
+  throw new Error("Missing local cached image");
+}
+
 export const warmImageProxy = async (sourceUrl: string, imageProfile = "library") => {
   const profile = normalizeImageProfile(imageProfile);
   const cacheKeyFromLocalUrl = getCacheKeyFromLocalUrl(sourceUrl);
-  if (cacheKeyFromLocalUrl) {
-    await awaitCacheIndexReady();
-    const cachedLocal = getCachedEntryFromKey(cacheKeyFromLocalUrl);
-    if (cachedLocal?.imagePath && fs.existsSync(cachedLocal.imagePath)) {
-      if (normalizeImageProfile(cachedLocal.meta?.profile) === profile) {
-        return normalizeCachedEntryIfNeeded(cachedLocal);
-      }
-      const sourceFromMeta =
-        normalizeKnownImageUrl(cachedLocal.meta?.sourceUrl) || cachedLocal.meta?.sourceUrl || null;
-      if (sourceFromMeta) {
-        return fetchAndCacheImage(sourceFromMeta, profile);
-      }
-      return cachedLocal;
-    }
-    const meta = _readCacheMetadata(path.join(IMAGE_PROXY_DIR, `${cacheKeyFromLocalUrl}.json`));
-    const sourceFromMeta = normalizeKnownImageUrl(meta?.sourceUrl) || meta?.sourceUrl || null;
-    if (sourceFromMeta) {
-      return fetchAndCacheImage(sourceFromMeta, profile);
-    }
-    throw new Error("Missing local cached image");
-  }
+  if (cacheKeyFromLocalUrl) return warmLocalCachedImage(cacheKeyFromLocalUrl, profile);
 
   const normalizedSourceUrl = normalizeKnownImageUrl(sourceUrl);
-  if (!normalizedSourceUrl) {
-    throw new Error("Missing source image URL");
-  }
+  if (!normalizedSourceUrl) throw new Error("Missing source image URL");
 
   const cached = getCachedEntry(normalizedSourceUrl, profile);
-  if (cached?.isFresh) {
-    return normalizeCachedEntryIfNeeded(cached);
-  }
-
+  if (cached?.isFresh) return normalizeCachedEntryIfNeeded(cached);
   return fetchAndCacheImage(normalizedSourceUrl, profile);
 };
+
+async function tryWarmImageProxyUrl(url: string, imageProfile: string) {
+  try {
+    const entry = await warmImageProxy(url, imageProfile);
+    return entry.localUrl || null;
+  } catch {
+    return null;
+  }
+}
 
 export const warmPublicImageUrl = async (
   sourceUrl: string | null | undefined,
@@ -701,35 +1098,26 @@ export const warmPublicImageUrl = async (
 ) => {
   const normalized = String(sourceUrl || "").trim();
   if (!normalized || normalized === "NOT_FOUND") return null;
-  if (isImageProxyLocalUrl(normalized)) {
-    try {
-      const entry = await warmImageProxy(normalized, imageProfile);
-      return entry?.localUrl || null;
-    } catch {
-      return null;
-    }
-  }
+  if (isImageProxyLocalUrl(normalized)) return tryWarmImageProxyUrl(normalized, imageProfile);
   const src = normalized.match(/\/api\/image-proxy\?src=([^&]+)/i)?.[1];
   const remote = src ? decodeURIComponent(src) : normalized;
-  if (
-    !remote ||
-    remote.startsWith("/") ||
-    remote.startsWith("data:") ||
-    remote.startsWith("blob:")
-  ) {
-    return remote || null;
-  }
-  try {
-    const entry = await warmImageProxy(remote, imageProfile);
-    return entry?.localUrl || null;
-  } catch {
-    return null;
-  }
+  if (!remote || isClientOnlyImageUrl(remote)) return remote || null;
+  return tryWarmImageProxyUrl(remote, imageProfile);
 };
 
 export const buildImageProxyUrl = (sourceUrl: string | null | undefined) => {
   return buildStableImageProxyUrl(sourceUrl);
 };
+
+function decodeProxySrcUrl(normalized: string) {
+  const src = normalized.match(/\/api\/image-proxy\?src=([^&]+)/i)?.[1];
+  if (!src) return normalized;
+  try {
+    return decodeURIComponent(src);
+  } catch {
+    return null;
+  }
+}
 
 export const buildStableImageProxyUrl = (sourceUrl: string | null | undefined): string | null => {
   const normalized = normalizeKnownImageUrl(sourceUrl);
@@ -737,31 +1125,19 @@ export const buildStableImageProxyUrl = (sourceUrl: string | null | undefined): 
 
   const localKey = getCacheKeyFromLocalUrl(normalized);
   if (localKey) {
-    const meta = _readCacheMetadata(path.join(IMAGE_PROXY_DIR, `${localKey}.json`));
-    const sourceFromMeta = normalizeKnownImageUrl(meta?.sourceUrl) || meta?.sourceUrl || null;
+    const { sourceUrl: sourceFromMeta } = readMetaSourceUrl(localKey);
     return sourceFromMeta ? buildStableImageProxyUrl(sourceFromMeta) : null;
   }
 
-  const src = normalized.match(/\/api\/image-proxy\?src=([^&]+)/i)?.[1];
-  let remote = normalized;
-  if (src) {
-    try {
-      remote = decodeURIComponent(src);
-    } catch {
-      return normalized;
-    }
-  }
-  if (remote.startsWith("/") || remote.startsWith("data:") || remote.startsWith("blob:")) {
-    return normalized;
-  }
+  const remote = decodeProxySrcUrl(normalized);
+  if (!remote || isClientOnlyImageUrl(remote)) return normalized;
 
   try {
     const parsed = new URL(remote);
-    if (!["http:", "https:"].includes(parsed.protocol)) return normalized;
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return normalized;
   } catch {
     return normalized;
   }
-
   return remote;
 };
 
@@ -772,21 +1148,18 @@ export const findCachedImage = async (rawKey: string) => {
   const cacheKey = hash.toLowerCase();
   await awaitCacheIndexReady();
   let cached = getCachedEntryFromKey(cacheKey);
-  if (!cached?.imagePath || !fs.existsSync(cached.imagePath)) {
-    const meta = _readCacheMetadata(path.join(IMAGE_PROXY_DIR, `${cacheKey}.json`));
-    const sourceFromMeta = normalizeKnownImageUrl(meta?.sourceUrl) || meta?.sourceUrl || null;
-    if (sourceFromMeta) {
-      try {
-        cached = await fetchAndCacheImage(sourceFromMeta, meta?.profile);
-      } catch {}
+  if (!hasExistingCachedFile(cached)) {
+    const { meta, sourceUrl } = readMetaSourceUrl(cacheKey);
+    if (sourceUrl) {
+      cached = await fetchAndCacheImage(sourceUrl, meta?.profile).catch(() => null);
     }
   }
-  if (!cached?.imagePath || !fs.existsSync(cached.imagePath)) return null;
+  if (!hasExistingCachedFile(cached)) return null;
   try {
     cached = await normalizeCachedEntryIfNeeded(cached);
   } catch {
     return null;
   }
-  touchCacheEntry(cached.imagePath);
+  touchCacheEntry(cached.cacheKey, cached.imagePath);
   return cached;
 };

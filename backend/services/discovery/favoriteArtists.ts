@@ -1,25 +1,20 @@
 import { db } from "../../config/db-sqlite.ts";
 import type { LibraryArtistsRow, LibraryTracksRow } from "../../db/rows.ts";
 import { withoutFeaturedArtists } from "../trackMatching/titleText.ts";
-import { isVariousArtistsCredit } from "../../../lib/artistCredit.ts";
+import { resolveTrackPerformer } from "../../../lib/artistCredit.ts";
 
-const favoriteCreditsStmt = db.prepare<
-  [{ userId: number }],
-  {
-    name: LibraryArtistsRow["name"] | null;
-    mbid: LibraryArtistsRow["mbid"];
-    artist_name: LibraryTracksRow["artist_name"];
-  }
->(`
-  SELECT artist.name, artist.mbid, NULL AS artist_name
+export const FAVORITE_CREDITS_SQL = `
+  SELECT coalesce(artist.name,json_extract(star.catalog_json,'$.name')) AS name,
+         coalesce(artist.mbid,json_extract(star.catalog_json,'$.id')) AS mbid, NULL AS artist_name
   FROM subsonic_stars AS star
-  JOIN library_artists AS artist ON artist.identity_key = star.entity_key
+  LEFT JOIN library_artists AS artist ON artist.identity_key = star.entity_key
   WHERE star.user_id = @userId AND star.entity_kind = 'artist'
   UNION ALL
-  SELECT artist.name, artist.mbid, NULL
+  SELECT coalesce(artist.name,json_extract(star.catalog_json,'$.artistName')),
+         coalesce(artist.mbid,json_extract(star.catalog_json,'$.artistId')), NULL
   FROM subsonic_stars AS star
-  JOIN library_albums AS album ON album.identity_key = star.entity_key
-  JOIN library_artists AS artist ON artist.id = album.artist_id
+  LEFT JOIN library_albums AS album ON album.identity_key = star.entity_key
+  LEFT JOIN library_artists AS artist ON artist.id = album.artist_id
   WHERE star.user_id = @userId AND star.entity_kind = 'album'
   UNION ALL
   SELECT artist.name, artist.mbid, track.artist_name
@@ -34,17 +29,25 @@ const favoriteCreditsStmt = db.prepare<
     LIMIT 1
   )
   WHERE star.user_id = @userId AND star.entity_kind = 'song'
-`);
+`;
+
+const favoriteCreditsStmt = db.prepare<
+  [{ userId: number }],
+  {
+    name: LibraryArtistsRow["name"] | null;
+    mbid: LibraryArtistsRow["mbid"];
+    artist_name: LibraryTracksRow["artist_name"];
+  }
+>(FAVORITE_CREDITS_SQL);
 
 // A starred song on a compilation counts for its performer, not "Various Artists".
 export const getTopFavoriteArtists = (userId: number, limit: number) => {
   const credits = favoriteCreditsStmt.all({ userId }).flatMap((row) => {
-    const performer = withoutFeaturedArtists(row.artist_name);
-    const { artistName, mbid } =
-      performer && (!row.name || isVariousArtistsCredit(row.name, row.mbid))
-        ? { artistName: performer, mbid: null }
-        : { artistName: row.name, mbid: row.mbid };
-    return artistName && !isVariousArtistsCredit(artistName, mbid) ? [{ artistName, mbid }] : [];
+    const performer = resolveTrackPerformer(
+      { artistName: withoutFeaturedArtists(row.artist_name) },
+      { artistName: row.name, artistMbid: row.mbid },
+    );
+    return performer.name ? [{ artistName: performer.name, mbid: performer.mbid }] : [];
   });
   const mbidByName = new Map(
     credits.flatMap(({ artistName, mbid }) => (mbid ? [[artistName.toLowerCase(), mbid]] : [])),

@@ -1,199 +1,114 @@
-import { useMemo, useState } from "react";
-import { RefreshCw } from "../../../components/icons";
-import { DotLoader } from "../../../components/DotLoader";
+import { type ReactNode, useMemo } from "react";
 import { useActiveDownloads } from "../../../hooks/useActiveDownloads";
-import { getReleaseGroupLink } from "../../../utils/searchNavigation";
-import {
-  getReleaseMetric,
-  getPopularReleaseGroups,
-  getReleaseGroupCoverUrl,
-  type LibraryReleaseGroup,
-  type ReleaseGroup,
-} from "../utils";
-import type { ArtistDetailsResponse } from "../../../utils/api/endpoints/artists.ts";
+import { useCatalogPlayback } from "../../../hooks/useCatalogPlayback";
+import { getPopularReleaseGroups, type LibraryReleaseGroup } from "../utils";
+import type { ArtistDetails } from "../hooks/useArtistDetails";
 import type { ArtistDetailsLibrary } from "../hooks/useArtistDetailsLibrary";
-import { useArtistReleaseShelf } from "../hooks/useResponsiveReleaseLimit";
+import type { LocalArtist } from "../../library/useLibraryArtist";
+import { useArtistReleaseShelf } from "../../../hooks/useCatalogColumns";
+import { CatalogShelf } from "../../../components/CatalogShelf";
 import RouteLink from "../../../components/RouteLink";
-import { albumPath } from "../../../../../lib/albumPath.ts";
-import { preferStudioReleases } from "../releaseFilters.ts";
+import { matchesDiscographyTab } from "../releaseFilters.ts";
 import { ArtistReleaseCard } from "./ArtistReleaseCard";
+import {
+  CollectionSectionHeading,
+  collectionSectionView,
+} from "../../../components/CollectionSectionHeading";
+import { DotLoader } from "../../../components/DotLoader";
 
-const viewModes = [
-  { value: "popular", label: "Popular" },
-  { value: "albums", label: "Albums" },
-  { value: "singles", label: "Singles and EPs" },
-  { value: "compilations", label: "Compilations" },
-  { value: "library", label: "In Library" },
-] as const;
-
-type ReleaseViewMode = (typeof viewModes)[number]["value"];
-
-const sortLatest = <T extends ReleaseGroup>(items: T[]): T[] =>
-  [...items].sort((a, b) =>
-    String(b["first-release-date"] || "").localeCompare(String(a["first-release-date"] || "")),
+function catalogAvailable(
+  mbid: string | undefined,
+  artist: ArtistDetails,
+  loading: boolean,
+  owned: boolean,
+) {
+  return Boolean(
+    mbid && (loading || owned || artist["release-groups"]?.length || artist.hasArchive),
   );
-
-const releasesForMode = (
-  releaseGroups: LibraryReleaseGroup[],
-  libraryReleaseGroups: LibraryReleaseGroup[],
-  viewMode: ReleaseViewMode,
-) => {
-  if (viewMode === "library") return libraryReleaseGroups;
-  return preferStudioReleases(releaseGroups, viewMode === "popular" ? "all" : viewMode);
-};
+}
 
 export function ArtistDetailsReleaseGroups({
   artist,
-  loadingReleases,
+  mbid,
+  local,
+  loading,
   artistCoverImage,
-  getAlbumStatus,
-  libraryReleaseGroups,
-  missingDownloadCount,
-  reSearchingMissingAlbums,
-  onReSearchMissingDownloads,
+  library,
+  ownedReleases,
   canAddAlbum,
-  handleRequestAlbum,
-  requestingAlbum,
-  artistName,
-  viewAllLink,
+  owned,
+  onChange,
 }: {
-  artist: Partial<ArtistDetailsResponse>;
-  loadingReleases?: boolean;
+  artist: ArtistDetails;
+  mbid?: string;
+  local?: LocalArtist;
+  loading: boolean;
   artistCoverImage: string | null | undefined;
-  getAlbumStatus: ArtistDetailsLibrary["getAlbumStatus"];
-  libraryReleaseGroups: LibraryReleaseGroup[];
-  missingDownloadCount: number;
-  reSearchingMissingAlbums: boolean;
-  onReSearchMissingDownloads: (() => void) | null;
+  library: ArtistDetailsLibrary;
+  ownedReleases: LibraryReleaseGroup[];
   canAddAlbum: boolean;
-  handleRequestAlbum: ArtistDetailsLibrary["handleRequestAlbum"];
-  requestingAlbum: string | null;
-  artistName: string;
-  viewAllLink: { to: string; state?: object };
+  owned: boolean;
+  onChange: (owned: boolean) => void;
 }) {
+  const playbackFor = useCatalogPlayback();
   const { isAlbumDownloading } = useActiveDownloads();
-  const [selectedViewMode, setViewMode] = useState<ReleaseViewMode>("popular");
   const [releaseGridRef, previewLimit] = useArtistReleaseShelf();
-  const releaseGroups = useMemo(() => artist["release-groups"] || [], [artist]);
-  const hasLibrary = libraryReleaseGroups.length > 0;
-  const viewMode: ReleaseViewMode =
-    selectedViewMode === "library" && !hasLibrary
-      ? "popular"
-      : hasLibrary && !loadingReleases && releaseGroups.length === 0
-        ? "library"
-        : selectedViewMode;
-  const counts = useMemo(
-    () =>
-      Object.fromEntries(
-        viewModes.map(({ value }) => [
-          value,
-          releasesForMode(releaseGroups, libraryReleaseGroups, value).length,
-        ]),
-      ) as Record<ReleaseViewMode, number>,
-    [libraryReleaseGroups, releaseGroups],
+  const releases = artist["release-groups"];
+  const hasCatalog = catalogAvailable(mbid, artist, loading, owned);
+  const hasLibrary = local ? Boolean(local.albums.length) : ownedReleases.length > 0;
+  const view = collectionSectionView(
+    owned,
+    hasCatalog ? "Albums" : undefined,
+    hasLibrary ? "In Library" : undefined,
   );
-  const visibleReleaseGroups = useMemo(() => {
-    const releases = releasesForMode(releaseGroups, libraryReleaseGroups, viewMode);
-    return viewMode === "popular"
-      ? getPopularReleaseGroups(releases, previewLimit)
-      : sortLatest(releases).slice(0, previewLimit);
-  }, [libraryReleaseGroups, previewLimit, releaseGroups, viewMode]);
+  const showOwned = view.owned;
+  const albums = useMemo(
+    () => releases?.filter((release) => matchesDiscographyTab(release, "albums")) ?? [],
+    [releases],
+  );
+  const visible = useMemo(() => {
+    if (showOwned) return ownedReleases;
+    return getPopularReleaseGroups(albums.length ? albums : (releases ?? []), previewLimit);
+  }, [albums, releases, ownedReleases, previewLimit, showOwned]);
+  if (view.empty) return null;
 
-  if (releaseGroups.length === 0 && !hasLibrary && !loadingReleases) return null;
-
-  const showFindMissing =
-    onReSearchMissingDownloads && (missingDownloadCount > 0 || reSearchingMissingAlbums);
-  const missingLabel = `Find ${missingDownloadCount} missing album${missingDownloadCount === 1 ? "" : "s"}`;
-
+  const cards = visible.map((release) => (
+    <ArtistReleaseCard
+      key={release.id}
+      releaseGroup={release}
+      artist={{ id: mbid, name: artist.name || "" }}
+      playbackFor={playbackFor}
+      fallbackCoverUrl={artistCoverImage}
+      type={showOwned || !albums.length ? release["primary-type"] : null}
+      status={library.getAlbumStatus(release.id)}
+      busy={library.requestingAlbum === release.id || isAlbumDownloading(release.id)}
+      onDownload={
+        canAddAlbum ? () => library.handleRequestAlbum(release.id, release.title ?? "") : null
+      }
+    />
+  ));
+  let content: ReactNode = <CatalogShelf ref={releaseGridRef}>{cards}</CatalogShelf>;
+  if (showOwned) content = local?.albums ?? <div className="native-library-grid">{cards}</div>;
+  else if (loading)
+    content = (
+      <div className="artist-loading">
+        <DotLoader size="xl" label={null} />
+      </div>
+    );
   return (
     <section className="artist-section">
-      <div className="artist-section-head">
-        <h2 className="artist-section-title">
-          Discography
-          {loadingReleases && <DotLoader size="sm" label={null} />}
-        </h2>
-        <div className="artist-section-head__tools">
-          {showFindMissing ? (
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm artist-find-missing"
-              onClick={onReSearchMissingDownloads}
-              disabled={reSearchingMissingAlbums}
-              aria-label={missingLabel}
-            >
-              {reSearchingMissingAlbums ? (
-                <DotLoader size="sm" label={null} />
-              ) : (
-                <RefreshCw aria-hidden="true" />
-              )}
-              <span className="artist-find-missing__long">{missingLabel}</span>
-              <span className="artist-find-missing__short">Find missing</span>
-            </button>
-          ) : null}
+      <CollectionSectionHeading {...view} onChange={onChange}>
+        {!showOwned && mbid ? (
           <RouteLink
-            to={viewMode === "library" ? `${viewAllLink.to}?tab=library` : viewAllLink.to}
-            state={viewAllLink.state}
+            to={`/artist/${mbid}/albums`}
+            state={{ artistName: artist.name, inLibrary: hasLibrary }}
             className="section-show-all"
           >
             Show all
           </RouteLink>
-        </div>
-      </div>
-
-      <div className="artist-filters" role="group" aria-label="Release types">
-        {viewModes.map((mode) =>
-          mode.value !== "popular" && counts[mode.value] === 0 ? null : (
-            <button
-              key={mode.value}
-              type="button"
-              onClick={() => setViewMode(mode.value)}
-              className="artist-filter"
-              aria-pressed={viewMode === mode.value}
-            >
-              {mode.label}
-              {mode.value === "popular" ? null : (
-                <span className="artist-filter__count">{counts[mode.value]}</span>
-              )}
-            </button>
-          ),
-        )}
-      </div>
-
-      <div
-        ref={releaseGridRef}
-        className="artist-release-row"
-        style={{ "--artist-release-columns": previewLimit }}
-      >
-        {visibleReleaseGroups.map((releaseGroup) => {
-          const coverUrl = getReleaseGroupCoverUrl(releaseGroup);
-          return (
-            <ArtistReleaseCard
-              key={releaseGroup.id}
-              releaseGroup={releaseGroup}
-              coverUrl={coverUrl}
-              fallbackCoverUrl={artistCoverImage}
-              link={
-                releaseGroup.libraryAlbumId
-                  ? { to: albumPath(releaseGroup.libraryAlbumId) }
-                  : getReleaseGroupLink(releaseGroup, {
-                      artistMbid: artist?.id,
-                      artistName: artistName || artist?.name || "",
-                      coverUrl: coverUrl || artistCoverImage || "",
-                    })
-              }
-              type={releaseGroup["primary-type"]}
-              metric={getReleaseMetric(releaseGroup)}
-              status={getAlbumStatus(releaseGroup.id)}
-              busy={requestingAlbum === releaseGroup.id || isAlbumDownloading(releaseGroup.id)}
-              onDownload={
-                canAddAlbum
-                  ? () => handleRequestAlbum(releaseGroup.id, releaseGroup.title ?? "")
-                  : null
-              }
-            />
-          );
-        })}
-      </div>
+        ) : null}
+      </CollectionSectionHeading>
+      {content}
     </section>
   );
 }

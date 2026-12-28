@@ -1,36 +1,32 @@
+import type { HistoryServerProvider } from "../../utils/api/endpoints/listeningHistory";
 import {
   Activity,
   Bell,
-  Compass,
   Database,
   Download,
-  Eye,
   Globe,
   Headphones,
+  Laptop,
   Library,
-  Link,
   Monitor,
   Puzzle,
-  SlidersHorizontal,
   User,
   Users,
 } from "../../components/icons";
 
-export const SETTINGS_SECTIONS = [
+const SETTINGS_SECTIONS = [
   { id: "profile", label: "Profile", icon: User, group: "account" },
   { id: "listening", label: "Listening", icon: Headphones, group: "account" },
   { id: "appearance", label: "Appearance", icon: Monitor, group: "account" },
-  { id: "shared-links", label: "Shared links", icon: Link, group: "account" },
-  { id: "general", label: "General", icon: SlidersHorizontal, group: "server" },
-  { id: "connect", label: "Aurral Connect", icon: Globe, group: "server" },
+  { id: "my-plugins", label: "My plugins", icon: Puzzle, group: "account" },
+  { id: "desktop", label: "Desktop", icon: Laptop, group: "account", desktopOnly: true },
+  { id: "library", label: "Library", icon: Library, group: "music" },
+  { id: "downloads", label: "Downloads", icon: Download, group: "music" },
+  { id: "connect", label: "Connect", icon: Globe, group: "server" },
   { id: "users", label: "Users", icon: Users, group: "server" },
-  { id: "library", label: "Library", icon: Library, group: "server" },
-  { id: "monitoring", label: "Monitoring", icon: Eye, group: "server" },
-  { id: "downloads", label: "Downloads", icon: Download, group: "server" },
-  { id: "discovery", label: "Discovery", icon: Compass, group: "server" },
   { id: "notifications", label: "Notifications", icon: Bell, group: "server" },
-  { id: "plugins", label: "Plugins", icon: Puzzle, group: "server", beta: true },
-  { id: "status", label: "Status", icon: Activity, group: "server" },
+  { id: "plugins", label: "Plugins", icon: Puzzle, group: "server" },
+  { id: "system", label: "System", icon: Activity, group: "server" },
   { id: "metadata", label: "Metadata", icon: Database, group: "server", hidden: true },
 ] as const;
 
@@ -40,30 +36,61 @@ export type SettingsGroupId = SettingsSection["group"];
 
 export const SETTINGS_GROUPS: readonly { id: SettingsGroupId; label: string }[] = [
   { id: "account", label: "Account" },
+  { id: "music", label: "Music" },
   { id: "server", label: "Server" },
 ];
 
-export const visibleSettingsSections = (canManageServer: boolean) =>
+const LEGACY_SECTION_ALIASES: Record<string, (item: string) => string> = {
+  "shared-links": () => "profile/shared-links",
+  general: () => "system",
+  status: (item) => (item ? `system/${item}` : "system"),
+  monitoring: (item) => (item === "excluded" ? "library/excluded" : "library/monitoring"),
+  discovery: (item) => (item ? `notifications/${item}` : "notifications"),
+};
+
+export function normalizeSettingsPath(path: string | null) {
+  if (!path) return path;
+  if (path === "appearance/themes") return "appearance";
+  const [sectionId = "", item = ""] = path.split("/");
+  const alias = Object.hasOwn(LEGACY_SECTION_ALIASES, sectionId)
+    ? LEGACY_SECTION_ALIASES[sectionId]
+    : undefined;
+  return alias ? alias(item) : path;
+}
+
+const sectionAllowed = (section: SettingsSection, canManageServer: boolean, desktop: boolean) =>
+  (section.group === "account" || canManageServer) && (!("desktopOnly" in section) || desktop);
+
+export const visibleSettingsSections = (canManageServer: boolean, desktop = false) =>
   SETTINGS_SECTIONS.filter(
-    (section) => !("hidden" in section) && (section.group === "account" || canManageServer),
+    (section) => !("hidden" in section) && sectionAllowed(section, canManageServer, desktop),
   );
 
 const findSection = (id: string) => SETTINGS_SECTIONS.find((section) => section.id === id);
 
-export function resolveSettingsPath(path: string | null, canManageServer: boolean) {
-  const [sectionId = "", item = ""] = (path || "").split("/");
+export function resolveSettingsPath(
+  path: string | null,
+  canManageServer: boolean,
+  desktop = false,
+) {
+  const normalized = normalizeSettingsPath(path);
+  const [sectionId = "", item = ""] = (normalized || "").split("/");
   const section = findSection(sectionId);
-  if (!section || (section.group === "server" && !canManageServer)) {
-    const fallback = canManageServer ? findSection("general") : undefined;
-    return { section: fallback ?? SETTINGS_SECTIONS[0], item: null };
+  if (!section || !sectionAllowed(section, canManageServer, desktop)) {
+    return { section: SETTINGS_SECTIONS[0], item: null };
   }
   return { section, item: item || null };
 }
 
 export type SettingsSearchContext = {
   canManageServer: boolean;
+  desktop: boolean;
   signInMethods: boolean;
-  sidebarArt: boolean;
+  googleOAuth: boolean;
+  friendLibraries: boolean;
+  pluginsInstalled: boolean;
+  connectEnabled: boolean;
+  historyServers: readonly HistoryServerProvider[];
 };
 
 type SettingsSearchEntry =
@@ -71,115 +98,180 @@ type SettingsSearchEntry =
   | {
       keywords?: string;
       item?: string;
-      when?: Exclude<keyof SettingsSearchContext, "canManageServer">;
+      when?: (context: SettingsSearchContext) => boolean;
+      group?: string | null;
     };
 
 const SETTINGS_SEARCH: Record<SettingsSectionId, Record<string, SettingsSearchEntry>> = {
   profile: {
-    Password: "change current new confirm local",
-    "Sign-in methods": {
-      keywords: "Google SSO OIDC single sign-on connect linked accounts",
-      when: "signInMethods",
+    "Share listening on this server": { group: null, keywords: "privacy blend sharing" },
+    "Aurral account": "aurral.org link unlink handle community publish friends",
+    Billing: {
+      item: "aurral-account",
+      keywords: "aurral.org polar subscription plan invoice cancel trial connect servers",
     },
-    "API access": "API key X-Api-Key api_key token copy rotate",
-    "aurral.org account": "link unlink handle community publish",
+    "Security & access": "API key X-Api-Key api_key token copy rotate",
+    Password: { item: "password", keywords: "change current new confirm local" },
+    "Sign-in methods": {
+      item: "sign-in",
+      keywords: "Google SSO OIDC single sign-on connect linked accounts",
+      when: (context) => context.signInMethods,
+    },
+    Devices: { item: "devices", keywords: "sessions sign out music.aurral.org subsonic connect" },
+    "Shared links": {
+      item: "shared-links",
+      keywords: "share playlist artist album revoke expire",
+    },
   },
   listening: {
-    Services: "scrobbling listening history recommendations",
-    "Discovery tastes": "mode safer balanced deeper reset more like this less like this",
+    Playback: "volume leveling replaygain loudness",
+    Recommendations: "discovery tastes reset more like this less like this",
+    "Bring your own history": {
+      item: "history",
+      keywords: "listening history services import plays",
+    },
+    Scrobbling: { item: "scrobbling", keywords: "send new plays services" },
     Blocklist: { item: "blocklist", keywords: "block unblock blocked artists genres hide" },
     ListenBrainz: { item: "listenbrainz", keywords: "scrobbling user token listening history" },
     Koito: { item: "koito", keywords: "scrobbling API key URL listening history" },
-    Spotify: { item: "spotify", keywords: "streaming history data export import zip" },
-    Navidrome: { item: "navidrome", keywords: "listening history plays import Subsonic" },
-    Plex: { item: "plex", keywords: "listening history plays import Plexamp" },
-    Jellyfin: { item: "jellyfin", keywords: "listening history plays import Playback Reporting" },
+    "Spotify or YouTube Music": {
+      item: "spotify",
+      keywords: "imported history streaming history data export import zip google takeout",
+    },
+    Navidrome: {
+      item: "navidrome",
+      when: (context) => context.historyServers.includes("navidrome"),
+      keywords: "listening history plays import Subsonic",
+    },
+    Plex: {
+      item: "plex",
+      when: (context) => context.historyServers.includes("plex"),
+      keywords: "listening history plays import Plexamp",
+    },
+    Jellyfin: {
+      item: "jellyfin",
+      when: (context) => context.historyServers.includes("jellyfin"),
+      keywords: "listening history plays import Playback Reporting",
+    },
   },
   appearance: {
     "Color scheme": "dark light system mode",
-    Theme: "presets custom colors import immersive mode artwork tint",
-    "Artist pages": "YouTube music videos hide",
-    Sidebar: { keywords: "environment art backdrop", when: "sidebarArt" },
+    Theme: "themes presets colors custom create edit",
+    "Immersive mode": { group: "Theme", keywords: "artwork tint player album colors" },
   },
-  "shared-links": {
-    "Shared links": "share playlist artist album revoke expire",
+  "my-plugins": {
+    "My plugins": "personal plugin preferences credentials accounts pin sidebar hide sections",
   },
-  general: {
-    Display: "date and time format all users",
-    "API access": "API key X-Api-Key api_key admin authentication copy rotate",
-    Backup: "back up restore export import download upload config database migrate move server",
-  },
-  connect: {
-    Connection:
-      "remote access away from home tunnel aurral.dev address subdomain music.aurral.org subsonic apps household billing subscribe trial online turn off",
-    "Server details": "server name address slug Sign in with aurral.org",
-  },
-  users: {
-    Users: "create edit add account permissions roles suspended disabled claim",
-    "Sign-in": "SSO OIDC single sign-on login form",
-    "Local network auto-login": "LAN bypass authentication",
-    "aurral.org accounts": "link publish community playlists friends Aurral Connect turn off",
-    Google: { item: "google", keywords: "OAuth sign in client ID secret redirect" },
-    "Default permissions": { item: "defaults", keywords: "new users permissions SSO register" },
+  desktop: {
+    App: "open at login startup run Aurral on this computer discord rich presence",
+    Updates: "version check for updates download restart channel stable nightly",
+    "Server on this computer":
+      "share on your network LAN address phone Subsonic server data folder",
   },
   library: {
-    "Library folder": "downloads path media root",
-    "Playlist files": "M3U Navidrome Plex Jellyfin media server playlists owner",
-    "Read-only folders": "existing music never changes",
-    "Import a folder":
-      "ingest existing music move copy hardlink keep originals fill in missing tags",
-    "Clean up Library": "rename organize tags files naming folders",
-  },
-  monitoring: {
-    "Default rules":
-      "monitor artists back catalogue discography new releases latest since year albums EPs singles live compilations soundtracks remixes demos DJ mixes mixtapes edition deluxe expanded top tracks popular",
-    "Removed from monitoring": "excluded deleted albums tracks allow again exclusions",
+    Folders: "music",
+    "Library folder": { item: "folder", keywords: "downloads path media root" },
+    "Playlist files": {
+      item: "playlist-files",
+      keywords: "M3U Navidrome Plex Jellyfin media server playlists owner",
+    },
+    "Read-only folders": { group: "Folders", keywords: "existing music never changes remove" },
+    "Add read-only folder": { item: "add-folder", keywords: "add a folder" },
+    "Friend libraries": {
+      item: "friends",
+      keywords: "friends share connect",
+      when: (context) => context.friendLibraries,
+    },
+    Tools: "",
+    "Followed artists": "monitor monitoring follow artists downloads releases exclusions",
+    "Default rules": {
+      item: "monitoring",
+      keywords:
+        "follow download rules monitor artists back catalogue discography existing and new releases only advanced latest since year albums EPs singles live compilations soundtracks remixes demos DJ mixes mixtapes edition deluxe expanded top tracks popular",
+    },
+    "Excluded music": {
+      item: "excluded",
+      keywords: "removed from monitoring excluded deleted albums tracks allow again exclusions",
+    },
+    "Import a folder": {
+      item: "import",
+      keywords:
+        "watch tracks albums monitor ingest existing music move copy hardlink keep originals fill in missing tags",
+    },
+    "Clean up Library": {
+      item: "cleanup",
+      keywords: "rename organize tags files naming folders",
+    },
   },
   downloads: {
-    "Download clients": "add client priority order reorder drag sources",
-    "Remote path mappings": "download client path mapping remote local docker",
+    "Download sources": "download clients priority order reorder drag track album priority",
+    "Add source": { item: "add-client", keywords: "add client setup" },
+    "Remote path mappings": {
+      item: "mappings",
+      keywords: "download client path mapping remote paths local docker add mapping connections",
+    },
     slskd: { item: "slskd", keywords: "Soulseek download client" },
-    NZBGet: { item: "nzbget", keywords: "Usenet download client" },
-    SABnzbd: { item: "sabnzbd", keywords: "Usenet download client" },
+    NZBGet: { item: "nzbget", keywords: "Usenet download client completed download path category" },
+    SABnzbd: { item: "sabnzbd", keywords: "Usenet download client category" },
     Tidarr: { item: "tidarr", keywords: "Tidal download client" },
-    qBittorrent: { item: "qbittorrent", keywords: "torrent download client" },
+    qBittorrent: { item: "qbittorrent", keywords: "torrent download client category" },
     "yt-dlp": { item: "ytdlp", keywords: "YouTube download client staging cookies" },
     deemix: { item: "deemix", keywords: "Deezer download client bitrate" },
     Prowlarr: {
       item: "prowlarr",
-      keywords: "indexers indexer manager search usenet torrent priority",
+      keywords: "indexers indexer manager search usenet torrent routing priority connections",
     },
-    Quality: "lossless smaller files quality preference FLAC MP3 AAC",
+    Quality: "lossless smaller files preferred quality preference custom FLAC MP3 AAC",
+    "Automatic upgrades": { group: "Quality", keywords: "upgrade tracks" },
     "Advanced quality": {
       item: "quality",
       keywords:
-        "quality profile tiers FLAC MP3 AAC M4A 128 192 256 320 bitrate hi-res allowed formats rank cutoff automatic upgrades interval",
+        "quality profile tiers FLAC MP3 AAC M4A 128 192 256 320 bitrate hi-res allowed formats rank cutoff upgrade interval exclusions",
     },
   },
-  discovery: {
-    Status: "artwork cache clear",
-    Ticketmaster: {
-      item: "ticketmaster",
-      keywords: "local shows concerts events consumer key radius",
+  connect: {
+    Connect:
+      "set up aurral connect connection remote access away from home tunnel aurral.dev address subdomain music.aurral.org subsonic apps household billing subscribe trial online turn off",
+    "Server details": {
+      keywords: "server name address slug Sign in with Aurral Connect aurral.org",
+      when: (context) => context.connectEnabled,
     },
-    News: { item: "news", keywords: "RSS articles feeds" },
+  },
+  users: {
+    Users: "create edit add account permissions roles suspended disabled claim",
+    "Sign-in & access":
+      "LAN bypass authentication local network auto-login allow aurral accounts aurral.org link publish community playlists friends Aurral Connect turn off",
+    Google: {
+      item: "google",
+      keywords: "OAuth sign in client ID secret redirect SSO",
+      when: (context) => context.googleOAuth,
+    },
+    "Default permissions": { item: "defaults", keywords: "new users permissions SSO register" },
   },
   notifications: {
-    Inbox: "upcoming releases shows artist news recommended discoveries",
     Webhooks: "HTTP callbacks headers body events Gotify push ntfy Discord",
   },
   plugins: {
-    Installed: "add-ons extensions integrations download sources playlist actions updates",
-    "Install from a link": "GitHub repo zip add install plugin",
+    Installed: {
+      keywords: "add-ons extensions integrations download sources playlist actions updates",
+      when: (context) => context.pluginsInstalled,
+    },
+    Available: "official catalog plugins install community github topic",
     "Build with an agent": "MCP developer key Claude Codex prompt",
     "Safe mode": "turn off all plugins troubleshoot bug report",
   },
-  status: {
+  system: {
+    General: "date and time format all users API key X-Api-Key api_key admin authentication rotate",
+    Cache: "clear cache cached data artwork metadata discovery refresh status",
+    Backup: "back up restore export import download upload config database migrate move server",
     About:
-      "version runtime application build uptime environment platform container database path data directory",
-    Storage: { item: "storage", keywords: "disk space health free paths run checks" },
-    Tasks: { item: "tasks", keywords: "scheduled workers queue jobs running failed retry stale" },
-    Logs: { item: "logs", keywords: "errors warnings problems" },
+      "version runtime application build uptime environment platform container database path data directory supporter key donate",
+    Storage: { item: "storage", keywords: "disk space health free paths run checks status" },
+    Tasks: {
+      item: "tasks",
+      keywords: "scheduled workers queue jobs running failed retry stale status",
+    },
+    Logs: { item: "logs", keywords: "errors warnings problems status" },
   },
   metadata: {
     "Metadata server": "AurralBrainz data.aurral.org MusicBrainz provider base URL",
@@ -194,8 +286,13 @@ const normalizeSearchText = (value: string) =>
 
 export const SETTINGS_SEARCH_ITEMS = SETTINGS_SECTIONS.flatMap((section) =>
   Object.entries({ [section.label]: "", ...SETTINGS_SEARCH[section.id] }).map(([label, entry]) => {
-    const { keywords = "", item, when } = typeof entry === "string" ? { keywords: entry } : entry;
-    const group = item || label === section.label ? null : label;
+    const {
+      keywords = "",
+      item,
+      when,
+      group = item || label === section.label ? null : label,
+    } = typeof entry === "string" ? { keywords: entry } : entry;
+    const searchText = normalizeSearchText(`${section.label} ${label} ${keywords}`);
     return {
       key: `${section.id}:${label}`,
       label,
@@ -203,8 +300,10 @@ export const SETTINGS_SEARCH_ITEMS = SETTINGS_SECTIONS.flatMap((section) =>
       path: item ? `${section.id}/${item}` : section.id,
       group,
       when,
-      labelText: normalizeSearchText(`${section.label} ${label}`),
-      searchText: normalizeSearchText(`${section.label} ${label} ${keywords}`),
+      labelText: normalizeSearchText(label),
+      labelWords: normalizeSearchText(`${section.label} ${label}`).split(" "),
+      searchText,
+      words: searchText.split(" "),
     };
   }),
 );
@@ -212,16 +311,21 @@ export const SETTINGS_SEARCH_ITEMS = SETTINGS_SECTIONS.flatMap((section) =>
 export type SettingsSearchResult = (typeof SETTINGS_SEARCH_ITEMS)[number];
 
 export function searchSettings(query: string, context: SettingsSearchContext) {
-  const terms = normalizeSearchText(query).split(" ").filter(Boolean);
-  if (!terms.length) return [];
-  const matches = (text: string) => terms.every((term) => text.includes(term));
+  const normalized = normalizeSearchText(query);
+  if (!normalized) return [];
+  const terms = normalized.split(" ");
   const hits = SETTINGS_SEARCH_ITEMS.filter(
     (item) =>
-      (item.section.group === "account" || context.canManageServer) &&
-      (!item.when || context[item.when]) &&
-      matches(item.searchText),
+      sectionAllowed(item.section, context.canManageServer, context.desktop) &&
+      (!item.when || item.when(context)) &&
+      terms.every((term) => item.searchText.includes(term)),
   );
-  const rank = (item: SettingsSearchResult) =>
-    !matches(item.labelText) ? 2 : item.label === item.section.label ? 0 : 1;
+  const rank = (item: SettingsSearchResult) => {
+    if (item.labelText === normalized) return 0;
+    if (terms.every((term) => item.labelWords.includes(term))) return 1;
+    if (terms.every((term) => item.words.includes(term))) return 2;
+    if (terms.every((term) => item.labelWords.some((word) => word.startsWith(term)))) return 3;
+    return 4;
+  };
   return hits.sort((a, b) => rank(a) - rank(b));
 }

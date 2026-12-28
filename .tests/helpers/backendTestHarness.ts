@@ -27,12 +27,13 @@ const RESET_TABLES = [
   "job_schedules",
   "slskd_transfer_history",
   "download_jobs",
-  "download_job_cancellations",
+  "rejected_download_sources",
   "download_cancellations",
   "download_provider_work",
   "share_links",
-  "inbox_items",
-  "news_articles",
+  "friend_library_downloads",
+  "friend_library_grants",
+  "connected_friend_libraries",
   "trending_chart_days",
   "trending_charts",
   "users",
@@ -44,6 +45,7 @@ const RESET_TABLES = [
   "artist_overrides",
   "library_file_operation_items",
   "library_file_operations",
+  "sound_groups",
   "library_media_files",
   "library_album_tracks",
   "library_tracks",
@@ -51,7 +53,11 @@ const RESET_TABLES = [
   "library_artists",
   "custom_artwork",
   "library_scan_runs",
+  "library_catalog_genres",
+  "library_entity_genres",
   "library_search_documents",
+  "plugin_user_settings",
+  "plugin_user_preferences",
   "plugins",
   "plugin_dev_keys",
   "settings",
@@ -89,6 +95,10 @@ export async function cleanupIsolatedState(paths: IsolatedStatePaths) {
     await shutdownJobWorkers({ timeoutMs: 5000 });
   } catch {}
   try {
+    const { closeFilePublication } = await import("../../backend/services/downloadUtils.ts");
+    await closeFilePublication();
+  } catch {}
+  try {
     const { db } = await import("../../backend/config/db-sqlite.ts");
     if (db.open) db.close();
   } catch {}
@@ -109,6 +119,7 @@ export function resetDatabase(db: Database.Database) {
   for (const table of RESET_TABLES) {
     db.prepare(`DELETE FROM ${table}`).run();
   }
+  db.prepare("UPDATE sound_index SET changes=0,indexed=0").run();
   db.prepare("INSERT INTO settings (key, value) VALUES ('schemaVersion', ?)").run(
     String(SCHEMA_VERSION),
   );

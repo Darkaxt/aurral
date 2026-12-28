@@ -78,12 +78,16 @@ test("an album grab keeps completed tracks inside its queue row until every trac
       status: "completed",
       completedAt: "2026-09-29T15:08:00Z",
       jobRemoved: index === 0,
+      canControl: true,
+      canReview: true,
     })),
   );
   assert.ok(done !== undefined);
   assert.equal(done.id, row.id);
   assert.equal(done.statusLabel, "Completed");
   assert.equal(done.jobRemoved, false);
+  assert.equal(done.canControl, false);
+  assert.equal(done.canReview, false);
   assert.deepEqual(
     done.children?.map((child) => child.jobRemoved),
     [true, false, false],
@@ -130,6 +134,12 @@ test("partial fallback, blocked review, and unavailable evidence never report a 
   assert.ok(blocked !== undefined);
   assert.equal(blocked.statusLabel, "Needs review");
   assert.equal(matchesActivityView(blocked, "queue"), true);
+  const [downloading] = groupAlbumGrabRequests(
+    fallback.map((track, index) =>
+      index === 0 ? { ...track, status: "processing", progress: 40 } : track,
+    ),
+  );
+  assert.equal(downloading?.progress, null);
   const [partial] = groupAlbumGrabRequests(fallback.filter((_, index) => index !== 1));
   assert.ok(partial !== undefined);
   assert.equal(partial.statusLabel, "Incomplete");

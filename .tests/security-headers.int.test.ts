@@ -28,7 +28,7 @@ afterAll(async () => {
   await cleanupIsolatedState(isolatedState);
 });
 
-test("CSP permits direct HTTPS artwork, generated images, and preview audio", async () => {
+test("CSP permits artwork, preview audio and WebAssembly without JavaScript evaluation", async () => {
   const response = await fetch(`http://127.0.0.1:${server.port}/api/health/live`);
   const policy = response.headers.get("content-security-policy") || "";
   const sources = (name: string) =>
@@ -36,14 +36,15 @@ test("CSP permits direct HTTPS artwork, generated images, and preview audio", as
       .trim()
       .split(/\s+/);
 
+  assert.deepEqual(sources("script-src"), ["script-src", "'self'", "'wasm-unsafe-eval'"]);
   assert.ok(sources("img-src").includes("https:"));
   assert.ok(sources("img-src").includes("blob:"));
   assert.ok(sources("media-src").includes("https:"));
 });
 
-test("CORS allows only the hosted app and configured origins on the JSON API", async () => {
+test("CORS allows only the hosted app, the desktop app, and configured origins on the JSON API", async () => {
   const url = `http://127.0.0.1:${server.port}/api/health/live`;
-  for (const origin of ["https://allowed.example", "https://music.aurral.org"]) {
+  for (const origin of ["https://allowed.example", "https://music.aurral.org", "aurral://app"]) {
     const allowed = await fetch(url, { headers: { Origin: origin } });
     assert.equal(allowed.headers.get("access-control-allow-origin"), origin);
     assert.match(allowed.headers.get("access-control-expose-headers") || "", /X-Aurral-Loudness/);
@@ -65,4 +66,14 @@ test("CORS allows only the hosted app and configured origins on the JSON API", a
     headers: { Origin: "https://music.aurral.org" },
   });
   assert.equal(page.headers.get("access-control-allow-origin"), null);
+});
+
+test("open preview and image proxy responses load in other origins' audio and img elements", async () => {
+  const policy = async (path: string) =>
+    (await fetch(`http://127.0.0.1:${server.port}${path}`)).headers.get(
+      "cross-origin-resource-policy",
+    );
+  assert.equal(await policy("/api/deezer/preview/not-a-track.mp3"), "cross-origin");
+  assert.equal(await policy("/api/image-proxy/not-an-image"), "cross-origin");
+  assert.equal(await policy("/api/health/live"), "same-origin");
 });

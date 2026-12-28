@@ -1,18 +1,10 @@
-export {
-  getTicketmasterApiKey,
-  getNewsSettings,
-  normalizeNewsFeeds,
-  normalizeNewsGroups,
-  DEFAULT_NEWS_FEEDS,
-  DEFAULT_NEWS_GROUPS,
-} from "./config.ts";
-
 export { musicbrainzGetArtistNameByMbid, musicbrainzSearchArtistsByTag } from "./musicbrainz.ts";
 
 export {
   listenbrainzRequest,
   listenbrainzSubmit,
   listenbrainzValidateToken,
+  normalizeListenbrainzBaseUrl,
 } from "./listenbrainz.ts";
 
 export {
@@ -28,8 +20,10 @@ export {
   normalizeTitle,
 } from "./deezer.ts";
 
+export { clearItunesCaches, findItunesAlbumCover, findItunesTrackPreview } from "./itunes.ts";
+
 export { resolveArtistAndAlbumMbids, resolveDeezerAlbumToMbid } from "./crossProvider.ts";
 
-export { youtubeFindTopSongVideo } from "./youtube.ts";
+export { youtubeFindArtistVideos, youtubeFindTopSongVideo } from "./youtube.ts";
 
 export { clearApiCaches } from "./clearCache.ts";

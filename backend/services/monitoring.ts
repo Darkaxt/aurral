@@ -5,8 +5,8 @@ import {
   listArtistAlbums,
 } from "./providers/metadataProvider.ts";
 
-export const RELEASE_TYPES = ["album", "ep", "single"];
-export const EXTRA_RELEASE_TYPES = [
+const RELEASE_TYPES = ["album", "ep", "single"];
+const EXTRA_RELEASE_TYPES = [
   "live",
   "compilation",
   "soundtrack",
@@ -17,13 +17,14 @@ export const EXTRA_RELEASE_TYPES = [
 ];
 const CATALOG_SCOPES = new Set(["none", "all", "since", "latest"]);
 const EDITIONS = new Set(["standard", "expanded"]);
-export const MAX_LATEST_RELEASES = 10;
-export const MAX_TOP_TRACKS = 50;
+const MAX_LATEST_RELEASES = 10;
+const MAX_TOP_TRACKS = 50;
 
-type MonitoredRelease = Pick<
+type ReleaseClassification = Pick<
   ReturnType<typeof toNormalizedArtistAlbum>,
-  "id" | "type" | "secondaryTypes" | "releaseStatuses" | "firstReleaseDate"
+  "type" | "typeKnown" | "secondaryTypes" | "releaseStatuses"
 >;
+type MonitoredRelease = ReleaseClassification & { id: string; firstReleaseDate: string | null };
 
 export type MonitorRules = {
   catalog: "none" | "all" | "since" | "latest";
@@ -56,7 +57,19 @@ export const FACTORY_MONITOR_RULES: MonitorRules = Object.freeze({
 
 export const AURRAL_ALBUM_CONDITION = `management.entity_kind = 'album'`;
 
-export const monitoredTrackCondition = (trackAlias: string) => `${trackAlias}.monitored = 1`;
+export const monitoredTrackCondition = (linkAlias: string) => `${linkAlias}.monitored = 1`;
+
+export const monitoredTrackAnywhereCondition = (trackAlias: string) => `EXISTS (
+  SELECT 1 FROM library_album_tracks AS monitored_link
+  WHERE monitored_link.track_id = ${trackAlias}.id AND monitored_link.monitored = 1
+)`;
+
+export const monitoredMediaCondition = (mediaAlias: string) => `EXISTS (
+  SELECT 1 FROM library_album_tracks AS monitored_link
+  WHERE monitored_link.track_id = ${mediaAlias}.track_id
+    AND (${mediaAlias}.album_id = monitored_link.album_id OR ${mediaAlias}.album_id IS NULL)
+    AND monitored_link.monitored = 1
+)`;
 
 type InvalidRulesMessage =
   | "Monitoring rules must be an object"
@@ -70,11 +83,15 @@ type InvalidRulesMessage =
   | `Top tracks must be between 0 and ${number}`
   | "Choose a back catalogue, new releases, or top tracks to monitor";
 
-type MonitorRulesResult =
-  | { rules: MonitorRules; error?: undefined; statusCode?: undefined; code?: undefined }
-  | { rules?: undefined; error: InvalidRulesMessage; statusCode: number; code: string };
+type MonitorRulesError = {
+  error: InvalidRulesMessage;
+  statusCode: number;
+  code: "invalid_monitor_rules";
+};
 
-const invalidRules = (message: InvalidRulesMessage) => ({
+export type MonitorRulesResult = { rules: MonitorRules } | MonitorRulesError;
+
+const invalidRules = (message: InvalidRulesMessage): MonitorRulesError => ({
   error: message,
   statusCode: 400,
   code: "invalid_monitor_rules",
@@ -93,68 +110,94 @@ const pickTypes = (value: unknown, allowed: readonly string[]) =>
     ? allowed.filter((type) => value.some((entry) => lower(entry) === type))
     : null;
 
-export function normalizeMonitorRules(value: unknown): MonitorRulesResult {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return invalidRules("Monitoring rules must be an object");
-  }
-  const input = { ...FACTORY_MONITOR_RULES, ...value };
-  if (!CATALOG_SCOPES.has(input.catalog))
+function validateCatalogSettings(
+  input: MonitorRules,
+):
+  | { catalog: MonitorRules["catalog"]; sinceYear: number | null; latestCount: number }
+  | MonitorRulesError {
+  if (!CATALOG_SCOPES.has(input.catalog)) {
     return invalidRules("Choose None, Everything, Since a year, or Latest for the back catalogue");
+  }
   const lastYear = new Date().getUTCFullYear() + 1;
-  const sinceYear = input.catalog === "since" ? Number(input.sinceYear) : null;
-  if (input.catalog === "since" && !isWholeNumber(sinceYear!, 1900, lastYear)) {
-    return invalidRules(`Choose a year between 1900 and ${lastYear}`);
+  let sinceYear: number | null = null;
+  if (input.catalog === "since") {
+    const parsedYear = Number(input.sinceYear);
+    if (!isWholeNumber(parsedYear, 1900, lastYear)) {
+      return invalidRules(`Choose a year between 1900 and ${lastYear}`);
+    }
+    sinceYear = parsedYear;
   }
   const latestCount = Number(input.latestCount);
   if (!isWholeNumber(latestCount, 1, MAX_LATEST_RELEASES)) {
     return invalidRules(`Latest must be between 1 and ${MAX_LATEST_RELEASES} releases`);
   }
-  if (typeof input.newReleases !== "boolean") return invalidRules("New releases must be on or off");
+  return { catalog: input.catalog, sinceYear, latestCount };
+}
+
+function validateReleaseTypesAndEdition(input: MonitorRules):
+  | {
+      types: readonly string[];
+      extraTypes: readonly string[];
+      edition: MonitorRules["edition"];
+      topTracks: number;
+    }
+  | MonitorRulesError {
   const types = pickTypes(input.types, RELEASE_TYPES);
   if (!types?.length) return invalidRules("Choose at least one of Album, EP, or Single");
   const extraTypes = pickTypes(input.extraTypes, EXTRA_RELEASE_TYPES);
   if (!extraTypes) return invalidRules("Unknown release type");
-  if (!EDITIONS.has(input.edition))
+  if (!EDITIONS.has(input.edition)) {
     return invalidRules("Choose Standard or Expanded for the edition");
+  }
   const topTracks = Number(input.topTracks);
   if (!isWholeNumber(topTracks, 0, MAX_TOP_TRACKS)) {
     return invalidRules(`Top tracks must be between 0 and ${MAX_TOP_TRACKS}`);
   }
-  if (input.catalog === "none" && !input.newReleases && topTracks === 0) {
+  return { types, extraTypes, edition: input.edition, topTracks };
+}
+
+export function normalizeMonitorRules(value: unknown): MonitorRulesResult {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return invalidRules("Monitoring rules must be an object");
+  }
+  const input = { ...FACTORY_MONITOR_RULES, ...value };
+  const catalogSettings = validateCatalogSettings(input);
+  if ("error" in catalogSettings) return catalogSettings;
+  if (typeof input.newReleases !== "boolean") return invalidRules("New releases must be on or off");
+  const releaseSettings = validateReleaseTypesAndEdition(input);
+  if ("error" in releaseSettings) return releaseSettings;
+  if (catalogSettings.catalog === "none" && !input.newReleases && releaseSettings.topTracks === 0) {
     return invalidRules("Choose a back catalogue, new releases, or top tracks to monitor");
   }
   return {
     rules: {
-      catalog: input.catalog,
-      sinceYear,
-      latestCount,
+      ...catalogSettings,
       newReleases: input.newReleases,
-      types,
-      extraTypes,
-      edition: input.edition,
-      topTracks,
+      ...releaseSettings,
     },
   };
 }
 
-export const storedRules = (value: unknown): MonitorRules =>
-  normalizeMonitorRules(value).rules || { ...FACTORY_MONITOR_RULES };
+export const storedRules = (value: unknown): MonitorRules => {
+  const normalized = normalizeMonitorRules(value);
+  return "rules" in normalized ? normalized.rules : { ...FACTORY_MONITOR_RULES };
+};
 
-export const sameRules = (left: unknown, right: unknown) =>
-  JSON.stringify(left) === JSON.stringify(right);
+const sameRules = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
 
-export function releaseMatchesRules(release: MonitoredRelease, rules: MonitorRules) {
-  if (!rules.types.includes(lower(release?.type))) return false;
-  const secondaryTypes = Array.isArray(release.secondaryTypes) ? release.secondaryTypes : [];
-  if (!secondaryTypes.every((type) => rules.extraTypes.includes(lower(type)))) return false;
-  const statuses = Array.isArray(release.releaseStatuses) ? release.releaseStatuses : [];
-  return statuses.length === 0 || statuses.includes("Official");
+export function releaseMatchesRules(release: ReleaseClassification, rules: MonitorRules) {
+  return (
+    release.typeKnown &&
+    release.releaseStatuses.includes("Official") &&
+    rules.types.includes(lower(release.type)) &&
+    release.secondaryTypes.every((type) => rules.extraTypes.includes(lower(type)))
+  );
 }
 
 export const isStudioAlbum = (release: MonitoredRelease) =>
-  lower(release?.type) === "album" && !(release.secondaryTypes?.length > 0);
+  lower(release.type) === "album" && release.secondaryTypes.length === 0;
 
-const releaseDate = (release: MonitoredRelease) => String(release?.firstReleaseDate || "").trim();
+const releaseDate = (release: MonitoredRelease) => String(release.firstReleaseDate || "").trim();
 
 const isoDay = (timestamp: number) => new Date(Number(timestamp) || 0).toISOString().slice(0, 10);
 
@@ -174,8 +217,12 @@ export function selectMonitoredReleases<Release extends MonitoredRelease>(
   const released = dated.filter((release) => releaseDate(release) <= catalogDay);
   const catalog = {
     all: () => [...released, ...matching.filter((release) => !releaseDate(release))],
-    since: () =>
-      released.filter((release) => Number(releaseDate(release).slice(0, 4)) >= rules.sinceYear!),
+    since: () => {
+      const sinceYear = rules.sinceYear;
+      return sinceYear == null
+        ? []
+        : released.filter((release) => Number(releaseDate(release).slice(0, 4)) >= sinceYear);
+    },
     latest: () => released.slice(-rules.latestCount),
     none: () => [],
   }[rules.catalog]();

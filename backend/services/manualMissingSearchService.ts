@@ -5,12 +5,11 @@ import {
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { getDownloadClient } from "./download/downloadClientSettings.ts";
-import {
-  getDownloadSourceStatus,
-  getEnabledDownloadSources,
-  servesRequest,
-} from "./downloadSourceService.ts";
+import { sourcesFor } from "./downloadSourceService.ts";
 import { downloadTracker, type DownloadJob } from "./downloadJobs/downloadTracker.ts";
+import { withCompilationCredit } from "./downloadJobs/compilationCredit.ts";
+import { fetchArtistAliases } from "./downloadJobs/trackSearchContext.ts";
+import { trackSearchArtist } from "./downloadJobs/trackSearchQueries.ts";
 import type { JsonObject } from "./jobs/queue.ts";
 import { contractSource } from "./download/nativeSources.ts";
 import { albumOf, isSourceContractId, resolveTrack } from "./download/sourcePipeline.ts";
@@ -23,6 +22,7 @@ const MAX_SESSIONS = 250;
 const sessions = new Map<string, ManualSearchSession>();
 const AUDIO_EXTENSIONS = new Set([
   ".aac",
+  ".aif",
   ".aiff",
   ".alac",
   ".ape",
@@ -35,10 +35,26 @@ const AUDIO_EXTENSIONS = new Set([
   ".wma",
 ]);
 
-type ManualSearchMode = "missing" | "replacement";
-type ManualSource = { id: string; label: string; source: string };
+type ManualSearchMode = "missing" | "replacement" | "review";
+type ManualSource = {
+  id: string;
+  label: string;
+  source: string;
+  input: NonNullable<DownloadSource["manualInput"]> | null;
+};
 type ManualSearchJob = Pick<DownloadJob, "id"> &
-  Partial<Pick<DownloadJob, "artistName" | "trackName" | "albumName" | "requestKind">>;
+  Partial<
+    Pick<
+      DownloadJob,
+      | "artistName"
+      | "artistAliases"
+      | "trackName"
+      | "albumName"
+      | "requestKind"
+      | "completedAt"
+      | "upgradeForJobId"
+    >
+  >;
 type ManualWorkContext = { jobId: string; playlistId: string | null };
 type RawSearchResult = JsonObject;
 type ManualResult = Awaited<ReturnType<typeof searchSource>>[number];
@@ -46,6 +62,7 @@ type ManualSearchSession = {
   actorId: string;
   jobId: string;
   mode: ManualSearchMode;
+  blockedAt: number | null;
   playlistId: string;
   sourceId: string | undefined;
   results: Map<string, ManualResult["selection"]>;
@@ -57,7 +74,7 @@ function text(value: unknown) {
 }
 
 function buildQuery(job: ManualSearchJob) {
-  return [job?.artistName, job?.trackName, job?.albumName].map(text).filter(Boolean).join(" ");
+  return [trackSearchArtist(job), job.trackName, job.albumName].map(text).filter(Boolean).join(" ");
 }
 
 function pruneSessions(now = Date.now()) {
@@ -143,19 +160,23 @@ async function searchSlskd(query: string, workContext: ManualWorkContext) {
       clearDownloadProviderWork({ provider: "slskd-search", workId: id }),
   });
   return results.filter((entry: RawSearchResult) => {
-    if (entry?.locked === true) return false;
-    return AUDIO_EXTENSIONS.has(path.extname(text(entry?.file)).toLowerCase());
+    if (entry.locked === true) return false;
+    return AUDIO_EXTENSIONS.has(path.extname(text(entry.file)).toLowerCase());
   });
 }
 
 // A track source lists the results for the track, and an album source the
 // albums that hold it.
-async function searchContractSource(source: DownloadSource, jobId: string) {
+async function searchContractSource(source: DownloadSource, jobId: string, input?: string) {
   const job = downloadTracker.getJob(jobId);
   if (!job) throw new Error("This track is no longer tracked");
   if (source.tracks) {
-    const track = resolveTrack({}, job);
-    const found = await (source.tracks.manualSearch?.(track) ??
+    const baseTrack = resolveTrack({}, job);
+    const track =
+      !baseTrack.artistAliases.length && baseTrack.artistMbid
+        ? { ...baseTrack, artistAliases: await fetchArtistAliases(baseTrack.artistMbid) }
+        : baseTrack;
+    const found = await (source.tracks.manualSearch?.(track, input) ??
       source.tracks.search(track, { upgrade: null, denied: new Set() }));
     return found.map((raw) => ({ raw, selection: { source: source.id, candidate: { raw } } }));
   }
@@ -163,7 +184,7 @@ async function searchContractSource(source: DownloadSource, jobId: string) {
   const release = await attemptRelease({}, job);
   const album = albumOf(release, job);
   const track = resolveTrack({}, job);
-  const found = await (source.albums.manualSearch?.(album, track) ??
+  const found = await (source.albums.manualSearch?.(album, track, input) ??
     source.albums.search(album, { upgrade: null, track, denied: new Set(), release }));
   return found.map((raw) => ({
     raw,
@@ -174,20 +195,33 @@ async function searchContractSource(source: DownloadSource, jobId: string) {
   }));
 }
 
-async function searchSource(source: string, query: string, workContext: ManualWorkContext) {
+async function searchSource(
+  source: string,
+  query: string,
+  workContext: ManualWorkContext,
+  input?: string,
+) {
   if (source === "slskd") return manualResults(source, await searchSlskd(query, workContext));
   const contract = contractSource(source);
-  if (contract) return searchContractSource(contract, workContext.jobId);
+  if (contract) return searchContractSource(contract, workContext.jobId, input);
   throw new Error("Unknown manual search source");
 }
 
 export function getManualDownloadSources(job: ManualSearchJob, mode: ManualSearchMode) {
-  const status = getDownloadSourceStatus();
   const sources: ManualSource[] = [];
-  if (status.slskd.configured) sources.push({ id: "slskd", label: "Soulseek", source: "slskd" });
-  for (const source of getEnabledDownloadSources()) {
-    if (contractSource(source.id) && servesRequest(source, mode === "missing" ? job : null))
-      sources.push({ id: source.id, label: source.label, source: source.id });
+  for (const source of sourcesFor(mode === "replacement" || job.upgradeForJobId ? null : job)) {
+    if (source.id === "slskd") {
+      sources.unshift({ id: source.id, label: source.label, source: source.id, input: null });
+      continue;
+    }
+    const contract = contractSource(source.id);
+    if (contract)
+      sources.push({
+        id: source.id,
+        label: source.label,
+        source: source.id,
+        input: contract.manualInput ?? null,
+      });
   }
   return sources;
 }
@@ -198,23 +232,31 @@ export async function createManualMissingSearch({
   actorId,
   mode = "missing",
   playlistId = null,
+  input,
 }: {
   job: ManualSearchJob;
   sourceId: string;
   actorId: string | number;
   mode?: ManualSearchMode;
   playlistId?: string | null;
+  input?: string;
 }) {
   pruneSessions();
   const sourceOption = getManualDownloadSources(job, mode).find(
     (entry) => entry.id === text(sourceId),
   );
   if (!sourceOption) throw new Error("That download client is not currently available");
-  const query = buildQuery(job);
+  const query = buildQuery((await withCompilationCredit(job.id)) ?? job);
   if (!query) throw new Error("This track has no searchable artist or title");
-  const found = await searchSource(sourceOption.source, query, { jobId: job.id, playlistId });
+  const found = await searchSource(
+    sourceOption.source,
+    query,
+    { jobId: job.id, playlistId },
+    (sourceOption.input && text(input)) || undefined,
+  );
   return storeManualMissingSearch({
     jobId: job.id,
+    blockedAt: job.completedAt,
     actorId,
     mode,
     playlistId,
@@ -226,6 +268,7 @@ export async function createManualMissingSearch({
 
 export function storeManualMissingSearch({
   jobId,
+  blockedAt = null,
   actorId,
   mode = "missing",
   playlistId = null,
@@ -234,6 +277,7 @@ export function storeManualMissingSearch({
   found,
 }: {
   jobId: string;
+  blockedAt?: number | null;
   actorId: string | number;
   mode?: ManualSearchMode;
   playlistId?: string | null;
@@ -243,10 +287,12 @@ export function storeManualMissingSearch({
 }) {
   pruneSessions();
   while (sessions.size >= MAX_SESSIONS) {
-    sessions.delete(sessions.keys().next().value!);
+    const oldestKey = sessions.keys().next().value;
+    if (oldestKey === undefined) break;
+    sessions.delete(oldestKey);
   }
   const storedResults = new Map<string, ManualResult["selection"]>();
-  const source = text(sourceOption?.source);
+  const source = text(sourceOption.source);
   const results = found.slice(0, MAX_RESULTS).map(({ raw, selection }) => {
     const resultId = randomUUID();
     storedResults.set(resultId, selection);
@@ -256,9 +302,10 @@ export function storeManualMissingSearch({
   sessions.set(sessionId, {
     actorId: text(actorId),
     jobId: text(jobId),
-    mode: mode === "replacement" ? "replacement" : "missing",
+    mode,
+    blockedAt,
     playlistId: text(playlistId),
-    sourceId: sourceOption?.id,
+    sourceId: sourceOption.id,
     results: storedResults,
     expiresAt: Date.now() + SESSION_TTL_MS,
   });
@@ -287,6 +334,7 @@ export function getManualMissingSelection({
     ...selection,
     sourceId: session.sourceId,
     mode: session.mode,
+    blockedAt: session.blockedAt,
     playlistId: session.playlistId || null,
   };
 }

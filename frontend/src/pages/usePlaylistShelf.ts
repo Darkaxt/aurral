@@ -1,104 +1,130 @@
-import { useCallback, useMemo } from "react";
+import { parseResponse } from "hono/client";
+import { discoveryClient } from "../utils/api/clients/discovery";
+import { queryKeys } from "../queryClient";
+import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
+import type { BrowseShelfPlaylist } from "./DiscoverPlaylistSection";
+import { syncedPlaylistLookup } from "../navigation/playlistPaths";
+import { usePlaylistArtwork } from "../hooks/usePlaylistArtwork";
+import type { PlaylistStatus, StaticPlaylist } from "../utils/playlistStats";
 import { useAuth } from "../contexts/AuthContext";
 import {
   communityPlaylistsQueryOptions,
   madeForYouQueryOptions,
-  playlistShelfQueryOptions,
+  exploreQueryOptions,
   playlistStatusQueryOptions,
 } from "../queryOptions.ts";
-import type { ShelfScope } from "../../../backend/services/importLists/deezerPlaylists.ts";
 import {
-  BLEND_MIX_PREFIX,
-  BROWSE_IMPORT_PROVIDERS,
-  FRIEND_BLEND_MIX_PREFIX,
   type BrowseProvider,
+  withCommunityPicks,
+  listeningPeriods,
 } from "../../../lib/browsePlaylists.ts";
 
-const GROUP_ORDER = ["mood", "decade", "genre"] as const;
-
-export function usePlaylistShelf(scope?: ShelfScope) {
-  const { user } = useAuth();
-  return useQuery(playlistShelfQueryOptions(user?.id, scope));
-}
-
-export function useMadeForYou() {
+export function useMadeForYou({ enabled = true } = {}) {
   const { user } = useAuth();
   return useQuery({
     ...madeForYouQueryOptions(user?.id),
-    select: ({ discovery, mixes }) => {
-      const isBlend = (mix: (typeof mixes)[number]) =>
-        [BLEND_MIX_PREFIX, FRIEND_BLEND_MIX_PREFIX].some((prefix) => mix.id.startsWith(prefix));
-      const afterNewToYou = discovery.findIndex((playlist) => playlist.id === "new-to-you") + 1;
-      return {
-        mixes,
-        playlists: [
-          ...discovery.slice(0, afterNewToYou),
-          ...mixes.filter(isBlend),
-          ...discovery.slice(afterNewToYou),
-          ...mixes.filter((mix) => !isBlend(mix)),
-        ],
-      };
+    enabled: !!user && enabled,
+    refetchInterval: () => {
+      const now = new Date();
+      const next = new Date(now);
+      const nextPeriod = listeningPeriods.find(({ hour }) => hour > now.getHours());
+      next.setHours(nextPeriod?.hour ?? 24 + listeningPeriods[0].hour, 0, 0, 0);
+      return next.getTime() - now.getTime();
     },
   });
 }
 
-export function useCommunityPlaylists() {
-  const { user } = useAuth();
-  return useQuery(communityPlaylistsQueryOptions(user?.id));
-}
+export function usePlaylistShelf(categoryId?: string) {
+  const { user, hasFeature } = useAuth();
 
-export function usePlaylistCategories() {
-  const madeForYou = useMadeForYou();
-  const shelf = usePlaylistShelf();
-  const community = useCommunityPlaylists();
-  const browse = useMemo(
-    () =>
-      GROUP_ORDER.flatMap((group) =>
-        (shelf.data?.categories ?? []).filter(
-          (category) => category.group === group && category.playlists.length > 0,
-        ),
-      ),
-    [shelf.data],
-  );
-  const categories = useMemo(
-    () => [
-      ...[
-        { id: "made-for-you", name: "Made for you", playlists: madeForYou.data?.playlists ?? [] },
-        { id: "for-you", name: "Your genres", playlists: shelf.data?.forYou ?? [] },
-        { id: "community", name: "Community", playlists: community.data?.playlists ?? [] },
-      ].filter((category) => category.playlists.length > 0),
-      ...browse,
-    ],
-    [madeForYou.data, shelf.data, community.data, browse],
-  );
-  return { categories, browse, madeForYou, shelf, community };
-}
-
-export function usePlaylistClaims() {
-  const { user } = useAuth();
-  const { data: claims } = useQuery({
-    ...playlistStatusQueryOptions(),
-    enabled: false,
-    select: (status) =>
-      new Map(
-        status.staticPlaylists.flatMap(({ ownerUserId, importSource }) =>
-          ownerUserId === user?.id && importSource?.externalId
-            ? [
-                [
-                  `${importSource.provider}:${importSource.externalId}`,
-                  importSource.syncEnabled ? "synced" : "saved",
-                ] as const,
-              ]
-            : [],
-        ),
-      ),
+  const shelf = useQuery({
+    ...exploreQueryOptions(user?.id, categoryId),
+    enabled: !!user && categoryId !== "made-for-you" && categoryId !== "community",
   });
-  return useCallback(
-    (playlist: { provider: BrowseProvider; id: string }) =>
-      claims?.get(`${BROWSE_IMPORT_PROVIDERS[playlist.provider]}:${playlist.id}`),
-    [claims],
+  const featured = !categoryId || categoryId === "for-you";
+  const madeForYou = useMadeForYou({ enabled: featured || categoryId === "made-for-you" });
+  const community = useCommunityPlaylists(featured || categoryId === "community");
+  const weekly = useQuery({
+    queryKey: [...queryKeys.listenBrainz(user?.id), "weekly"],
+    queryFn: ({ signal }) =>
+      parseResponse(discoveryClient.playlists.listenbrainz.$get({}, { init: { signal } })),
+    enabled: featured && !!user && hasFeature("listenBrainzPicks"),
+    staleTime: 60 * 60 * 1000,
+  });
+  const forYou = useMemo(() => {
+    const shared = community.data;
+    const editorial: BrowseShelfPlaylist[] = [...(shelf.data?.forYou ?? [])];
+    for (const [i, playlist] of (madeForYou.data?.discovery ?? []).entries())
+      editorial.splice(i * 3, 0, playlist);
+    for (const [i, mix] of (weekly.data?.playlists ?? []).entries())
+      editorial.splice(i * 2, 0, mix);
+    return shared && "recommended" in shared
+      ? withCommunityPicks(editorial, shared.playlists, shared.recommended)
+      : editorial;
+  }, [community.data, shelf.data, madeForYou.data, weekly.data]);
+  return { shelf, madeForYou, community, forYou };
+}
+
+export function useCommunityPlaylists(enabled = true) {
+  const { user, hasFeature } = useAuth();
+  return useQuery({
+    ...communityPlaylistsQueryOptions(user?.id),
+    enabled: enabled && !!user && hasFeature("communityPlaylists"),
+  });
+}
+
+export type SyncedPlaylist = {
+  playlist: StaticPlaylist;
+  artworkUrl: string;
+  stats?: PlaylistStatus["staticPlaylistStats"][string];
+};
+
+export function useSyncedPlaylists() {
+  const { user, hasPermission } = useAuth();
+  const { artworkUrlFor } = usePlaylistArtwork();
+  const enabled = hasPermission("accessPlaylists");
+  const { data, isPending } = useQuery({
+    ...playlistStatusQueryOptions(),
+    enabled,
+    refetchOnMount: false,
+    select: ({ staticPlaylists, staticPlaylistStats }) => ({
+      staticPlaylists,
+      staticPlaylistStats,
+    }),
+  });
+  const lookup = useMemo(
+    () => syncedPlaylistLookup(data?.staticPlaylists ?? [], user?.id),
+    [data?.staticPlaylists, user?.id],
   );
+
+  function findSynced({
+    provider,
+    id,
+  }: {
+    provider: BrowseProvider;
+    id: string;
+  }): SyncedPlaylist | undefined {
+    if (!enabled) return;
+    const playlist = lookup({ provider, id });
+    if (!playlist) return;
+    return {
+      playlist,
+      artworkUrl: artworkUrlFor(playlist.id),
+      stats: data?.staticPlaylistStats[playlist.id],
+    };
+  }
+  return {
+    findSynced,
+    loading: enabled && isPending,
+    library: enabled ? data : undefined,
+    artworkUrlFor,
+  };
 }
 
 export const playlistCategoryPath = (id: string) => `/discover/playlists/${encodeURIComponent(id)}`;
+
+export function explorePath(id = "home", section?: string) {
+  const to = id === "home" ? "/discover/explore" : "/discover/explore/" + encodeURIComponent(id);
+  return section ? to + "?section=" + encodeURIComponent(section) : to;
+}

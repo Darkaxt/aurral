@@ -1,14 +1,107 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "astro/config";
 import starlight from "@astrojs/starlight";
 
+const gitLastmod = (slug) => {
+  const rel = slug ? `src/content/docs/${slug}` : "src/content/docs/index";
+  const file = [".mdx", ".md"]
+    .map((ext) => `${rel}${ext}`)
+    .find((candidate) => existsSync(candidate));
+  if (!file) return null;
+  try {
+    const iso = execFileSync("git", ["log", "-1", "--format=%cI", "--", file], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return iso || null;
+  } catch {
+    return null;
+  }
+};
+
+const sitemapLastmod = {
+  name: "sitemap-lastmod",
+  hooks: {
+    "astro:build:done": ({ dir }) => {
+      const sitemapPath = path.join(fileURLToPath(dir), "sitemap-0.xml");
+      if (!existsSync(sitemapPath)) return;
+      const xml = readFileSync(sitemapPath, "utf8");
+      const updated = xml.replace(
+        /<url><loc>(https:\/\/docs\.aurral\.org\/([^<]*?))<\/loc><\/url>/g,
+        (match, url, rawSlug) => {
+          const slug = rawSlug.replace(/\/$/, "");
+          const lastmod = gitLastmod(slug);
+          return lastmod ? `<url><loc>${url}</loc><lastmod>${lastmod}</lastmod></url>` : match;
+        },
+      );
+      writeFileSync(sitemapPath, updated);
+    },
+  },
+};
+
 export default defineConfig({
   site: "https://docs.aurral.org",
-  redirects: { "/integrations/lastfm/": "/integrations/listenbrainz/" },
+  image: {
+    layout: "constrained",
+  },
   integrations: [
     starlight({
       title: "Aurral",
       description:
-        "Aurral docs. Self-hosted music that doesn't feel like a chore. One container, zero API keys, and you own every file.",
+        "Aurral docs. Own your music. Skip the busywork. Discover, download, and listen anywhere. Desktop app or Docker container.",
+      lastUpdated: true,
+      head: [
+        {
+          tag: "link",
+          attrs: {
+            rel: "icon",
+            href: "/favicon.ico",
+            sizes: "any",
+          },
+        },
+        {
+          tag: "link",
+          attrs: {
+            rel: "icon",
+            type: "image/svg+xml",
+            href: "/favicon.svg",
+          },
+        },
+        {
+          tag: "link",
+          attrs: {
+            rel: "icon",
+            type: "image/png",
+            sizes: "192x192",
+            href: "/icon-192.png",
+          },
+        },
+        {
+          tag: "link",
+          attrs: {
+            rel: "apple-touch-icon",
+            sizes: "180x180",
+            href: "/apple-touch-icon.png",
+          },
+        },
+        {
+          tag: "meta",
+          attrs: {
+            property: "og:image",
+            content: "https://aurral.org/screenshots/discover.webp",
+          },
+        },
+        {
+          tag: "meta",
+          attrs: {
+            property: "og:image:alt",
+            content: "The Aurral Discover page",
+          },
+        },
+      ],
       logo: {
         alt: "Aurral",
         src: "./src/assets/logo.svg",
@@ -33,12 +126,14 @@ export default defineConfig({
       ],
       components: {
         Head: "./src/components/Head.astro",
+        Footer: "./src/components/Footer.astro",
         PageTitle: "./src/components/PageTitle.astro",
         ThemeSelect: "./src/components/Hidden.astro",
         ThemeProvider: "./src/components/Hidden.astro",
       },
       sidebar: [
         { label: "Aurral Docs", slug: "index" },
+        { label: "Product scope", slug: "scope" },
         {
           label: "Get started",
           collapsed: true,
@@ -53,7 +148,6 @@ export default defineConfig({
           collapsed: true,
           items: [
             { slug: "using/overview" },
-            { slug: "using/inbox" },
             { slug: "using/discover" },
             { slug: "using/library" },
             { slug: "using/player" },
@@ -66,6 +160,7 @@ export default defineConfig({
             { slug: "using/accounts" },
             { slug: "using/music-aurral-org" },
             { slug: "using/connect" },
+            { slug: "using/desktop" },
           ],
         },
         {
@@ -83,7 +178,6 @@ export default defineConfig({
             { slug: "integrations/jellyfin" },
             { slug: "integrations/listenbrainz" },
             { slug: "integrations/koito" },
-            { slug: "integrations/ticketmaster" },
             { slug: "integrations/metadata" },
             { slug: "integrations/notifications" },
             { slug: "integrations/lidarr" },
@@ -125,5 +219,6 @@ export default defineConfig({
         { label: "Sponsorship", slug: "sponsorship" },
       ],
     }),
+    sitemapLastmod,
   ],
 });

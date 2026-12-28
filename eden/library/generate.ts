@@ -10,7 +10,7 @@ import {
   type CatalogueTrack,
 } from "../catalogue/catalogue.ts";
 import { generatedCover } from "./cover.ts";
-import { writeSilentFlac, type CoverImage } from "./flac.ts";
+import { writeFlac, type CoverImage } from "./flac.ts";
 
 const UNKNOWN_DATE = "0001-01-01";
 const UNKNOWN_LENGTH_MS = 180_000;
@@ -41,10 +41,29 @@ function pathPart(value: string) {
 const artistNames = (album: CatalogueAlbum | undefined) =>
   new Map((album?.artists ?? []).map((artist) => [artist.id, artist.artistname]));
 
+const countReleaseDiscs = (release: PlannedTrack["release"]) =>
+  new Set((release.tracks ?? []).map((entry) => entry.mediumnumber ?? 1)).size;
+
+function trackIdentityTags(
+  album: CatalogueAlbum,
+  release: PlannedTrack["release"],
+  track: PlannedTrack["track"],
+) {
+  const albumArtistId = album.artistid ?? "";
+  const trackArtistId = track.artistid ?? "";
+  return {
+    MUSICBRAINZ_ALBUMARTISTID: albumArtistId,
+    MUSICBRAINZ_ARTISTID: trackArtistId || albumArtistId,
+    MUSICBRAINZ_ALBUMID: release.id,
+    MUSICBRAINZ_RELEASEGROUPID: album.id,
+    MUSICBRAINZ_TRACKID: track.recordingid ?? "",
+    MUSICBRAINZ_RELEASETRACKID: track.id,
+  };
+}
+
 function trackTags({ album, release, track }: PlannedTrack) {
   const names = artistNames(album);
   const albumArtist = names.get(album.artistid ?? "") ?? "Unknown Artist";
-  const discs = new Set((release.tracks ?? []).map((entry) => entry.mediumnumber ?? 1)).size;
   const date = release.releasedate || album.releasedate;
   const tags: Record<string, string | readonly string[]> = {
     TITLE: track.trackname ?? "",
@@ -53,32 +72,30 @@ function trackTags({ album, release, track }: PlannedTrack) {
     ALBUM: album.title,
     TRACKNUMBER: String(track.trackposition ?? 0),
     DISCNUMBER: String(track.mediumnumber ?? 1),
-    TOTALDISCS: String(discs),
+    TOTALDISCS: String(countReleaseDiscs(release)),
     GENRE: album.genres ?? [],
-    MUSICBRAINZ_ALBUMARTISTID: album.artistid ?? "",
-    MUSICBRAINZ_ARTISTID: track.artistid || album.artistid || "",
-    MUSICBRAINZ_ALBUMID: release.id,
-    MUSICBRAINZ_RELEASEGROUPID: album.id,
-    MUSICBRAINZ_TRACKID: track.recordingid ?? "",
-    MUSICBRAINZ_RELEASETRACKID: track.id,
+    ...trackIdentityTags(album, release, track),
   };
   if (date && date !== UNKNOWN_DATE) tags.DATE = date;
   return tags;
 }
 
-export function trackFileName({ release, track }: PlannedTrack, extension: string) {
+export function trackFileName({ album, release, track }: PlannedTrack, extension: string) {
   const discs = new Set((release.tracks ?? []).map((entry) => entry.mediumnumber ?? 1)).size;
   const position = String(track.trackposition ?? 0).padStart(2, "0");
   const prefix = discs > 1 ? `${track.mediumnumber ?? 1}-${position}` : position;
-  return `${prefix} - ${pathPart(track.trackname ?? "Untitled")}.${extension}`;
+  const title = pathPart(track.trackname ?? "Untitled");
+  if (album.id === "03fce663-c450-34ab-afea-b8824796bb46")
+    return `${prefix}-new_order-${title.toLowerCase().replaceAll(" ", "_")}.${extension}`;
+  return `${prefix} - ${title}.${extension}`;
 }
 
-export function albumFolder(album: CatalogueAlbum) {
+function albumFolder(album: CatalogueAlbum) {
   const artist = artistNames(album).get(album.artistid ?? "") ?? "Unknown Artist";
   return path.join(pathPart(artist), pathPart(album.title));
 }
 
-export function planAlbum(album: CatalogueAlbum): PlannedTrack[] {
+function planAlbum(album: CatalogueAlbum): PlannedTrack[] {
   const edition = albumEdition(album);
   if (!edition) return [];
   return edition.tracks.map((track) => ({
@@ -89,13 +106,24 @@ export function planAlbum(album: CatalogueAlbum): PlannedTrack[] {
   }));
 }
 
-export function writeTrack(folder: string, planned: PlannedTrack, cover: CoverImage) {
+const tones = new Map([
+  ["4a7fea2e-545b-4c63-bc9a-9943cc3a29d7", 110],
+  ["9f9cf187-d6f9-437f-9d98-d59cdbd52757", 165],
+  ["c2e874ec-0376-4afc-8f77-4c6596c5283f", 220],
+]);
+
+function writeTrack(folder: string, planned: PlannedTrack, cover: CoverImage) {
   const file = path.join(folder, trackFileName(planned, "flac"));
-  writeSilentFlac(file, { durationMs: planned.durationMs, tags: trackTags(planned), cover });
+  writeFlac(file, {
+    frequency: tones.get(planned.track.recordingid ?? ""),
+    durationMs: planned.durationMs,
+    tags: trackTags(planned),
+    cover,
+  });
   return file;
 }
 
-export function writeAlbum(folder: string, tracks: PlannedTrack[]) {
+function writeAlbum(folder: string, tracks: PlannedTrack[]) {
   const [first] = tracks;
   if (!first) return [];
   mkdirSync(folder, { recursive: true });
@@ -154,31 +182,43 @@ export function generateLibrary(catalogue: Catalogue, root: string) {
 
 export type WorldRelease = { id: string; name: string; tracks: PlannedTrack[] };
 
+export const LOSSY_LABEL = "[MP3 320]";
+
 // The world is what Eden's download services can find: for every catalogue artist,
-// the two best-known albums the Library does not already hold. Anything else is
-// nowhere to be found, which is the case a failed search needs.
+// the two best-known albums the Library does not already hold. The first artist's
+// next album comes last, only as a release labelled MP3, for a profile that wants
+// none. Anything else is nowhere to be found, which is the case a failed search needs.
 export function planWorld(catalogue: Catalogue): WorldRelease[] {
   const owned = new Set(planLibrary(catalogue).map((tracks) => tracks[0]?.album.id));
   const albumsOf = albumsByArtist(catalogue);
   const names = new Set<string>();
-  return CATALOGUE_ARTISTS.flatMap(([artistId]) => {
+  const release = (album: CatalogueAlbum, label: string) => {
+    const tracks = planAlbum(album);
+    if (tracks.length === 0) return [];
+    const artist = artistNames(album).get(album.artistid ?? "") ?? "Unknown Artist";
+    const year = (album.releasedate ?? "").slice(0, 4);
+    const base = pathPart(
+      `${artist} - ${album.title}${year && year !== "0001" ? ` (${year})` : ""} ${label}`,
+    );
+    const name = names.has(base) ? `${base} {${album.id.slice(0, 8)}}` : base;
+    names.add(name);
+    return [{ id: album.id, name, tracks }];
+  };
+  const unowned = CATALOGUE_ARTISTS.map(([artistId]) => {
     const albums = albumsOf.get(artistId) ?? [];
-    const wanted = [...studioAlbums(albums), ...albums.toSorted((a, b) => a.id.localeCompare(b.id))]
-      .filter((album, index, all) => all.indexOf(album) === index && !owned.has(album.id))
-      .slice(0, WORLD_ALBUMS_PER_ARTIST);
-    return wanted.flatMap((album) => {
-      const tracks = planAlbum(album);
-      if (tracks.length === 0) return [];
-      const artist = artistNames(album).get(album.artistid ?? "") ?? "Unknown Artist";
-      const year = (album.releasedate ?? "").slice(0, 4);
-      const base = pathPart(
-        `${artist} - ${album.title}${year && year !== "0001" ? ` (${year})` : ""} [FLAC]`,
-      );
-      const name = names.has(base) ? `${base} {${album.id.slice(0, 8)}}` : base;
-      names.add(name);
-      return [{ id: album.id, name, tracks }];
-    });
+    return [...studioAlbums(albums), ...albums.toSorted((a, b) => a.id.localeCompare(b.id))].filter(
+      (album, index, all) => all.indexOf(album) === index && !owned.has(album.id),
+    );
   });
+  const lossy = unowned[0]
+    ?.slice(WORLD_ALBUMS_PER_ARTIST)
+    .find((album) => planAlbum(album).length > 0);
+  return [
+    ...unowned.flatMap((albums) =>
+      albums.slice(0, WORLD_ALBUMS_PER_ARTIST).flatMap((album) => release(album, "[FLAC]")),
+    ),
+    ...(lossy ? release(lossy, LOSSY_LABEL) : []),
+  ];
 }
 
 const worldManifestSchema = v.array(
@@ -194,7 +234,11 @@ const worldManifestSchema = v.array(
     ),
   }),
 );
-export type WorldManifest = v.InferOutput<typeof worldManifestSchema>;
+type WorldManifest = v.InferOutput<typeof worldManifestSchema>;
+
+// YouTube IDs are 11 URL-safe characters.
+export const worldSongId = (release: number, track: number) =>
+  `eden${String(release).padStart(4, "0")}${String(track).padStart(3, "0")}`;
 
 export const WORLD_RELEASES = "releases";
 const WORLD_MANIFEST = "manifest.json";
@@ -224,4 +268,35 @@ export function generateWorld(catalogue: Catalogue, root: string) {
   });
   writeFileSync(path.join(root, WORLD_MANIFEST), JSON.stringify(manifest));
   return manifest;
+}
+
+export function findMusic(catalogue: Catalogue, query: string) {
+  const library = new Set(planLibrary(catalogue).map((tracks) => tracks[0]?.album.id));
+  const world = new Set(planWorld(catalogue).map((release) => release.id));
+  const matches: Record<"audible" | "library" | "downloadable" | "unavailable", string[]> = {
+    audible: [],
+    library: [],
+    downloadable: [],
+    unavailable: [],
+  };
+  const sourceFor = (id: string) => {
+    if (library.has(id)) return "library";
+    return world.has(id) ? "downloadable" : "unavailable";
+  };
+  const term = query.toLowerCase();
+  for (const album of catalogue.albums.values()) {
+    const artist = artistNames(album).get(album.artistid ?? "");
+    if (!artist) continue;
+    const tracks = planAlbum(album);
+    if (!tracks.length) continue;
+    const name = `${artist} / ${album.title}`;
+    const source = sourceFor(album.id);
+    if (name.toLowerCase().includes(term)) matches[source].push(name);
+    for (const { track } of tracks) {
+      if (!tones.has(track.recordingid ?? "") || source === "unavailable") continue;
+      const title = `${name} / ${track.trackname} (${source})`;
+      if (title.toLowerCase().includes(term)) matches.audible.push(title);
+    }
+  }
+  return matches;
 }

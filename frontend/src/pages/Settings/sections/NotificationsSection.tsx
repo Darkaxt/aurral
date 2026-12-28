@@ -6,7 +6,7 @@ import { DotLoader } from "../../../components/DotLoader";
 import { Trash2 } from "../../../components/icons";
 import { downloadClientSettingsClient } from "../../../utils/api/clients/downloadClientSettings.ts";
 import { SettingsInput, SettingsTextarea } from "../components/SettingsField";
-import { useServerSettings } from "../SettingsProviders";
+import { useServerSettings, useSettingsForm } from "../SettingsProviders";
 import { SettingsLink, useSettingsRoute } from "../../../navigation/settingsRoute";
 import type { SettingsState } from "../utils";
 import {
@@ -39,14 +39,6 @@ const EVENT_LABELS: Record<NotificationEvent, string> = {
   notifyArtistAdded: "Artist added",
   notifyTrackAdded: "Track added",
 };
-
-const INBOX_ITEMS = [
-  ["releases", "Upcoming releases"],
-  ["shows", "Upcoming shows"],
-  ["news", "Library artist news"],
-  ["recommendedNews", "Recommended artist news"],
-  ["discoveries", "Discoveries"],
-] as const;
 
 function webhookName(url: string) {
   try {
@@ -108,15 +100,122 @@ function EventToggles({
   ));
 }
 
+function WebhookHeadersRow({
+  headers,
+  onEdit,
+  onRemove,
+  onAdd,
+}: {
+  headers: WebhookHeader[];
+  onEdit: (headerIndex: number, patch: Partial<Pick<WebhookHeader, "key" | "value">>) => void;
+  onRemove: (headerIndex: number) => void;
+  onAdd: () => void;
+}) {
+  return (
+    <SettingsRow label="Headers" stack>
+      {headers.map((header, headerIndex) => (
+        <div key={headerIndex} className="settings-webhook-header">
+          <SettingsInput
+            aria-label="Header name"
+            placeholder="Header-Name"
+            spellCheck={false}
+            autoComplete="off"
+            value={header.key}
+            onChange={(event) => onEdit(headerIndex, { key: event.target.value })}
+          />
+          <SettingsInput
+            aria-label="Header value"
+            placeholder="value"
+            spellCheck={false}
+            autoComplete="off"
+            value={header.value}
+            onChange={(event) => onEdit(headerIndex, { value: event.target.value })}
+          />
+          <TooltipButton
+            label="Remove header"
+            className="btn btn-ghost btn-icon btn-sm"
+            onClick={() => onRemove(headerIndex)}
+          >
+            <Trash2 aria-hidden="true" />
+          </TooltipButton>
+        </div>
+      ))}
+      <button
+        type="button"
+        className="btn btn-ghost btn-sm"
+        disabled={headers.length >= MAX_HEADERS}
+        onClick={onAdd}
+      >
+        Add header
+      </button>
+    </SettingsRow>
+  );
+}
+
+function WebhookActionBar({
+  isNew,
+  status,
+  testing,
+  canTest,
+  onTest,
+  onCancel,
+  onDelete,
+}: {
+  isNew: boolean;
+  status: { tone: "success" | "error"; message: string } | null;
+  testing: boolean;
+  canTest: boolean;
+  onTest: () => void;
+  onCancel: () => void;
+  onDelete: () => void;
+}) {
+  return (
+    <SettingsActions status={status}>
+      <button type="submit" className="btn btn-primary btn-sm">
+        {isNew ? "Add webhook" : "Save"}
+      </button>
+      <button
+        type="button"
+        className="btn btn-secondary btn-sm"
+        onClick={onTest}
+        disabled={testing || !canTest}
+      >
+        {testing ? <DotLoader size="xs" label={null} /> : null}
+        Send test
+      </button>
+      {isNew ? (
+        <button type="button" className="btn btn-ghost btn-sm" onClick={onCancel}>
+          Cancel
+        </button>
+      ) : (
+        <button type="button" className="btn btn-ghost btn-sm" onClick={onDelete}>
+          Delete
+        </button>
+      )}
+    </SettingsActions>
+  );
+}
+
+function getInitialWebhook(webhooks: Webhook[], index: number | null) {
+  const existing = index === null ? undefined : webhooks[index];
+  return {
+    url: existing?.url ?? "",
+    body: existing?.body ?? "",
+    headers: existing?.headers ?? [],
+    events: existing?.events ?? [],
+  };
+}
+
 function WebhookDetail({ index }: { index: number | null }) {
-  const { settings, updateSettings } = useServerSettings();
+  const { settings } = useServerSettings();
+  const form = useSettingsForm();
   const route = useSettingsRoute();
   const { webhooks } = settings.integrations;
-  const existing = index === null ? undefined : webhooks[index];
-  const [url, setUrl] = useState(existing?.url ?? "");
-  const [body, setBody] = useState(existing?.body ?? "");
-  const [headers, setHeaders] = useState<WebhookHeader[]>(existing?.headers ?? []);
-  const [events, setEvents] = useState<NotificationEvent[]>(existing?.events ?? []);
+  const initial = getInitialWebhook(webhooks, index);
+  const [url, setUrl] = useState(initial.url);
+  const [body, setBody] = useState(initial.body);
+  const [headers, setHeaders] = useState<WebhookHeader[]>(initial.headers);
+  const [events, setEvents] = useState<NotificationEvent[]>(initial.events);
   const [missingUrl, setMissingUrl] = useState(false);
   const draft = { url: url.trim(), body: body.trim() || null, headers };
   const test = useTest(
@@ -127,7 +226,7 @@ function WebhookDetail({ index }: { index: number | null }) {
   );
 
   const save = (next: Webhook[]) =>
-    updateSettings({ ...settings, integrations: { ...settings.integrations, webhooks: next } });
+    form.save({ ...settings, integrations: { ...settings.integrations, webhooks: next } });
 
   const editHeader = (
     headerIndex: number,
@@ -146,25 +245,28 @@ function WebhookDetail({ index }: { index: number | null }) {
     const webhook = {
       ...draft,
       headers: headers.filter((header) => header.key.trim() && header.value.trim()),
-      events: NOTIFICATION_EVENTS.filter((event) => events.includes(event)),
+      events: NOTIFICATION_EVENTS.filter((entry) => events.includes(entry)),
     };
     save(
       index === null
         ? [...webhooks, webhook]
         : webhooks.map((entry, i) => (i === index ? webhook : entry)),
     );
-    route.back();
   };
 
   const remove = () => {
     if (index === null) return;
     save(webhooks.filter((_entry, i) => i !== index));
-    route.back();
   };
 
+  const isNew = index === null;
+  const actionStatus = missingUrl
+    ? ({ tone: "error", message: "Enter a URL." } as const)
+    : (form.error ?? test.status);
+
   return (
-    <SettingsPage title={index === null ? "Add webhook" : "Webhook"} back="Notifications">
-      <form onSubmit={submit}>
+    <SettingsPage title={isNew ? "Add webhook" : "Webhook"} back="Notifications">
+      <form onSubmit={submit} inert={form.saving}>
         <SettingsGroup>
           <SettingsRow label="URL" htmlFor="webhook-url">
             <SettingsInput
@@ -199,43 +301,14 @@ function WebhookDetail({ index }: { index: number | null }) {
               }}
             />
           </SettingsRow>
-          <SettingsRow label="Headers" stack>
-            {headers.map((header, headerIndex) => (
-              <div key={headerIndex} className="settings-webhook-header">
-                <SettingsInput
-                  aria-label="Header name"
-                  placeholder="Header-Name"
-                  spellCheck={false}
-                  autoComplete="off"
-                  value={header.key}
-                  onChange={(event) => editHeader(headerIndex, { key: event.target.value })}
-                />
-                <SettingsInput
-                  aria-label="Header value"
-                  placeholder="value"
-                  spellCheck={false}
-                  autoComplete="off"
-                  value={header.value}
-                  onChange={(event) => editHeader(headerIndex, { value: event.target.value })}
-                />
-                <TooltipButton
-                  label="Remove header"
-                  className="btn btn-ghost btn-icon btn-sm"
-                  onClick={() => setHeaders(headers.filter((_header, i) => i !== headerIndex))}
-                >
-                  <Trash2 aria-hidden="true" />
-                </TooltipButton>
-              </div>
-            ))}
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              disabled={headers.length >= MAX_HEADERS}
-              onClick={() => setHeaders([...headers, { key: "", value: "" }])}
-            >
-              Add header
-            </button>
-          </SettingsRow>
+          <WebhookHeadersRow
+            headers={headers}
+            onEdit={editHeader}
+            onRemove={(headerIndex) =>
+              setHeaders(headers.filter((_header, i) => i !== headerIndex))
+            }
+            onAdd={() => setHeaders([...headers, { key: "", value: "" }])}
+          />
         </SettingsGroup>
         <SettingsGroup title="Events">
           <EventToggles
@@ -245,56 +318,18 @@ function WebhookDetail({ index }: { index: number | null }) {
               setEvents(enabled ? [...events, key] : events.filter((event) => event !== key))
             }
           />
-          <SettingsActions
-            status={missingUrl ? { tone: "error", message: "Enter a URL." } : test.status}
-          >
-            <button type="submit" className="btn btn-primary btn-sm">
-              {index === null ? "Add webhook" : "Save"}
-            </button>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={test.run}
-              disabled={test.testing || !draft.url}
-            >
-              {test.testing ? <DotLoader size="xs" label={null} /> : null}
-              Send test
-            </button>
-            {index === null ? (
-              <button type="button" className="btn btn-ghost btn-sm" onClick={route.back}>
-                Cancel
-              </button>
-            ) : (
-              <button type="button" className="btn btn-ghost btn-sm" onClick={remove}>
-                Delete
-              </button>
-            )}
-          </SettingsActions>
+          <WebhookActionBar
+            isNew={isNew}
+            status={actionStatus}
+            testing={test.testing}
+            canTest={Boolean(draft.url)}
+            onTest={test.run}
+            onCancel={route.back}
+            onDelete={remove}
+          />
         </SettingsGroup>
       </form>
     </SettingsPage>
-  );
-}
-
-function InboxGroup() {
-  const { settings, updateSettings } = useServerSettings();
-  const { inbox } = settings;
-  const update = (patch: Partial<SettingsState["inbox"]>) =>
-    updateSettings({ ...settings, inbox: { ...inbox, ...patch } });
-
-  return (
-    <SettingsGroup title="Inbox">
-      {INBOX_ITEMS.map(([key, label]) => (
-        <SettingsRow key={key} label={label} htmlFor={`inbox-${key}`}>
-          <PillToggle
-            id={`inbox-${key}`}
-            checked={inbox[key] === true}
-            aria-label={label}
-            onChange={(event) => update({ [key]: event.target.checked })}
-          />
-        </SettingsRow>
-      ))}
-    </SettingsGroup>
   );
 }
 
@@ -308,7 +343,6 @@ export function NotificationsSection() {
 
   return (
     <SettingsPage title="Notifications">
-      <InboxGroup />
       <SettingsGroup
         title="Webhooks"
         actions={

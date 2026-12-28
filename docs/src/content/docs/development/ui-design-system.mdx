@@ -3,11 +3,11 @@ title: UI design system
 description: Aurral's design language, theme tokens, and shared controls.
 ---
 
-Aurral's interface puts the music first. Artwork supplies the color. Everything else is black, white, and gray, set in one typeface on a short type scale. This page is the reference for how Aurral looks and the tokens and controls that keep it consistent.
+Aurral's interface puts the music first. Surfaces and chrome stay monochrome so artwork supplies the color, while brand and semantic colors still do their normal UX jobs. Type stays on a short scale with one UI sans and one display face. This page is the reference for how Aurral looks and the tokens and controls that keep it consistent.
 
 ## Principles
 
-- **Artwork is the color.** The interface is grayscale. Brand green is a rare signal, never a theme.
+- **Monochrome chrome, real UX color.** Keep surfaces and layout chrome neutral so artwork stands out, without stripping out color people rely on to scan the UI: the Aurral logo stays brand green (`#84cc16`), links and active controls use blue, positive states and actions use green, and destructive or failed states use red.
 - **Weight and size carry hierarchy.** Do not add a divider, box, or label to separate things that spacing and type can separate.
 - **Remove before adding.** Every border, badge, icon, and line of copy costs attention.
 - **One way to do each thing.** A page title, a section heading, a play button, and an empty state look the same on every page.
@@ -15,7 +15,7 @@ Aurral's interface puts the music first. Artwork supplies the color. Everything 
 
 ## Type
 
-Aurral uses Inter Variable with its optical size axis, loaded from `@fontsource-variable/inter`. Use `var(--font-sans)` for text and `var(--font-mono)` for paths, versions, and other machine values.
+Aurral uses Plus Jakarta Sans (`--font-sans`) for interface text and Archivo (`--font-display`) for prominent titles. Use `--font-mono` for paths, versions, and other machine values.
 
 Every `font-size` uses a `--aurral-font-*` token:
 
@@ -23,6 +23,8 @@ Every `font-size` uses a `--aurral-font-*` token:
 | ----------------------- | ----------------- | ----------------------------------- |
 | `--aurral-font-display` | 40 to 88px, fluid | Artist name over the hero           |
 | `--aurral-font-title`   | 28 to 36px, fluid | Page and collection titles          |
+| `--aurral-font-3xl`     | 32px              | Top search result, sign-in title    |
+| `--aurral-font-2xl`     | 24px              | Compact search and sign-in titles   |
 | `--aurral-font-xl`      | 20px              | Section headings                    |
 | `--aurral-font-lg`      | 18px              | Settings groups, empty state titles |
 | `--aurral-font-md`      | 16px              | Mobile tabs, prominent rows         |
@@ -31,19 +33,46 @@ Every `font-size` uses a `--aurral-font-*` token:
 | `--aurral-font-xs`      | 12px              | Metadata under a title              |
 | `--aurral-font-2xs`     | 11px              | Table headings, counts              |
 
-Use weights 400, 500, 600, and 700 only. Titles and section headings use 700. Buttons, tabs, and row titles that need emphasis use 600.
+- Use Plus Jakarta Sans at 400, 500, 600, or 700 for everyday text. Buttons, tabs, and row titles that need emphasis use 600. Section headings use 700 with `--aurral-tracking-title`.
+- Page, album, and playlist titles use Archivo at `--aurral-weight-title` (800) with `--aurral-tracking-display`.
+- Artist names in the hero and the current fullscreen lyric use Archivo at `--aurral-weight-display` (900) with `--aurral-tracking-hero`. Generated playlist covers use the same weight from the bundled Archivo Black font.
 
-Titles tighten with `--aurral-tracking-title`, and the display size uses `--aurral-tracking-display`. All other text uses normal tracking. Write labels in sentence case. Do not add uppercase labels, wide tracking, or a small eyebrow above a title.
+Keep normal tracking on other text. Write labels in sentence case. Do not add uppercase labels, wide tracking, or a small eyebrow above a title.
 
 Wrapped's story cards are posters, not interface. They set their own type in `frontend/src/pages/wrapped.css`, which the checker exempts from the type and radius rules.
 
 ## Layout and hierarchy
 
-Every page starts with one `.page-title` in the top left, at the page gutter. Detail pages use `CollectionHeader`. Put the page's actions beside or under the title, never in a bar with a border.
+Start a browse page with one `.page-title` at the page gutter. Albums, playlists, and Flows use `CollectionHeader` for artwork, title, metadata, and actions. It renders an `h1` on its own page and an `h2` when embedded. Put the page's actions beside or under the title.
 
-Sections use one heading style: `--aurral-font-xl`, weight 700, title tracking. A section links to its full list with a muted "Show all" text link on the right, using `.section-show-all`. When the full list is short enough to load with the section, the same control expands it in place and becomes "Show less". Do not draw a line under a title or between sections.
+Use `--aurral-font-xl` at weight 700 with title tracking for section headings. Put a muted **Show all** link (`.section-show-all`) on the right when the section has a full page. For a short list that expands in place, change the control to **Show less**. Keep sections free of dividers.
 
-Track rows have no dividers. On devices with a mouse, the track number turns into a play button on hover, and row and card menus appear on hover or focus. Touch screens show them all the time. Keep anything that reports progress, such as a download spinner, visible. Do not repeat a status that every item in a section shares, such as the library check in Recently added.
+Use `.catalog-grid` for a grid, `DiscoverRail` for a scrolling section with a heading and arrows, and `CatalogShelf` for the same row under custom controls. Align artwork with the heading and leave the same gutter at both ends. The grid sets the card width. When the number of items depends on the number of columns, read it with `useCatalogColumns`.
+
+### Music cards and rows
+
+Use `ArtistCard`, `AlbumCard`, `PlaylistCard` and `TrackCard`. They share `MusicCard` with their Library and Flow counterparts. Let the shared layout handle sizing, artwork tint, focus and hit areas. Use the page's context for details like a match, chart rank or release date.
+
+- **Grids and shelves.** Center artist names under round portraits. Use square artwork and left-aligned captions for everything else. Give the name one bold line at 14px and its detail one muted line at 12px. Show the Library check beside the name where ownership helps the listener decide. Omit it in Library and Recently added.
+- **Mouse and keyboard.** Leave artwork and captions clear at rest. On hover or keyboard focus, reveal a 36px **Play** circle or a labeled **Preview** button at the lower right of the artwork. Use the same fill and foreground as the main playback button. Show plain **More** dots beside the caption. Reserve their space so the text stays still. Keep playback visible while loading or playing and the dots visible while the menu is open.
+- **Touch.** Keep the artwork clear. Show only **More** beside the caption, with a 44px target. Put **Play** or **Preview** first in that menu when available. Tapping a card opens the item. Tapping a playable song starts playback. Linked artists and curators open their own pages.
+- **Rows.** Use the card's `row` layout for artists, albums and playlists. Use `TrackList` for songs, with `compact` for browse results. Align a 40px cover with a 14px semibold name and 12px detail. On phones, use 48px, 16px and 13px. Reveal playback at the leading edge and keep **More** at the end. Show the preview label even at rest. On touch, both the song title and the first action in **More** play or preview the song.
+- **Selecting songs.** Every desktop `TrackList` gets a `selectionMenu`, so clicking a song works the same in every list; song lists build theirs with `useSongSelectionMenu`. With a mouse, a click then selects a song, **Ctrl** or **Cmd** toggles it, and **Shift** selects a range. Double-click or **Enter** plays. The leading play button, links, and **More** keep their one-click actions. With more than one song selected, right-click and **More** on a selected row open the selection's menu. Join adjacent selected rows into one highlight with rounded outer corners. Playlist selection replaces the track heading with sticky actions from the same menu. Touch keeps tap to play until a long press starts playlist selection. Tapping a row then toggles it.
+- **Featured items.** Use `featured` for the top Search result. Keep a labeled playback button and plain **More** visible together. The lead song on Trending follows the same rule.
+
+## Search
+
+Keep the query in the header. Autocomplete shows up to five matches in one list. Show Library matches as soon as they arrive and keep the keyboard selection on the same item when catalog matches arrive. Give the leading match a labeled **Play** or **Preview** action. Other songs show their duration or **Preview**.
+
+Use the same ranking on the results page. Lead with **Top result** and **Songs**, then the remaining shelves. On narrow screens, stack the sections and put **Singles and EPs**, **Playlists** and **Labels** under **More**.
+
+## Artist pages
+
+Use the same artist page from Library, Discover, and Search. Start on owned tracks and releases from Library. Start on **Popular** and **Albums** from the catalog. Keep the two choices independent, with the active section name in white and the other option muted beside it. Omit switches without a second choice. Keep unmatched artists usable entirely from local files.
+
+The entry point only chooses the opening sections. Use the same playback, favorite, queue, playlist and management actions for a matched artist everywhere. Starting a song from the artist card, **Popular** or **Tracks** shares one artist queue. Opening the page or switching sections keeps the current song and position. Respect the listener’s permissions and keep plugin actions available in **More**.
+
+Count playable files and releases with at least one file in the hero. **Play** and **Shuffle** use the full collection, including tracks outside **Popular**. Include missing Popular tracks as labeled previews. When there are no files, the primary action is **Preview**. Keep monitoring under **More** for owned artists.
 
 ## Color and surfaces
 
@@ -55,11 +84,16 @@ The dark theme uses a true black page. The sidebar and top bar sit one step ligh
 | `--aurral-chrome`           | `#050505`  | Sidebar, top bar, player, side panel    |
 | `--aurral-surface-raised`   | `#0e0e0e`  | Cards that need a surface               |
 | `--aurral-surface-popover`  | `#0e0e0e`  | Tooltips, menus, toasts, modals, sheets |
-| `--aurral-surface-field`    | `#151515`  | Inputs and selects                      |
+| `--aurral-surface-field`    | Mixed      | Inputs and selects                      |
 | `--aurral-surface-hover`    | `#1b1b1b`  | Hover on rows and controls              |
 | `--aurral-surface-selected` | `#1e1e1e`  | The active row                          |
+| `--aurral-surface-picked`   | Text, 18%  | Selected song rows                      |
 
-On desktop the page is one rounded panel inside a chrome gutter. The top bar, sidebar, player, and side panel all sit in that gutter on one flat chrome color with no panels of their own, and a side with nothing in it keeps an 8px gutter. While the side panel is closed, the right side holds a 28px strip with a chevron that opens it. The open panel replaces the strip and closes from the X in its header. Its left edge resizes it like the sidebar's edge, up to 40% of the window, and the width is kept.
+On desktop the page is one rounded panel inside a chrome gutter. The top bar, sidebar, full player bar, and side panel share one flat chrome color. An empty edge keeps an 8px gutter.
+
+Put **Activity** after search, with a warning dot only for downloads the user can review. The icon opens and closes a compact panel below the header. Keep the panel compact on mobile too. Show the queue and review counts with a short preview. **Open Activity** leads to a full page with search, groups and paginated lists. On desktop, follow it with the bottom player and side panel controls, then the profile menu. Use unboxed icons with the same color and weight whether the panels are open or closed. Disable the player control while the player is absent so search stays put. The side panel remembers its tab and width. Drag its left edge to resize it up to 40% of the window.
+
+The desktop mini player floats at the bottom center. Keep the cover, title, artist, playback controls, and a thin progress line visible. The cover and text expand the player. The app shell provides clearance for the last row and keyboard focus. Leave player spacing out of individual pages.
 
 Everything that floats above the page shares one surface: `--aurral-surface-popover`, a `--aurral-border-overlay` border, and `--aurral-shadow-popover`. Floating surfaces are solid, and nothing blurs the page behind them. Modals sit on `--aurral-scrim`. Build a dialog on `ConfirmModal` or `ModalShell` when one fits, and render any other dialog's backdrop with `ModalBackdrop` from `components/ModalBackdrop.tsx`. It puts the dialog in `document.body`. A dialog left inside the page opens under the player and tab bar, because pages with an artwork wash isolate their own layers.
 
@@ -67,11 +101,18 @@ Pages with an artwork wash swap `--aurral-surface-raised`, `--aurral-surface-hov
 
 Two shared rules near the end of `frontend/src/index.css` apply the surface. One covers menus, popovers, suggestions, and toasts, and the other covers modals. Add a new floating element to the matching selector list instead of setting its border, radius, background, or shadow in its own rule. The shared rules come later in the file, so those values would never show. Tooltips set the surface themselves and use `--aurral-radius-sm`. Build a new menu on an existing menu class such as `.artist-options-menu` when you can. It already has the surface and opens as a bottom sheet on phones. Give an action `LibraryMenuItem` a `description` when it needs context, such as where a queue stopped. It shows as a muted second line.
 
-Fields sit one step above whatever holds them, so an input reads the same on the page, in a settings card, or in a modal. Use `Select` from `components/Select.tsx` for every dropdown instead of a native `<select>`. It opens on the menu surface, and as a bottom sheet on phones. Pass `searchable` when the list is too long to scroll, such as a list of countries.
+`--aurral-surface-field` mixes the raised and hover surfaces equally in Oklab so fields follow the surrounding surface. Use `Select` from `components/Select.tsx` for dropdowns. It opens on the menu surface, and as a bottom sheet on phones. Pass `searchable` when the list is too long to scroll, such as a list of countries.
 
 Text uses `--aurral-text` (white), `--aurral-text-muted` for secondary text, and `--aurral-text-subtle` for metadata and placeholders. `--aurral-accent` is white in the dark theme. Immersive mode tints it from artwork, so components use the token and never pick a color.
 
-Status colors are the exception to grayscale: `--aurral-success` for in the Library, `--aurral-warning` for incomplete or needs attention, `--aurral-danger` for failed, and `--aurral-scheduled` for an album that downloads on its release date.
+Brand and semantic colors stay in color rather than being flattened to grayscale:
+
+- **Brand:** Keep the Aurral logo (`arralogo.svg`) in its brand green (`#84cc16`). Do not recolor it to white or monochrome unless it sits inside a single-color icon context.
+- **Interactive and links:** Use `--aurral-control-on` for active switches and controls, and `--aurral-info` for links and informational actions that need to read as clickable at a glance.
+- **Positive:** Use `--aurral-success` for in-Library indicators, connected states, and positive confirmations or actions.
+- **Warning and scheduled:** Use `--aurral-warning` for incomplete items or states that need attention, and `--aurral-scheduled` for an album that downloads on its release date.
+- **Negative and destructive:** Use `--aurral-danger` (and `.btn-danger` / `.btn-ghost-danger`) for failures, errors, and destructive actions like deleting, disconnecting, or revoking.
+- **Friends:** Friend libraries use a small per-friend color from `--aurral-friend-1` through `--aurral-friend-6` for the inline source dot and the copy-from-friend action.
 
 ## Shape
 
@@ -89,10 +130,46 @@ Artist images are circles. Album and playlist artwork uses `--aurral-radius`.
 
 ## Buttons
 
-- **Play** is round and filled with `--aurral-accent`. It is the only round button, and each view has at most one.
+- **Playback** has one primary action per playable item. Use `CollectionPlayButtons` for the labeled pill and adjacent shuffle action. Set `previewOnly` when every playable item is a preview. `playbackAction` keeps the icon, verb and accessible name together. Follow Play or Preview with Shuffle, Favorite, the Library or Sync action, then More. Use compact controls on cards and rows.
 - **Primary** (`.btn-primary`) inverts the page: white fill and black text in the dark theme. Use it for the one action that moves the user forward.
 - **Secondary** (`.btn-secondary`) is for alternatives and retries.
-- **Icon** buttons have no border or fill until hover. Give each one a label through `TooltipButton`.
+- **Danger** (`.btn-danger`, `.btn-ghost-danger`) is for destructive actions like deleting, disconnecting, or revoking.
+- **Icon** buttons on the page have no border or fill until hover. When an action appears over artwork, give it a contrasting fill. Give each one a label through `TooltipButton`.
+
+Keep adjacent actions the same height. Collection headers share `--native-library-detail-action-size` (36px, 44px with a coarse pointer). `.btn--full` sets width only. Give touch controls a 44px target, including icon buttons, sort controls and section links. Keep the entire **More** target clear of the caption and neighboring cards.
+
+## Playback and Library actions
+
+**Play** and **Shuffle** include Library tracks and previews. **Play next** and **Add to queue** still use Library tracks only. Omit queue actions when there are none. **Preview** on a song temporarily interrupts the queue. A collection preview plays through its tracks in order. **Pause** pauses the current queue. In Library, browsing a few albums must never determine what a page action plays.
+
+On Library Overview, give **Recently played**, **Recently added**, **Explore**, **Most played** and **Recently released** their own album rails in that order. Skip empty rails. **Explore** samples playable albums at random. On the other rails, **Show all** carries the sort and library source into Albums without changing the listener’s saved sort. Keep mixes in Discover and playlists in Playlists.
+
+Use **Shuffle all** as the primary action on Overview, Albums and Tracks. Keep **Play all** and scans in **More**. Scope playback to the full selection across pages. On Albums, search and filter albums before queuing their playable tracks.
+
+Keep playlist creation to a name and optional description. Use the same dialog from the sidebar, Playlists page and queue. Put descriptions under the title in `CollectionHeader`. Keep publishing and invitations in **More** and listening history in **Edit details**.
+
+Discover, Favorites, Search and the sidebar open the same synced playlist. Use the saved order, cover, playback settings and management actions. Keep the heart tied to the original catalog playlist. Syncing during playback preserves the queue, playback position, highlighted song and pause control. Stopping sync leaves an editable playlist.
+
+Use the same section heading as the artist page. Open mixed playlists on **All tracks**. **In Library** keeps the original track numbers and limits search and selection to full songs. Show **Tracks** alone when switching would show the same list or an empty one. Keep one primary action. On mixed playlists, **Play** and **Shuffle** include every playable track in the count. Offer previews on individual rows and in **More**. For a playlist with only samples, use **Preview**.
+
+Leave playable tracks unmarked. For unavailable tracks, mute the row and show the reason in the leading slot or beside the artist on narrow screens. Keep previews labeled.
+
+Use `playlistPlaybackCounts` on the resolved tracks. A mixed playlist might read **100 tracks · 42 in Library · 58 previews** with **42 owned · 58 previews** on its card. A card can use the track count until the listener opens or plays the playlist. Avoid fetching track lists just to fill captions. Playing from a card queues the same tracks as the detail page. For a single source, use **50 tracks in Library** or **30 previews**. Count unavailable tracks separately and skip them in playback. A provider name describes the list's origin. A full track streamed from a friend still belongs to that friend.
+
+- **Before playback**, use `PreviewChip` in place of a recording's duration, or before the artist on narrow rows. Use **No preview** for a missing clip. Keep navigation and permitted Library actions available. Resolve unknown sources on play without extra requests for labels. Keep the action busy while it loads. If the request fails, let the listener retry. Only report a missing preview after a successful lookup.
+- **During playback**, read the preview flag from the queue entry. Keep **Preview** first in the subtitle, including the queue, the compact player, Now playing, full screen, system playback controls and spoken labels. Show the actual stream duration, including for short fallback clips. Saved Flow samples follow the same rule.
+- **Row and card previews** play in the normal queue through `useTrackPlayback` and `useCatalogPlayback`, with standard **Play** / **Pause** controls and the surrounding collection queued when started from a list.
+
+Use `useCatalogPlayback` and `CatalogPlaybackButton` for card playback, including Search. The waveform means **Preview**. A triangle means **Play**. While checking Library status, keep navigation available and wait to offer playback. The latest selection wins if two requests finish out of order. If playback fails, report the error and keep the current queue.
+
+Show only actions the listener can use. Check playlist access separately from permission to download music.
+
+- **Favorite** (heart) bookmarks an artist, album or catalog playlist without downloading music or starting a sync. Library tracks share their favorite state with the player and Subsonic. Use the favorite ID on saved playlist and Flow songs, including saved samples. Offer **Favorite** in **More** on browse cards and rows. Keep the heart directly available on detail pages and in the player. Omit the action for standalone catalog samples and local playlists. Disable only the item being saved. Confirm saves from the menu with a toast and offer **Undo** after removal.
+- **Add to Library** (download icon) queues a missing track. Show **Queued**, **Downloading**, **Needs review** or **Download failed** beside the artist. Use `useTrackDownload` for the action in **More** and in the player. Retry the existing job. Offer review only to listeners who can act on it. **Add to playlist** (plus) chooses a destination.
+- **Add to Library** never interrupts playback. In the local single-song confirmation, offer **Queue when ready** during music and **Play when ready** while idle or previewing that song. Queue the file first in **Up next** when it becomes playable, even if playback has advanced. Clearing the queue cancels a pending insertion. Changing playback cancels an automatic start. Only the latest choice applies. **Save only** or leaving the player session cancels either action and keeps the download.
+- A playable Library file changes the row to **Play**, updates the collection counts, and upgrades a matching playing preview in place without restarting playback so the player shows the Library favorite control instead of a download button. **Play when ready** starts the Library file from the beginning and preserves upcoming songs.
+- **Sync playlist** (circular arrows) confirms how many tracks the Library can supply, how many Aurral will try to download and how often the list updates. Show **Synced from Deezer** with the source in the header. Keep **Sync now** and **Auto-sync** in **More**. Reserve **Save as playlist** for a one-time copy.
+- **Delete playlist** keeps music by default, including on synced playlists. Removing files downloaded for the playlist requires a separate opt-in.
 
 ## Icons
 
@@ -100,7 +177,7 @@ Icons come from `frontend/src/components/icons.tsx`, which wraps Untitled UI ico
 
 ## Empty, error, and loading states
 
-Use `.search-empty-panel` for empty and error states: an icon in `.search-empty-panel__icon`, a title, one short message, and at most one action. Errors use `AlertCircle`, `role="alert"`, a title that starts with "Couldn't load", and a "Try again" button when retrying can help.
+Use `StatePanel` from `components/StatePanel.tsx` for empty and error states. It owns the `.search-empty-panel` layout. Give it a title, an optional icon and short message, and at most one action. For a load failure, pass `role="alert"` and a title that starts with "Couldn't load". The panel supplies `AlertCircle` by default. Pass `onRetry` and `retrying` for the shared "Try again" button when retrying can help.
 
 When one source fails but other results still render, keep the results and show a one-line inline notice above them instead of a panel: `AlertCircle`, a sentence that starts with "Couldn't load", and a "Try again" text button.
 
@@ -119,6 +196,8 @@ Build every section from the primitives in `pages/Settings/SettingsLayout.tsx`:
 - `SettingsRow` puts the label and one line of help on the left and the control on the right. Use `stack` for wide controls such as text areas.
 - `SettingsServiceRow` shows a service name, a short status (**On**, **Off**, **Not set up**, or **Needs setup**), and a chevron. It opens the service's detail in the same pane. Do not add card grids or a modal per service.
 - Use a table only for a few short columns. When each item has a description or several values, use two-line rows like **Status > Tasks**: name and description on the left, schedule and result on the right.
+
+In Library settings, group managed and read-only paths under **Folders**. Use labeled radio rows for the release window and for keeping or moving originals. Keep the active filters visible when **Advanced** is closed. Show the effect of changing artist defaults and the source and destination of a folder import before applying changes.
 
 Larger editors that are not settings use the same frame: `SettingsShell` for the modal and its list, and `SettingsPane` for the bar and content column. The flow editor lists flows, and playlist import lists sources. An action that moves forward, such as **Import**, sits in the bar.
 
@@ -148,7 +227,9 @@ Artwork can use colors extracted from the artwork. Keep those values tied to art
 
 The stylesheet owns Aurral's own light and dark colors. Other themes are stored as a few input colors, and `frontend/src/utils/theme.ts` generates the color roles from them with contrast targets and writes them over the stylesheet values. A token outside those roles keeps Aurral's value in every theme, so derive a new color token from a role token when it should follow the theme. The **Immersive mode** setting, on by default, is the one exception to the artwork rule above. It feeds the cover color through the same contrast checks, so components should not apply artwork colors to controls themselves.
 
-Immersive mode also controls artwork washes at the top of Discover, Recommended, Trending, detail pages, and profiles and in Now playing, plus decorative artwork backdrops in search. Use `useArtworkWash` for extracted background colors so they follow this preference. To tint a card's hover from its artwork, spread `artworkHoverTint` on the card and read `--card-tint-surface` and `--card-tint-text` in its CSS with a neutral fallback. The theme document keeps the stored `matchArtwork` field so existing account and browser preferences carry over.
+Immersive mode also controls artwork washes at the top of Trending, detail pages, and profiles and in Now playing, plus decorative artwork backdrops in search. Use `useArtworkWash` for extracted background colors so they follow this preference. To tint a card's hover from its artwork, spread `artworkHoverTint` on the card and read `--card-tint-surface` and `--card-tint-text` in its CSS with a neutral fallback. The theme document keeps the stored `matchArtwork` field so existing account and browser preferences carry over.
+
+In Appearance, place the System, Light and Dark controls above the theme circles. Show built-in themes as circles followed by **+ Custom**, which opens **Create theme**. Mark the selected preset with a ring and check. Use the palette for the current light or dark mode, independent of the playing track. List saved themes below the circles with a check for the selection and a pencil to open the editor. Apply each choice immediately. Keep **Immersive mode** below the themes.
 
 ## Reuse shared controls
 
@@ -182,6 +263,22 @@ Keep a component-specific control class when the control has a dedicated layout 
 
 Menu items and switches have different roles. Use `role="menuitem"` or `role="switch"` only when the control has that behavior.
 
+## Context and action menus
+
+Build item menus on `LibraryItemMenu` and use `groupMenuItems` to separate non-empty groups. Use `MusicItemMenu` on music cards and song rows. Keep top-level menus to roughly eight rows.
+
+1. On touch, lead with playback for playable cards and rows without a dedicated play button. Follow with **Add to favorites** or **Remove from favorites** when available. Skip actions already visible in a header. Then offer **Play next**, **Add to queue** and **Start radio** where available.
+2. Follow with **Add to playlist**, **Add to Library** or **Sync playlist** where available, then navigation and **Share**. Use the same verbs on every surface.
+3. Group Library track and album details, maintenance and admin actions under **Manage**. If the listener can only **View info**, show it directly. Put destructive actions last and add an ellipsis when they open a confirmation dialog.
+
+Use one trailing checkmark (`checked` or `radio` with `selected`) for the selected item.
+
+Keep plugin actions in the item's **More** menu. When an action returns links, use the shared `PluginLinksDialog` to show each title, optional source and time, and an external link icon. Open the destination in a new tab. A message alone gets a toast.
+
 ## Review the visual result
 
-The linter checks token use and a few shared controls. It cannot judge spacing, visual hierarchy, interaction states, keyboard flow, responsive behavior, or whether a new component fits Aurral's existing patterns. Review those details against the current interface and style references when you change UI.
+The linter checks token use and a few shared controls. Review the result with a mouse, with the keyboard, and at phone width without hover. Check that focus is visible, Escape returns focus to the opener, and long names leave room for actions.
+
+Compare the same component on different pages at the same width. Check the first and last cards against the heading, then compare artwork size, captions, hover, menu position and playback. Check at rest, on hover, with keyboard focus and on touch. Include loading, missing artwork and a slow Library lookup.
+
+For playback changes, follow a Library track and a preview from the list through the queue, minimized player, Now playing, and full screen. Check what happens when a song is unavailable. Try mixed, Library-only, and preview-only playlists with a regular account as well as an admin.

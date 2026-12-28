@@ -1,3 +1,4 @@
+import "../helpers/unpacedMetadata.ts";
 import { isStepFrom, stepFrom, usenetCandidate } from "./fixtures.ts";
 import { signedInAs } from "../helpers/honoApp.ts";
 import { testUser } from "../helpers/userFixtures.ts";
@@ -10,18 +11,19 @@ import {
   usenetIndexer,
   usenetRelease,
 } from "./fixtures.ts";
-import { test, afterAll, vi, type TestContext } from "vite-plus/test";
+import { test, afterAll, afterEach, vi, type TestContext } from "vite-plus/test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { basename, dirname, join } from "node:path";
 import { cp, mkdir, readdir, rm, stat } from "node:fs/promises";
 import { parseFile } from "music-metadata";
-import { setupIsolatedBackend, cleanupIsolatedState } from "../helpers/backendTestHarness.ts";
+import {
+  setupIsolatedBackend,
+  cleanupIsolatedState,
+  resetDatabase,
+} from "../helpers/backendTestHarness.ts";
+import { writeAudioFixture } from "../helpers/flacFixture.ts";
 import { brainzmashGroup, serveGroups } from "../helpers/releaseFixture.ts";
 import { requireFixture } from "../playlists/fixtures.ts";
-
-const execFileAsync = promisify(execFile);
 
 type SourcePayload = import("../../backend/services/download/sourcePipeline.ts").SourcePayload;
 const [
@@ -29,9 +31,9 @@ const [
   { dbOps, userOps },
   { downloadTracker },
   { getDownloadClient },
-  { processSourcePipelinePayload },
+  { processSourcePipelinePayload, discardSourceWork },
   { usenetSource },
-  { processPipelinePayload },
+  { processPipelinePayload, failPipelineJob },
   { downloadWorker, startWorkerIfPending },
   { buildSlskdRankingHistoryOptions },
   { prowlarrClient },
@@ -85,8 +87,13 @@ const [
   () => import("../../backend/services/jobs/queues.ts"),
 );
 
-afterAll(async () => {
+afterEach(async () => {
   await downloadWorker.stopAndDrain();
+  for (const job of downloadTracker.getAll()) downloadTracker.removeJob(job.id);
+  db.exec("DELETE FROM rejected_download_sources");
+});
+
+afterAll(async () => {
   await cleanupIsolatedState(state);
 });
 
@@ -112,22 +119,26 @@ async function runToEnd(
 // Serves the album's one release from the metadata provider and returns its ID.
 async function serveRelease(
   t: TestContext,
-  group: string,
+  group: string | string[],
   titles: string[],
   title: string = "Album",
 ) {
-  await serveGroups(t, [
-    brainzmashGroup({
-      id: group,
-      title,
-      artist: "The Band",
-      artistId: "the-band",
-      releases: [
-        { id: `${group}-release`, tracks: titles.map((title) => ({ title, durationMs: 1000 })) },
-      ],
-    }),
-  ]);
-  return `${group}-release`;
+  const groups = [group].flat();
+  await serveGroups(
+    t,
+    groups.map((id) =>
+      brainzmashGroup({
+        id,
+        title,
+        artist: "The Band",
+        artistId: "the-band",
+        releases: [
+          { id: `${id}-release`, tracks: titles.map((title) => ({ title, durationMs: 1000 })) },
+        ],
+      }),
+    ),
+  );
+  return `${groups[0]}-release`;
 }
 
 function useSlskd() {
@@ -149,27 +160,12 @@ async function writeTracks(
   await mkdir(folder, { recursive: true });
   const files: string[] = [];
   for (const [index, title] of titles.entries()) {
-    const filePath = join(folder, `${String(numbers[index]).padStart(2, "0")} ${title}.flac`);
-    await execFileAsync("ffmpeg", [
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-y",
-      "-f",
-      "lavfi",
-      "-i",
-      "anullsrc=r=44100:cl=stereo",
-      "-t",
-      "1",
-      "-c:a",
-      "flac",
-      "-metadata",
-      `title=${title}`,
-      "-metadata",
-      "artist=The Band",
-      filePath,
-    ]);
-    files.push(filePath);
+    files.push(
+      await writeAudioFixture(
+        join(folder, `${String(numbers[index]).padStart(2, "0")} ${title}.flac`),
+        { tags: { title, artist: "The Band" }, overwrite: true },
+      ),
+    );
   }
   return files;
 }
@@ -207,7 +203,7 @@ function addAlbumJobs(
   return ids;
 }
 
-async function makeAlbum(t: TestContext, group: string) {
+async function makeAlbum(t: TestContext, group: string, served: string[] = [group]) {
   const titles = ["First", "Second"];
   const folder = join(state.baseDir, group);
   const files = await writeTracks(folder, titles);
@@ -225,7 +221,7 @@ async function makeAlbum(t: TestContext, group: string) {
       downloadAttemptId: getActiveDownloadAttemptId(jobId),
       playlistId: "library",
       playlistGeneration: 0,
-      releaseMbid: await serveRelease(t, group, titles),
+      releaseMbid: served.length ? await serveRelease(t, served, titles) : `${group}-release`,
       destination: `The Band/${group}`,
       albumGrab: true,
       albumGroupJobIds: ids,
@@ -277,6 +273,111 @@ test("one Usenet NZB fills two sibling jobs", async (t) => {
       (item) => item.downloadMethod === "album" && item.actualDownloadSource === "usenet",
     ),
   );
+});
+
+async function twoEditions(t: TestContext, group: string) {
+  const groups = [group, `${group}-deluxe`];
+  const editions = [await makeAlbum(t, group, groups), await makeAlbum(t, groups[1]!, [])];
+  vi.spyOn(downloadWorker, "start").mockImplementation(async () => {});
+  vi.spyOn(downloadPipelineQueue, "start").mockImplementation(async () => undefined);
+  for (const edition of editions) {
+    downloadTracker.setDownloading(edition.ids[0]!);
+    const queued = downloadPipelineQueue.enqueue(structuredClone(edition.payload));
+    t.onTestFinished(() => {
+      downloadPipelineQueue.cancel(queued);
+    });
+  }
+  const nzbget = mockNzbget(t, editions[0]!.folder, [77, 78]);
+  const candidate = usenetCandidate({
+    guid: `${group}-release`,
+    title: "The Band - Album",
+    album: "Album",
+    downloadUrl: "https://nzb.test/release",
+  });
+  const start = (edition: (typeof editions)[number]) =>
+    runUsenet({ ...edition.payload, candidates: [candidate], candidateIndex: 0 });
+  const landed = () =>
+    editions
+      .flatMap((edition) => edition.ids)
+      .map((id) => {
+        const job = downloadTracker.getJob(id);
+        return [job?.albumMbid, job?.trackName, job?.status];
+      });
+  return { editions, nzbget, start, landed };
+}
+
+test("album grabs for two editions that pick the same Usenet release share one download, and both land", async (t) => {
+  const { editions, nzbget, start, landed } = await twoEditions(t, "shared-grab");
+
+  const started = await Promise.all(editions.map(start));
+  assert.equal(nzbget.append.mock.calls.length, 1);
+  assert.deepEqual(pendingIds(started), ["nzbget:77", "nzbget:77"]);
+
+  for (const step of started) await runToEnd(step);
+  assert.deepEqual(landed(), [
+    ["shared-grab", "First", "done"],
+    ["shared-grab", "Second", "done"],
+    ["shared-grab-deluxe", "First", "done"],
+    ["shared-grab-deluxe", "Second", "done"],
+  ]);
+  assert.equal(nzbget.removed.mock.calls.length, 1);
+});
+
+test("cancelling an album grab keeps the shared Usenet download while another album grab imports it", async (t) => {
+  const { editions, nzbget, start, landed } = await twoEditions(t, "cancelled-grab");
+  const [first, second] = await Promise.all(editions.map(start));
+  const leader = editions[0]!.ids[0];
+  const setDone = downloadTracker.setDone.bind(downloadTracker);
+  let cancelled: Promise<void> | undefined;
+  vi.spyOn(downloadTracker, "setDone").mockImplementation((id, ...rest) => {
+    const done = setDone(id, ...rest);
+    if (id === leader) cancelled = discardSourceWork(stepFrom(second, "usenet"), usenetSource);
+    return done;
+  });
+
+  await runToEnd(first);
+  assert.ok(cancelled);
+  await cancelled;
+  assert.equal(nzbget.removed.mock.calls.length, 1);
+  assert.deepEqual(landed().slice(0, 2), [
+    ["cancelled-grab", "First", "done"],
+    ["cancelled-grab", "Second", "done"],
+  ]);
+});
+
+test("an album grab that crashed while importing lets go of the shared Usenet download when it runs again", async (t) => {
+  const { editions, start } = await twoEditions(t, "crashed-grab");
+  const staging = join(state.dataDir, "_staging", "usenet");
+  const leftBefore = new Set(await readdir(staging).catch((): string[] => []));
+  const [first, second] = await Promise.all(editions.map(start));
+  const finalize = stepFrom(await runUsenet(stepFrom(first, "usenet")), "usenet");
+  downloadTracker.setDone(editions[0]!.ids[0]!, join(state.baseDir, "crashed-grab.flac"));
+
+  await runToEnd(second);
+  await processPipelinePayload(finalize);
+  assert.deepEqual(
+    (await readdir(staging)).filter((name) => !leftBefore.has(name)),
+    [],
+  );
+});
+
+test("an album grab never joins a Usenet release another album grab is already importing", async (t) => {
+  const { editions, nzbget, start, landed } = await twoEditions(t, "imported-grab");
+
+  const first = await runUsenet(stepFrom(await start(editions[0]!), "usenet"));
+  assert.equal(stepFrom(first, "usenet").phase, "finalize");
+  const second = await start(editions[1]!);
+  assert.deepEqual(pendingIds([second]), ["nzbget:78"]);
+  assert.equal(nzbget.append.mock.calls.length, 2);
+
+  await runToEnd(first);
+  await runToEnd(second);
+  assert.deepEqual(landed(), [
+    ["imported-grab", "First", "done"],
+    ["imported-grab", "Second", "done"],
+    ["imported-grab-deluxe", "First", "done"],
+    ["imported-grab-deluxe", "Second", "done"],
+  ]);
 });
 
 test("a Usenet NZB short of the pinned release imports nothing, blocks it for every track, and hands the album to the next album source", async (t: import("vite-plus/test").TestContext) => {
@@ -353,44 +454,14 @@ async function makeUpgrades(
   await mkdir(folder, { recursive: true });
   await mkdir(originals, { recursive: true });
   for (const [index, title] of files.entries()) {
-    await execFileAsync("ffmpeg", [
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-f",
-      "lavfi",
-      "-i",
-      "anullsrc=r=44100:cl=stereo",
-      "-t",
-      "1",
-      "-c:a",
-      "flac",
-      "-metadata",
-      `title=${title}`,
-      "-metadata",
-      "artist=The Band",
-      join(folder, `0${index + 1} ${title}.flac`),
-    ]);
+    await writeAudioFixture(join(folder, `0${index + 1} ${title}.flac`), {
+      tags: { title, artist: "The Band" },
+    });
   }
   const upgradeIds: (string | null)[] = [];
   for (const [index, title] of titles.entries()) {
     const original = join(originals, `${index} ${title}.mp3`);
-    await execFileAsync("ffmpeg", [
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-f",
-      "lavfi",
-      "-i",
-      "anullsrc",
-      "-t",
-      "1",
-      "-c:a",
-      "libmp3lame",
-      "-b:a",
-      "128k",
-      original,
-    ]);
+    await writeAudioFixture(original, { codec: "mp3" });
     const sourceId = createTrackedJob(
       downloadTracker,
       { artistName: "The Band", albumName: group, trackName: title, durationMs: 1000 },
@@ -613,7 +684,7 @@ test("overlapping static playlists share one Usenet release across their track j
     const job = downloadTracker.getJob(jobId);
     assert.ok(job != null);
     assert.equal(job.status, "done");
-    assert.ok((await stat(job.finalPath!)).isFile());
+    assert.ok((await stat(job.finalPath)).isFile());
   }
 });
 
@@ -659,42 +730,15 @@ async function pinnedUpgrade(
       nzbget: { enabled: true, url: "http://127.0.0.1:9" },
     },
   });
-  const mp3 = ["-c:a", "libmp3lame", "-b:a", "128k"];
   const original = join(resolveDownloadRoot(), "The Band", group, "02 - Second.mp3");
-  await mkdir(dirname(original), { recursive: true });
-  await execFileAsync("ffmpeg", [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-f",
-    "lavfi",
-    "-i",
-    "anullsrc",
-    "-t",
-    "1",
-    ...mp3,
-    original,
-  ]);
+  await writeAudioFixture(original, { codec: "mp3" });
   const folder = join(state.baseDir, `${group}-release`);
-  await mkdir(folder, { recursive: true });
   for (const [index, title] of titles.entries()) {
-    await execFileAsync("ffmpeg", [
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-f",
-      "lavfi",
-      "-i",
-      "anullsrc=r=44100:cl=stereo",
-      "-t",
-      "1",
-      ...(releaseCodec === "flac" ? ["-c:a", "flac"] : mp3),
-      "-metadata",
-      `title=${title}`,
-      "-metadata",
-      "artist=The Band",
-      join(folder, `0${index + 1} ${title}.${releaseCodec}`),
-    ]);
+    await writeAudioFixture(join(folder, `0${index + 1} ${title}.${releaseCodec}`), {
+      codec: releaseCodec === "flac" ? "flac" : "mp3",
+      input: "sine=f=440:r=44100",
+      tags: { title, artist: "The Band" },
+    });
   }
   const album = {
     artistName: "The Band",
@@ -824,11 +868,13 @@ async function releaseUpgrades(
     owners = ["library", "library"],
     pins = [`${group}-release`, `${group}-release`],
     missing,
+    losslessOriginal = false,
   }: {
     requestGroupIds?: (string | null)[];
     pins?: string[];
     owners?: string[];
     missing?: () => boolean;
+    losslessOriginal?: boolean;
   } = {},
 ) {
   for (const job of downloadTracker.getAll()) downloadTracker.removeJob(job.id);
@@ -870,42 +916,19 @@ async function releaseUpgrades(
   };
   const sourceIds: (string | null)[] = [];
   for (const [index, title] of titles.entries()) {
-    await execFileAsync("ffmpeg", [
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-f",
-      "lavfi",
-      "-i",
-      "anullsrc=r=44100:cl=stereo",
-      "-t",
-      "1",
-      "-c:a",
-      "flac",
-      "-metadata",
-      `title=${title}`,
-      "-metadata",
-      "artist=The Band",
-      join(folder, `0${index + 1} ${title}.flac`),
-    ]);
-    const original = join(resolveDownloadRoot(), "The Band", group, `0${index + 1} - ${title}.mp3`);
-    await mkdir(dirname(original), { recursive: true });
-    await execFileAsync("ffmpeg", [
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-f",
-      "lavfi",
-      "-i",
-      "anullsrc",
-      "-t",
-      "1",
-      "-c:a",
-      "libmp3lame",
-      "-b:a",
-      "128k",
-      original,
-    ]);
+    await writeAudioFixture(join(folder, `0${index + 1} ${title}.flac`), {
+      tags: { title, artist: "The Band" },
+    });
+    const original = join(
+      resolveDownloadRoot(),
+      "The Band",
+      group,
+      `0${index + 1} - ${title}.${losslessOriginal ? "flac" : "mp3"}`,
+    );
+    await writeAudioFixture(original, {
+      codec: losslessOriginal ? "flac" : "mp3",
+      input: "anullsrc",
+    });
     const id = createTrackedJob(
       downloadTracker,
       {
@@ -919,7 +942,7 @@ async function releaseUpgrades(
     );
     assert.ok(id != null);
     downloadTracker.setDone(id, original, group);
-    downloadTracker.updateQuality(id, { tier: "mp3-128" });
+    downloadTracker.updateQuality(id, { tier: losslessOriginal ? "flac-standard" : "mp3-128" });
     sourceIds.push(id);
   }
   const queued: PipelinePayload[] = [];
@@ -1015,7 +1038,7 @@ test("an upgrade started while another upgrade downloads the same release waits 
   second = await processPipelinePayload(second);
   assert.ok(second != null);
   assert.deepEqual([second.phase, (second.delaySeconds ?? 0) > 0], ["waiting", true]);
-  second = await processPipelinePayload(second!);
+  second = await processPipelinePayload(second);
   assert.equal(second!.phase, "waiting");
   assert.equal(append.mock.calls.length, 1);
 
@@ -1180,7 +1203,7 @@ test("an upgrade whose user is disabled while the upgrade check runs is not held
   assert.deepEqual(
     requireFixture(upgrades.queued[0]).albumGroupJobIds!.map(
       (id) => trackedJob(downloadTracker, id).upgradeForJobId,
-    )!,
+    ),
     [upgrades.sourceIds[0]],
   );
 });
@@ -1287,23 +1310,7 @@ async function gateUpgradeSearches(t: import("vite-plus/test").TestContext, grou
   return {
     addSource: async (group: string) => {
       const original = join(resolveDownloadRoot(), "The Band", group, "01 - Only.mp3");
-      await mkdir(dirname(original), { recursive: true });
-      await execFileAsync("ffmpeg", [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "lavfi",
-        "-i",
-        "anullsrc",
-        "-t",
-        "1",
-        "-c:a",
-        "libmp3lame",
-        "-b:a",
-        "128k",
-        original,
-      ]);
+      await writeAudioFixture(original, { codec: "mp3" });
       const id = createTrackedJob(
         downloadTracker,
         {
@@ -1370,7 +1377,6 @@ test("an upgrade asked for while Search all's upgrades wait for the worker start
 });
 
 test("an upgrade the worker cannot start is removed and keeps its file", async (t) => {
-  for (const job of downloadTracker.getAll()) downloadTracker.removeJob(job.id);
   const groups = ["started-first", "started-second"];
   const queued: PipelinePayload[] = [];
   await serveGroups(
@@ -1397,23 +1403,7 @@ test("an upgrade the worker cannot start is removed and keeps its file", async (
   const sourceIds: (string | null)[] = [];
   for (const group of groups) {
     const original = join(resolveDownloadRoot(), "The Band", group, "01 - Only.mp3");
-    await mkdir(dirname(original), { recursive: true });
-    await execFileAsync("ffmpeg", [
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-f",
-      "lavfi",
-      "-i",
-      "anullsrc",
-      "-t",
-      "1",
-      "-c:a",
-      "libmp3lame",
-      "-b:a",
-      "128k",
-      original,
-    ]);
+    await writeAudioFixture(original, { codec: "mp3" });
     const id = createTrackedJob(
       downloadTracker,
       {
@@ -1461,7 +1451,6 @@ test("an upgrade the worker cannot start is removed and keeps its file", async (
 });
 
 test("a track removed while its upgrade's release details are read gets no upgrade", async (t) => {
-  for (const job of downloadTracker.getAll()) downloadTracker.removeJob(job.id);
   const removing: { track: string | null } = { track: null };
   await serveGroups(t, [], {
     missing: () => {
@@ -1480,23 +1469,7 @@ test("a track removed while its upgrade's release details are read gets no upgra
     },
   });
   const original = join(resolveDownloadRoot(), "The Band", "removed-upgrade", "01 - First.mp3");
-  await mkdir(dirname(original), { recursive: true });
-  await execFileAsync("ffmpeg", [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-f",
-    "lavfi",
-    "-i",
-    "anullsrc",
-    "-t",
-    "1",
-    "-c:a",
-    "libmp3lame",
-    "-b:a",
-    "128k",
-    original,
-  ]);
+  await writeAudioFixture(original, { codec: "mp3" });
   const id = createTrackedJob(
     downloadTracker,
     {
@@ -1523,7 +1496,6 @@ test("a track removed while its upgrade's release details are read gets no upgra
 });
 
 test("an album grab that takes an upgrade while its release details are read keeps it", async (t) => {
-  for (const job of downloadTracker.getAll()) downloadTracker.removeJob(job.id);
   const claimed: { upgrade: string | null } = { upgrade: null };
   await serveGroups(t, [], {
     missing: () => {
@@ -1544,23 +1516,7 @@ test("an album grab that takes an upgrade while its release details are read kee
     },
   });
   const original = join(resolveDownloadRoot(), "The Band", "claimed-upgrade", "01 - First.mp3");
-  await mkdir(dirname(original), { recursive: true });
-  await execFileAsync("ffmpeg", [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-f",
-    "lavfi",
-    "-i",
-    "anullsrc",
-    "-t",
-    "1",
-    "-c:a",
-    "libmp3lame",
-    "-b:a",
-    "128k",
-    original,
-  ]);
+  await writeAudioFixture(original, { codec: "mp3" });
   const id = createTrackedJob(
     downloadTracker,
     {
@@ -1586,7 +1542,6 @@ test("an album grab that takes an upgrade while its release details are read kee
 });
 
 test("a track unmonitored while its upgrade's release details are read gets no upgrade", async (t) => {
-  for (const job of downloadTracker.getAll()) downloadTracker.removeJob(job.id);
   const original = join(resolveDownloadRoot(), "The Band", "unmonitored-upgrade", "01 - First.mp3");
   const artist = upsertLibraryArtist({
     identityKey: "name:unmonitored-upgrade",
@@ -1625,23 +1580,7 @@ test("a track unmonitored while its upgrade's release details are read gets no u
     },
   });
   useSlskd();
-  await mkdir(dirname(original), { recursive: true });
-  await execFileAsync("ffmpeg", [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-f",
-    "lavfi",
-    "-i",
-    "anullsrc",
-    "-t",
-    "1",
-    "-c:a",
-    "libmp3lame",
-    "-b:a",
-    "128k",
-    original,
-  ]);
+  await writeAudioFixture(original, { codec: "mp3" });
   const id = createTrackedJob(
     downloadTracker,
     {
@@ -1661,33 +1600,18 @@ test("a track unmonitored while its upgrade's release details are read gets no u
 
   assert.equal(await queueQualityUpgrade(trackedJob(downloadTracker, id)), "queued");
   await runWorker();
-  assert.equal((await unmonitoring.result)?.monitored, false);
+  const unmonitored = await unmonitoring.result;
+  assert.ok(unmonitored && !("error" in unmonitored));
+  assert.equal(unmonitored.monitored, false);
   assert.equal(downloadTracker.findActiveUpgradeJob(trackedJob(downloadTracker, id)), null);
   assert.equal(trackedJob(downloadTracker, id).finalPath, original);
 });
 
 test("an upgrade still waiting for the worker when every download source is turned off ends as no upgrade and keeps its file", async (t) => {
-  for (const job of downloadTracker.getAll()) downloadTracker.removeJob(job.id);
   await serveGroups(t, []);
   useSlskd();
   const original = join(resolveDownloadRoot(), "The Band", "sources-off-upgrade", "01 - First.mp3");
-  await mkdir(dirname(original), { recursive: true });
-  await execFileAsync("ffmpeg", [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-f",
-    "lavfi",
-    "-i",
-    "anullsrc",
-    "-t",
-    "1",
-    "-c:a",
-    "libmp3lame",
-    "-b:a",
-    "128k",
-    original,
-  ]);
+  await writeAudioFixture(original, { codec: "mp3" });
   const id = createTrackedJob(
     downloadTracker,
     {
@@ -1731,28 +1655,11 @@ test("an upgrade still waiting for the worker when every download source is turn
 });
 
 test("a static playlist track whose downloads were cancelled gets no upgrade", async (t) => {
-  for (const job of downloadTracker.getAll()) downloadTracker.removeJob(job.id);
   await serveGroups(t, []);
   useSlskd();
   const playlist = flowPlaylistConfig.createStaticPlaylist({ name: "Cancelled mix" });
   const original = join(resolveDownloadRoot(), "The Band", "cancelled-upgrade", "01 - First.mp3");
-  await mkdir(dirname(original), { recursive: true });
-  await execFileAsync("ffmpeg", [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-f",
-    "lavfi",
-    "-i",
-    "anullsrc",
-    "-t",
-    "1",
-    "-c:a",
-    "libmp3lame",
-    "-b:a",
-    "128k",
-    original,
-  ]);
+  await writeAudioFixture(original, { codec: "mp3" });
   const id = createTrackedJob(
     downloadTracker,
     {
@@ -1781,24 +1688,9 @@ test("a static playlist track whose downloads were cancelled gets no upgrade", a
 test("a Usenet download of a second-disc track takes the disc in its name", async () => {
   const folder = join(state.baseDir, "usenet-disc-two");
   await mkdir(folder, { recursive: true });
-  await execFileAsync("ffmpeg", [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-f",
-    "lavfi",
-    "-i",
-    "anullsrc=r=44100:cl=stereo",
-    "-t",
-    "1",
-    "-c:a",
-    "flac",
-    "-metadata",
-    "title=Bomb",
-    "-metadata",
-    "artist=The Band",
-    join(folder, "Bomb.flac"),
-  ]);
+  await writeAudioFixture(join(folder, "Bomb.flac"), {
+    tags: { title: "Bomb", artist: "The Band" },
+  });
   const jobId = createTrackedJob(
     downloadTracker,
     {
@@ -1845,8 +1737,8 @@ test("a Usenet download of a second-disc track takes the disc in its name", asyn
   const job = downloadTracker.getJob(jobId);
   assert.ok(job != null);
   assert.equal(job.status, "done");
-  assert.equal(basename(job.finalPath!), "2-03 - Bomb.flac");
-  const { common } = await parseFile(job.finalPath!);
+  assert.equal(basename(job.finalPath), "2-03 - Bomb.flac");
+  const { common } = await parseFile(job.finalPath);
   assert.deepEqual([common.discNumber, common.trackNumber], [2, 3]);
 });
 
@@ -1878,29 +1770,14 @@ test("a Usenet download of a whole two-disc album takes the copy of a repeated t
   ]);
   const folder = join(state.baseDir, group);
   for (const [disc, position, title] of tracklist) {
-    await mkdir(join(folder, `CD${disc}`), { recursive: true });
-    await execFileAsync("ffmpeg", [
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-f",
-      "lavfi",
-      "-i",
-      "anullsrc=r=44100:cl=stereo",
-      "-t",
-      "1",
-      "-c:a",
-      "flac",
-      "-metadata",
-      `title=${title}`,
-      "-metadata",
-      "artist=The Band",
-      "-metadata",
-      `track=${position}`,
-      "-metadata",
-      `comment=CD${disc}`,
-      join(folder, `CD${disc}`, `0${position} ${title}.flac`),
-    ]);
+    await writeAudioFixture(join(folder, `CD${disc}`, `0${position} ${title}.flac`), {
+      tags: {
+        title: String(title),
+        artist: "The Band",
+        track: Number(position),
+        comment: `CD${disc}`,
+      },
+    });
   }
   const jobId = createTrackedJob(
     downloadTracker,
@@ -1946,11 +1823,8 @@ test("a Usenet download of a whole two-disc album takes the copy of a repeated t
   const job = downloadTracker.getJob(jobId);
   assert.ok(job != null);
   assert.equal(job.status, "done");
-  const { common } = await parseFile(job.finalPath!);
-  assert.deepEqual(
-    common.comments?.map((entry) => entry.text ?? entry),
-    ["CD2"],
-  );
+  const { common } = await parseFile(job.finalPath);
+  assert.deepEqual(common.description, ["CD2"]);
 });
 
 test("a Usenet download of a pinned track is not imported when its only copy runs longer than the release lists", async (t) => {
@@ -1973,28 +1847,11 @@ test("a Usenet download of a pinned track is not imported when its only copy run
   ]);
   const folder = join(state.baseDir, group);
   await mkdir(folder, { recursive: true });
-  await execFileAsync("ffmpeg", [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-f",
-    "lavfi",
-    "-i",
-    "anullsrc=r=44100:cl=stereo",
-    "-t",
-    "7",
-    "-c:a",
-    "flac",
-    "-metadata",
-    "title=Beta",
-    "-metadata",
-    "artist=The Band",
-    "-metadata",
-    "album=Long Album",
-    "-metadata",
-    "track=2",
-    join(folder, "02 Beta.flac"),
-  ]);
+  await writeAudioFixture(join(folder, "02 Beta.flac"), {
+    input: "anullsrc=r=44100:cl=stereo",
+    seconds: 7,
+    tags: { title: "Beta", artist: "The Band", album: "Long Album", track: 2 },
+  });
   const jobId = createTrackedJob(
     downloadTracker,
     {
@@ -2051,7 +1908,11 @@ test("one Soulseek batch fills two sibling jobs", async (t) => {
   const album = await makeAlbum(t, "soulseek-grab");
   useSlskd();
   const client = getDownloadClient("slskd");
-  const remoteFiles = album.files.map((filePath) => ({ file: filePath, size: 0 }));
+  const remoteFiles = album.files.map((filePath, index) => ({
+    file: filePath,
+    size: 0,
+    jobId: album.ids[index],
+  }));
   const transfers = album.files.map((filePath, index) => ({
     id: `transfer-${index}`,
     username: "peer",
@@ -2089,6 +1950,13 @@ test("one Soulseek batch fills two sibling jobs", async (t) => {
   assert.ok(queued != null);
   assert.equal(enqueue.mock.calls.length, 1);
   assert.equal(enqueue.mock.calls[0]?.[0].files.length, 2);
+  for (const [index, id] of album.ids.entries()) {
+    const job = trackedJob(downloadTracker, id);
+    assert.deepEqual(
+      [job.remoteUsername, job.remoteFilename, job.downloadClientId],
+      ["peer", album.files[index], `transfer-${index}`],
+    );
+  }
   const polled = await processPipelinePayload(queued);
   assert.ok(polled != null);
   assert.equal(polled.phase, "finalize");
@@ -2097,7 +1965,7 @@ test("one Soulseek batch fills two sibling jobs", async (t) => {
     const job = downloadTracker.getJob(id);
     assert.ok(job != null);
     assert.equal(job.status, "done");
-    assert.ok((await stat(job.finalPath!)).isFile());
+    assert.ok((await stat(job.finalPath)).isFile());
   }
   assert.equal(await stat(album.folder).catch(() => null), null);
   const names = album.ids.map((id) => basename(trackedJob(downloadTracker, id).finalPath!));
@@ -2168,24 +2036,7 @@ test("a Soulseek album removes the downloaded files it did not import", async (t
   const album = await makeAlbum(t, "soulseek-unused");
   await rm(requireFixture(album.files[1]));
   const unused = join(album.folder, "02 Somebody Else.flac");
-  await execFileAsync("ffmpeg", [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-f",
-    "lavfi",
-    "-i",
-    "anullsrc=r=44100:cl=stereo",
-    "-t",
-    "1",
-    "-c:a",
-    "flac",
-    "-metadata",
-    "title=Somebody Else",
-    "-metadata",
-    "artist=The Band",
-    unused,
-  ]);
+  await writeAudioFixture(unused, { tags: { title: "Somebody Else", artist: "The Band" } });
   useSlskd();
   const client = getDownloadClient("slskd");
   vi.spyOn(client, "getDownloadDirectory").mockImplementation(async () => state.baseDir);
@@ -2286,7 +2137,7 @@ test("a Soulseek album queued before candidates said a listing proved their rele
   );
 });
 
-test("a Usenet album needs every track of the pinned release, imports only the wanted ones, and tries the next release", async (t) => {
+test("a Usenet album skips a release missing a wanted track, imports only the wanted ones, and tries the next release", async (t) => {
   const group = "usenet-next-release";
   const titles = Array.from({ length: 10 }, (_, index) => `Song ${index + 1}`);
   const wanted = ["Song 4", "Song 9"];
@@ -2294,7 +2145,7 @@ test("a Usenet album needs every track of the pinned release, imports only the w
     partial: join(state.baseDir, `${group}-partial`),
     complete: join(state.baseDir, `${group}-complete`),
   };
-  await writeTracks(folders.partial, wanted, [4, 9]);
+  await writeTracks(folders.partial, ["Song 4"], [4]);
   await writeTracks(folders.complete, titles);
   const ids = addAlbumJobs(group, titles, wanted);
   assert.ok(ids.every((value) => value != null));
@@ -2363,14 +2214,14 @@ test("a Usenet album needs every track of the pinned release, imports only the w
   ]);
 });
 
-test("one playlist track outside any album request tries the next Usenet release after one that failed and one short of its release", async (t) => {
+test("one playlist track outside any album request tries the next Usenet release after one that failed and one missing the wanted track", async (t) => {
   const group = "usenet-single-track";
   const titles = ["First", "Second", "Third"];
   const folders = {
     short: join(state.baseDir, `${group}-short`),
     whole: join(state.baseDir, `${group}-whole`),
   };
-  await writeTracks(folders.short, titles.slice(0, 2));
+  await writeTracks(folders.short, ["First"], [1]);
   await writeTracks(folders.whole, titles);
   const [jobId] = addAlbumJobs(group, titles, ["Second"], {
     requestGroupId: null,
@@ -2429,7 +2280,7 @@ test("one playlist track outside any album request tries the next Usenet release
   const job = downloadTracker.getJob(jobId);
   assert.ok(job != null);
   assert.equal(job.status, "done");
-  assert.match(basename(job.finalPath!), /^02 - Second\b/);
+  assert.match(basename(job.finalPath), /^02 - Second\b/);
   assert.deepEqual(job.deniedRemoteSources, [
     ["usenet", "album:guid-broken"],
     ["usenet", "album:guid-short"],
@@ -2642,4 +2493,930 @@ test("a Soulseek album's next folder gets its own queue window", async (t) => {
   assert.deepEqual(trackedJob(downloadTracker, album.ids[0]).deniedRemoteSources, [
     ["slskd", `peer\0${album.files[0]}`],
   ]);
+});
+
+async function albumResearchFixture(
+  t: TestContext,
+  group: string,
+  source = "usenet",
+  losslessOriginal = false,
+) {
+  const fixture = await releaseUpgrades(t, group, { losslessOriginal });
+  const artist = upsertLibraryArtist({ identityKey: `name:${group}`, name: "The Band" });
+  const album = upsertLibraryAlbum({
+    identityKey: `release-group:${group}`,
+    releaseGroupMbid: group,
+    mbid: `${group}-release`,
+    artistId: artist.id,
+    title: group,
+  });
+  const tracks = fixture.sourceIds.map((id, index) => {
+    const job = trackedJob(downloadTracker, id);
+    const track = upsertLibraryTrack({
+      identityKey: `recording:${group}-${index}`,
+      mbid: `${group}-release-recording-${index + 1}`,
+      title: job.trackName,
+      artistName: job.artistName,
+    });
+    linkLibraryAlbumTrack({ albumId: album.id, trackId: track.id, trackNumber: index + 1 });
+    upsertLibraryMediaFile({
+      trackId: track.id,
+      albumId: album.id,
+      source: "aurral",
+      path: job.finalPath!,
+    });
+    downloadTracker.updateMetadata(job.id, { trackMbid: track.mbid });
+    downloadTracker.updateDownloadMetadata(job.id, {
+      downloadSource: source,
+      releaseGuid: `${group}-old`,
+      remoteUsername: source === "slskd" ? "old-peer" : null,
+      remoteFilename:
+        source === "slskd" ? `Music/The Band/${group}/${index + 1} ${job.trackName}.flac` : null,
+    });
+    return track;
+  });
+  const { processPlaylistOperation } =
+    await import("../../backend/services/playlists/playlistOperations.ts");
+  const { playlistOperationQueue, libraryScanQueue, playbackTaskQueue } =
+    await import("../../backend/services/jobs/queues.ts");
+  vi.spyOn(libraryScanQueue, "start").mockImplementation(async () => undefined);
+  vi.spyOn(playbackTaskQueue, "start").mockImplementation(async () => undefined);
+  vi.spyOn(playlistOperationQueue, "start").mockImplementation(async () => undefined);
+  const app = signedInAs(testUser(1, { role: "admin" })).route("/", api);
+  const request = () => app.request(`/library/albums/${album.id}/research`, { method: "POST" });
+  const run = async () => {
+    const response = await request();
+    const body = (await response.json()) as {
+      operationId: number | null;
+      queued: number;
+      skipped: number;
+      skippedReasons?: Record<string, number>;
+    };
+    if (body.queued === 0) {
+      assert.equal(response.status, 200);
+      assert.equal(body.operationId, null);
+      assert.equal(playlistOperationQueue.list().length, 0);
+      return { body, result: body };
+    }
+    assert.equal(response.status, 202);
+    const operation = playlistOperationQueue.list().find((entry) => entry.id === body.operationId);
+    assert.ok(operation?.payload);
+    playlistOperationQueue.cancel(operation.id);
+    const result = await processPlaylistOperation({
+      ...operation.payload,
+      kind: "library-album-research",
+    });
+    return { body, result };
+  };
+  return { ...fixture, album, tracks, request, run };
+}
+
+test("album Re-search rejects each current source and queues all replacements in one release attempt", async (t) => {
+  for (const source of ["slskd", "usenet"]) {
+    const group = `research-${source}`;
+    const fixture = await albumResearchFixture(t, group, source);
+    const { body, result } = await fixture.run();
+    assert.partialDeepStrictEqual(body, { queued: 2, skipped: 0 });
+    assert.partialDeepStrictEqual(result, { queued: 2, skipped: 0 });
+    assert.equal(fixture.queued.length, 1);
+    const attempt = requireFixture(fixture.queued[0]);
+    assert.equal(attempt.albumGrab, true);
+    assert.equal(attempt.upgrade, false);
+    const members = attempt.albumGroupJobIds!.map((id) => trackedJob(downloadTracker, id));
+    assert.deepEqual(
+      members.map((job) => job.upgradeForJobId),
+      fixture.sourceIds,
+    );
+    assert.ok(members.every((job) => job.manualReplacementSearch));
+    const denied = db
+      .prepare<[], { target_key: string; source: string; candidate_key: string }>(
+        "SELECT target_key, source, candidate_key FROM rejected_download_sources ORDER BY rowid",
+      )
+      .all();
+    assert.deepEqual(
+      denied.filter((row) => row.source === source),
+      source === "slskd"
+        ? fixture.tracks.map((track, index) => ({
+            target_key: `recording:${track.mbid}`,
+            source,
+            candidate_key: `old-peer\0Music/The Band/${group}/${index + 1} ${track.title}.flac`,
+          }))
+        : [{ target_key: `album:${group}`, source, candidate_key: `album:${group}-old` }],
+    );
+    if (source === "slskd") {
+      const { hasSlskdSearchCandidates } =
+        await import("../../backend/services/slskdOrchestrator.ts");
+      const { deniedAlbumSources } = await import("../../backend/services/albumGrab.ts");
+      const { readReleaseManifest } = await import("../../backend/services/releaseResolver.ts");
+      const { manifest } = await readReleaseManifest(group, `${group}-release`);
+      const files = members.map((job, index) => ({
+        user: "old-peer",
+        file: `Music/The Band/${group}/${index + 1} ${job.trackName}.flac`,
+        size: 1000000,
+      }));
+      const options = { albumJobs: members, manifest };
+      assert.equal(hasSlskdSearchCandidates(files, members[0]!, options), true);
+      const deniedSourceKeys = deniedAlbumSources(members, "slskd");
+      assert.equal(
+        hasSlskdSearchCandidates(files, members[0]!, { ...options, deniedSourceKeys }),
+        false,
+      );
+      assert.equal(
+        hasSlskdSearchCandidates(
+          files.map((file) => ({ ...file, user: "new-peer" })),
+          members[0]!,
+          { ...options, deniedSourceKeys },
+        ),
+        true,
+      );
+    }
+    if (source === "usenet") {
+      assert.ok(usenetSource.albums);
+      const search = vi
+        .spyOn(usenetSource.albums, "search")
+        .mockImplementation(async (_, options) => {
+          assert.ok(options.denied.has(`${group}-old`));
+          return [`${group}-old`, `${group}-new`].map((guid) => ({
+            ...usenetCandidate({ guid, title: group }).raw,
+            trackCount: null,
+          }));
+        });
+      const next = await processPipelinePayload({
+        ...attempt,
+        source: "usenet",
+        candidate: null,
+        candidates: [],
+      });
+      assert.ok(isStepFrom(next, "usenet"));
+      assert.deepEqual(
+        next.candidates?.map((candidate) => candidate.raw.id),
+        [`${group}-new`],
+      );
+      search.mockRestore();
+    }
+    for (const id of fixture.sourceIds)
+      assert.equal(trackedJob(downloadTracker, id).status, "done");
+  }
+});
+
+test("album Re-search ends unfilled replacements, keeps their files, and imports the filled track without track fallback", async (t) => {
+  for (const filled of [0, 1, 2]) {
+    const fixture = await albumResearchFixture(
+      t,
+      `research-partial-${filled}`,
+      "usenet",
+      filled === 2,
+    );
+    const originals = fixture.sourceIds.map((id) => trackedJob(downloadTracker, id).finalPath!);
+    await fixture.run();
+    const attempt = requireFixture(fixture.queued[0]);
+    for (let index = filled; index < 2; index += 1) {
+      await rm(join(fixture.folder, `0${index + 1} ${index ? "Second" : "First"}.flac`));
+    }
+    mockNzbget(t, fixture.folder);
+    const download = fixture.download(attempt);
+    let payload: PipelinePayload | null = {
+      ...download,
+      candidates: download.candidates.map((candidate) => ({ ...candidate, releaseVerified: true })),
+    };
+    while (payload) payload = await processPipelinePayload(payload);
+    assert.equal(fixture.trackSearch.mock.calls.length, 0);
+    for (const [index, id] of fixture.sourceIds.entries()) {
+      const original = trackedJob(downloadTracker, id);
+      assert.equal(original.status, "done");
+      assert.equal(original.finalPath?.endsWith(".flac"), index < filled);
+      if (index >= filled) {
+        assert.equal(original.finalPath, originals[index]);
+        assert.ok((await stat(original.finalPath)).isFile());
+      }
+    }
+    assert.equal(
+      downloadTracker.getAll().some((job) => job.upgradeForJobId),
+      false,
+    );
+    const requests = await getAurralHistoryRequests();
+    for (const id of attempt.albumGroupJobIds!.slice(0, filled))
+      assert.ok(requests.some((row) => row.jobId === id && row.status === "completed"));
+    for (const id of attempt.albumGroupJobIds!.slice(filled)) {
+      assert.ok(requests.some((row) => row.jobId === id && row.status === "failed"));
+    }
+    const { enqueuePendingJobsWithoutBatch } =
+      await import("../../backend/services/downloadPipeline.ts");
+    assert.equal(enqueuePendingJobsWithoutBatch(), 0);
+  }
+});
+
+test("album Re-search skips active searches and unknown origins and requires album permission", async (t) => {
+  const fixture = await albumResearchFixture(t, "research-skips");
+  const active = downloadTracker.addReplacementSearchJob(
+    trackedJob(downloadTracker, fixture.sourceIds[0]),
+  );
+  assert.ok(active);
+  const { body } = await fixture.run();
+  assert.partialDeepStrictEqual(body, {
+    queued: 1,
+    skipped: 1,
+    skippedReasons: { alreadySearching: 1 },
+  });
+  assert.equal((await fixture.request()).status, 409);
+  assert.ok(!fixture.queued[0]?.albumGroupJobIds?.includes(active));
+  const anonymous = signedInAs(undefined).route("/", api);
+  assert.equal(
+    (await anonymous.request(`/library/albums/${fixture.album.id}/research`, { method: "POST" }))
+      .status,
+    401,
+  );
+  const app = signedInAs(testUser(22)).route("/", api);
+  assert.equal(
+    (await app.request(`/library/albums/${fixture.album.id}/research`, { method: "POST" })).status,
+    403,
+  );
+  const allowed = signedInAs(testUser(22, { permissions: { addAlbum: true } })).route("/", api);
+  assert.equal(
+    (await allowed.request(`/library/albums/${fixture.album.id}/research`, { method: "POST" }))
+      .status,
+    409,
+  );
+  const unknown = await albumResearchFixture(t, "research-unknown", "unrecognized");
+  const skipped = await unknown.run();
+  assert.partialDeepStrictEqual(skipped.body, {
+    queued: 0,
+    skipped: 2,
+    skippedReasons: { unknownSource: 2 },
+  });
+  assert.equal(unknown.queued.length, 0);
+  assert.equal(
+    (await allowed.request("/library/albums/99999999/research", { method: "POST" })).status,
+    404,
+  );
+  db.prepare("UPDATE library_media_files SET source = 'readonly' WHERE album_id = ?").run(
+    unknown.album.id,
+  );
+  assert.equal((await unknown.request()).status, 404);
+});
+
+test("album Re-search records torrent, Tidarr, Deezer and video keys, skipping incomplete Soulseek origins", async (t) => {
+  for (const [source, guid, expected] of [
+    ["qbittorrent", "torrent-guid", "album:torrent-guid"],
+    ["tidarr", "album:tidarr-guid", "album:tidarr-guid"],
+    ["deemix", "album:deezer-album-id", "album:deezer-album-id"],
+    ["ytdlp", "video-id", "video-id"],
+  ]) {
+    const fixture = await albumResearchFixture(t, `research-keys-${source}`, source);
+    for (const id of fixture.sourceIds)
+      downloadTracker.updateDownloadMetadata(requireFixture(id), { releaseGuid: guid });
+    await fixture.run();
+    const job = trackedJob(downloadTracker, requireFixture(fixture.queued[0]).jobId);
+    assert.ok(
+      (job.deniedRemoteSources || []).some(([id, key]) => id === source && key === expected),
+    );
+    assert.deepEqual(
+      db
+        .prepare("SELECT DISTINCT explicit FROM rejected_download_sources WHERE candidate_key = ?")
+        .pluck()
+        .all(expected),
+      [1],
+    );
+  }
+  const ambiguous = await albumResearchFixture(t, "research-deezer-ambiguous", "deemix");
+  assert.partialDeepStrictEqual((await ambiguous.run()).result, {
+    queued: 0,
+    skippedReasons: { unknownSource: 2 },
+  });
+  const fixture = await albumResearchFixture(t, "research-no-remote", "slskd");
+  for (const id of fixture.sourceIds)
+    db.prepare("UPDATE download_jobs SET remote_filename = NULL WHERE id = ?").run(id);
+  const { result } = await fixture.run();
+  assert.partialDeepStrictEqual(result, {
+    queued: 0,
+    skipped: 2,
+    skippedReasons: { unknownSource: 2 },
+  });
+});
+
+test("album Re-search falls back to track searches only when the release cannot be read, and track Re-search keeps its source", async (t) => {
+  const fixture = await albumResearchFixture(t, "research-no-manifest");
+  const { clearApiCaches } = await import("../../backend/services/apiClients/clearCache.ts");
+  await serveGroups(t, [], { missing: () => true });
+  clearApiCaches();
+  await fixture.run();
+  assert.equal(fixture.queued.length, 2);
+  assert.ok(fixture.queued.every((payload) => !payload.albumGrab && !payload.albumResearch));
+  for (const payload of fixture.queued)
+    assert.equal(trackedJob(downloadTracker, payload.jobId).manualReplacementSearch, true);
+  const single = await albumResearchFixture(t, "research-single-unchanged");
+  const { processPlaylistOperation } =
+    await import("../../backend/services/playlists/playlistOperations.ts");
+  await processPlaylistOperation({
+    kind: "library-track-research",
+    trackId: single.tracks[0]!.id,
+    albumId: single.album.id,
+  });
+  assert.equal(single.queued.length, 1);
+  const payload = requireFixture(single.queued[0]);
+  assert.ok(!payload.albumGrab && !payload.albumResearch);
+  assert.deepEqual(trackedJob(downloadTracker, payload.jobId).deniedRemoteSources, []);
+});
+
+test("a dropped album Re-search attempt finishes its remaining replacements without resuming individual searches", async (t) => {
+  const fixture = await albumResearchFixture(t, "research-dropped");
+  await fixture.run();
+  const attempt = requireFixture(fixture.queued[0]);
+  const queued = insertJob(db, "download-pipeline", attempt);
+  const { enqueuePendingJobsWithoutBatch, settleDroppedAlbumGrab } =
+    await import("../../backend/services/downloadPipeline.ts");
+  assert.equal(enqueuePendingJobsWithoutBatch(), 0);
+  await settleDroppedAlbumGrab(attempt);
+  downloadPipelineQueue.cancel(queued);
+  assert.equal(enqueuePendingJobsWithoutBatch(), 0);
+  assert.equal(
+    downloadTracker.getAll().some((job) => job.upgradeForJobId),
+    false,
+  );
+  assert.ok(fixture.sourceIds.every((id) => trackedJob(downloadTracker, id).status === "done"));
+});
+
+test("album Re-search with only a track source finishes without falling back to individual tracks", async (t) => {
+  const fixture = await albumResearchFixture(t, "research-no-album-source");
+  const metadata = dbOps.getSettings().integrations?.metadata;
+  dbOps.updateSettings({ integrations: { metadata, ytdlp: { enabled: true } } });
+  const video = getDownloadClient("ytdlp");
+  vi.spyOn(video, "isConfigured").mockReturnValue(true);
+  const search = vi.spyOn(video, "search").mockImplementation(async () => []);
+  await fixture.run();
+  assert.equal(fixture.queued.length, 1);
+  const attempt = requireFixture(fixture.queued[0]);
+  assert.equal(attempt.albumGrab, true);
+  assert.equal(await processPipelinePayload(attempt), null);
+  assert.equal(search.mock.calls.length, 0);
+  assert.equal(
+    downloadTracker.getAll().some((job) => job.upgradeForJobId),
+    false,
+  );
+  assert.ok(fixture.sourceIds.every((id) => trackedJob(downloadTracker, id).status === "done"));
+});
+
+test("unchanged upgrades wait longer after repeated misses, while explicit checks still run", async (t) => {
+  const { finalizeQualityUpgradeFailure } =
+    await import("../../backend/services/qualityUpgradeOutcome.ts");
+  resetDatabase(db);
+  const { sourceIds } = await releaseUpgrades(t, "upgrade-backoff");
+  const settings = dbOps.getSettings();
+  t.onTestFinished(() => {
+    dbOps.updateSettings(settings);
+  });
+  dbOps.updateSettings({
+    ...settings,
+    qualityProfile: { automaticUpgrades: true, intervalDays: 2 },
+  });
+  await holdDownloadWorker();
+  vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
+  const day = 86400000;
+  const miss = async () => {
+    const attempts = downloadTracker.getAll().filter((job) => job.upgradeForJobId);
+    assert.equal(attempts.length, 2);
+    for (const job of attempts) await finalizeQualityUpgradeFailure(job, "No upgrade available");
+  };
+  assert.equal(await runQualityUpgradeCheck(), 2);
+  await miss();
+  vi.advanceTimersByTime(2 * day);
+  assert.equal(await runQualityUpgradeCheck(), 2);
+  await miss();
+  vi.advanceTimersByTime(2 * day);
+  assert.equal(await runQualityUpgradeCheck(), 0);
+  vi.advanceTimersByTime(2 * day);
+  assert.equal(await runQualityUpgradeCheck(), 2);
+  await miss();
+  assert.equal(await runQualityUpgradeCheck({ force: true }), 2);
+  assert.ok(sourceIds.every((id) => downloadTracker.getJob(id)?.status === "done"));
+});
+
+const LIGHTHOUSE = ["Nordwind", "Ebbe", "Flut"];
+const FAILED_REASON = "No release from this source filled the missing tracks";
+
+// An album request whose tracks all tried the album's release and failed.
+async function failedAlbumRequest(
+  t: TestContext,
+  group: string,
+  {
+    tracklist = LIGHTHOUSE,
+    titles = tracklist,
+    requestGroupId = group,
+    pinned = true,
+    albumMbid = group,
+  }: {
+    tracklist?: string[];
+    titles?: string[];
+    requestGroupId?: string | null;
+    pinned?: boolean;
+    albumMbid?: string | null;
+  } = {},
+) {
+  resetDatabase(db);
+  await rm(join(resolveDownloadRoot(), "The Band", "Der Leuchtturm"), {
+    recursive: true,
+    force: true,
+  });
+  const settings = dbOps.getSettings();
+  dbOps.updateSettings({
+    ...settings,
+    integrations: {
+      metadata: settings.integrations?.metadata,
+      prowlarr: { enabled: true, url: "http://127.0.0.1:9", apiKey: "disposable" },
+      nzbget: { enabled: true, url: "http://127.0.0.1:9" },
+    },
+  });
+  t.onTestFinished(() => dbOps.updateSettings(settings));
+  const tracks = tracklist.map((title) => ({ title, durationMs: 1000 }));
+  await serveGroups(t, [
+    brainzmashGroup({
+      id: group,
+      title: "Der Leuchtturm",
+      artist: "The Band",
+      artistId: "the-band",
+      releases: [
+        { id: `${group}-release`, tracks },
+        { id: `${group}-pressing`, tracks },
+      ],
+    }),
+  ]);
+  const releaseMbid = `${group}-release`;
+  const ids = titles.map((trackName) =>
+    createTrackedJob(
+      downloadTracker,
+      {
+        artistName: "The Band",
+        albumName: "Der Leuchtturm",
+        albumMbid,
+        releaseMbid: pinned ? releaseMbid : null,
+        requestGroupId,
+        trackName,
+        trackNumber: tracklist.indexOf(trackName) + 1,
+        durationMs: 1000,
+        albumTrackCount: tracklist.length,
+        albumTrackTitles: tracklist,
+      },
+      "library",
+    ),
+  );
+  for (const id of ids) {
+    downloadTracker.setAlbumGrabAttempted(id, true);
+    downloadTracker.setFailed(id, FAILED_REASON);
+  }
+  const queued: PipelinePayload[] = [];
+  vi.spyOn(downloadTracker, "enqueuePipeline").mockImplementation((payload) => {
+    queued.push(payload);
+  });
+  const candidate = usenetCandidate({
+    guid: `${group}-nzb`,
+    title: "The Band - Der Leuchtturm",
+    album: "Der Leuchtturm",
+    downloadUrl: `https://nzb.test/${group}`,
+  });
+  const pick = (id: string) =>
+    downloadTracker.enqueueManualSelection(id, { source: "usenet", candidate });
+  const run = async () => {
+    let payload = queued.shift() ?? null;
+    while (payload) payload = await processPipelinePayload(payload);
+  };
+  return { ids, releaseMbid, queued, pick, run };
+}
+
+const statuses = (ids: string[]) =>
+  ids.map((id) => {
+    const job = trackedJob(downloadTracker, id);
+    return [job.trackName, job.status];
+  });
+
+test("a manual pick of an album release for one failed track fills the album's other failed tracks", async (t) => {
+  const album = await failedAlbumRequest(t, "manual-album-fill");
+  const folder = join(state.baseDir, "manual-album-fill");
+  await writeTracks(folder, LIGHTHOUSE);
+  const { append } = mockNzbget(t, folder);
+
+  assert.equal(await album.pick(album.ids[1]!), true);
+  const [grab] = album.queued;
+  assert.ok(grab);
+  assert.deepEqual(
+    [grab.albumGrab, grab.manualSelection, grab.jobId, grab.releaseMbid],
+    [true, true, album.ids[1], album.releaseMbid],
+  );
+  assert.deepEqual([...(grab.albumGroupJobIds ?? [])].sort(), [...album.ids].sort());
+  await album.run();
+
+  assert.equal(append.mock.calls.length, 1);
+  assert.deepEqual(statuses(album.ids), [
+    ["Nordwind", "done"],
+    ["Ebbe", "done"],
+    ["Flut", "done"],
+  ]);
+  assert.deepEqual(
+    album.ids.map((id) => basename(trackedJob(downloadTracker, id).finalPath!)),
+    ["01 - Nordwind.flac", "02 - Ebbe.flac", "03 - Flut.flac"],
+  );
+  assert.equal(album.queued.length, 0);
+});
+
+test("a manual pick queues only the picked track when no other track of its album request can join", async (t) => {
+  const cases = [
+    { name: "single-track request", group: "manual-single", titles: ["Ebbe"] },
+    { name: "track outside an album request", group: "manual-no-group", requestGroupId: null },
+    { name: "track without an album", group: "manual-no-album", albumMbid: null },
+    { name: "track without a release", group: "manual-no-release", pinned: false },
+  ];
+  for (const { name, group, ...options } of cases) {
+    const album = await failedAlbumRequest(t, group, options);
+    const picked = album.ids.find((id) => trackedJob(downloadTracker, id).trackName === "Ebbe")!;
+    const others = album.ids.filter((id) => id !== picked);
+    const before = others.map((id) => trackedJob(downloadTracker, id));
+    assert.equal(await album.pick(picked), true, name);
+    const [step] = album.queued;
+    assert.ok(step, name);
+    assert.deepEqual(
+      [step.jobId, step.albumGrab, step.albumGroupJobIds, step.manualSelection],
+      [picked, undefined, undefined, true],
+      name,
+    );
+    assert.equal(trackedJob(downloadTracker, picked).albumGrabAttempted, true, name);
+    assert.deepEqual(
+      others.map((id) => trackedJob(downloadTracker, id)),
+      before,
+      name,
+    );
+    vi.restoreAllMocks();
+  }
+});
+
+test("a manual Soulseek pick or a manual replacement never fills other tracks of the album", async (t) => {
+  const album = await failedAlbumRequest(t, "manual-soulseek");
+  const before = album.ids.map((id) => trackedJob(downloadTracker, id));
+  assert.equal(
+    await downloadTracker.enqueueManualSelection(album.ids[1]!, {
+      source: "slskd",
+      candidate: { raw: { user: "peer", file: "Music/Der Leuchtturm/02 Ebbe.flac", size: 1 } },
+    }),
+    true,
+  );
+  assert.deepEqual(
+    [album.queued[0]?.albumGrab, album.queued[0]?.albumGroupJobIds],
+    [undefined, undefined],
+  );
+  assert.deepEqual(
+    [album.ids[0], album.ids[2]].map((id) => trackedJob(downloadTracker, id)),
+    [before[0], before[2]],
+  );
+
+  const replaced = await failedAlbumRequest(t, "manual-replacement");
+  downloadTracker.setDone(replaced.ids[1]!, "/aurral/ebbe.flac", "Der Leuchtturm");
+  const failedSiblings = [replaced.ids[0]!, replaced.ids[2]!];
+  const siblingsBefore = failedSiblings.map((id) => trackedJob(downloadTracker, id));
+  assert.equal(
+    downloadTracker.enqueueManualReplacementSelection(replaced.ids[1]!, {
+      source: "usenet",
+      candidate: usenetCandidate({ guid: "replacement-nzb", title: "The Band - Der Leuchtturm" }),
+    }),
+    true,
+  );
+  assert.deepEqual(
+    [replaced.queued[0]?.albumGrab, replaced.queued[0]?.albumGroupJobIds],
+    [undefined, undefined],
+  );
+  assert.deepEqual(
+    failedSiblings.map((id) => trackedJob(downloadTracker, id)),
+    siblingsBefore,
+  );
+});
+
+test("a manual album pick imports the picked track below the quality profile, while joined tracks must meet it", async (t) => {
+  const album = await failedAlbumRequest(t, "manual-album-quality");
+  const folder = join(state.baseDir, "manual-album-quality");
+  await mkdir(folder, { recursive: true });
+  for (const [index, title] of LIGHTHOUSE.entries()) {
+    await writeAudioFixture(join(folder, `0${index + 1} ${title}.mp3`), {
+      codec: "mp3",
+      tags: { title, artist: "The Band" },
+      overwrite: true,
+    });
+  }
+  mockNzbget(t, folder);
+  dbOps.updateSettings({
+    ...dbOps.getSettings(),
+    qualityProfile: { order: ["flac-standard"], enabled: ["flac-standard"] },
+  });
+
+  assert.equal(await album.pick(album.ids[1]!), true);
+  await album.run();
+
+  assert.deepEqual(statuses(album.ids), [
+    ["Nordwind", "failed"],
+    ["Ebbe", "done"],
+    ["Flut", "failed"],
+  ]);
+  assert.match(trackedJob(downloadTracker, album.ids[0]).error!, /^Album file failed verification/);
+  assert.equal(album.queued.length, 0);
+});
+
+test("a joined track the picked album download lacks ends failed with its reason and searches no further", async (t) => {
+  const album = await failedAlbumRequest(t, "manual-album-short");
+  const folder = join(state.baseDir, "manual-album-short");
+  await writeTracks(folder, ["Nordwind", "Ebbe"]);
+  mockNzbget(t, folder);
+  const trackSearch = vi.spyOn(prowlarrClient, "search").mockImplementation(async () => []);
+
+  assert.equal(await album.pick(album.ids[1]!), true);
+  await album.run();
+
+  assert.equal(trackedJob(downloadTracker, album.ids[1]).status, "done");
+  const flut = trackedJob(downloadTracker, album.ids[2]);
+  assert.equal(flut.status, "failed");
+  assert.ok(flut.error);
+  assert.notEqual(flut.error, FAILED_REASON);
+  assert.equal(trackSearch.mock.calls.length, 0);
+  assert.equal(album.queued.length, 0);
+  assert.ok(downloadTracker.getAll().every((job) => job.status !== "pending"));
+});
+
+test("when the picked album download fails, every track it held ends failed and searches no further", async (t) => {
+  const album = await failedAlbumRequest(t, "manual-album-failed");
+  const client = getDownloadClient("nzbget");
+  vi.spyOn(client, "isConfigured").mockImplementation(() => true);
+  vi.spyOn(prowlarrClient, "downloadNzb").mockImplementation(async () => {
+    throw new Error("The indexer did not return the NZB: HTTP 404");
+  });
+  const trackSearch = vi.spyOn(prowlarrClient, "search").mockImplementation(async () => []);
+
+  assert.equal(await album.pick(album.ids[1]!), true);
+  await album.run();
+
+  assert.deepEqual(statuses(album.ids), [
+    ["Nordwind", "failed"],
+    ["Ebbe", "failed"],
+    ["Flut", "failed"],
+  ]);
+  assert.ok(album.ids.every((id) => trackedJob(downloadTracker, id).error?.includes("HTTP 404")));
+  assert.equal(trackSearch.mock.calls.length, 0);
+  assert.equal(album.queued.length, 0);
+});
+
+test("a cancelled manual album pick fails the tracks it held instead of searching for them", async (t) => {
+  const album = await failedAlbumRequest(t, "manual-album-cancelled");
+  assert.equal(await album.pick(album.ids[1]!), true);
+  const grab = requireFixture(album.queued.shift());
+  assert.equal(grab.albumGrab, true);
+  setActiveDownloadAttemptId(album.ids[1]!, null);
+  downloadTracker.setFailed(album.ids[1]!, "Stopped");
+
+  assert.equal(await processPipelinePayload(grab), null);
+
+  assert.deepEqual(statuses(album.ids), [
+    ["Nordwind", "failed"],
+    ["Ebbe", "failed"],
+    ["Flut", "failed"],
+  ]);
+  assert.equal(album.queued.length, 0);
+});
+
+test("a manual album pick whose step fails for good fails the tracks it held without another attempt", async (t) => {
+  const album = await failedAlbumRequest(t, "manual-album-step-failed");
+  assert.equal(await album.pick(album.ids[1]!), true);
+  const grab = requireFixture(album.queued.shift());
+  assert.equal(grab.albumGrab, true);
+
+  assert.equal(await failPipelineJob(grab, "The download worker stopped"), null);
+
+  assert.deepEqual(statuses(album.ids), [
+    ["Nordwind", "failed"],
+    ["Ebbe", "failed"],
+    ["Flut", "failed"],
+  ]);
+  assert.ok(
+    album.ids.every((id) => {
+      const { error } = trackedJob(downloadTracker, id);
+      return error?.includes("The download worker stopped") && !error.includes("start again");
+    }),
+  );
+  assert.equal(album.queued.length, 0);
+});
+
+test("a manual album pick imports the picked track even when the release judge cannot place its file", async (t) => {
+  const album = await failedAlbumRequest(t, "manual-album-unplaced");
+  const folder = join(state.baseDir, "manual-album-unplaced");
+  await mkdir(folder, { recursive: true });
+  for (const [index, title] of LIGHTHOUSE.entries()) {
+    await writeAudioFixture(join(folder, `0${index + 1} ${title}.flac`), {
+      seconds: index === 1 ? 20 : 1,
+      tags: { title, artist: "The Band" },
+      overwrite: true,
+    });
+  }
+  mockNzbget(t, folder);
+
+  assert.equal(await album.pick(album.ids[1]!), true);
+  await album.run();
+
+  assert.equal(trackedJob(downloadTracker, album.ids[1]).status, "done");
+  assert.equal(basename(trackedJob(downloadTracker, album.ids[1]).finalPath!), "02 - Ebbe.flac");
+  assert.equal(album.queued.length, 0);
+});
+
+test("a manual album pick still imports the picked track when the release cannot be read at the end", async (t) => {
+  const album = await failedAlbumRequest(t, "manual-album-unread");
+  const folder = join(state.baseDir, "manual-album-unread");
+  await writeTracks(folder, LIGHTHOUSE);
+  mockNzbget(t, folder);
+
+  assert.equal(await album.pick(album.ids[1]!), true);
+  const grab = requireFixture(album.queued.shift());
+  album.queued.push({ ...grab, releaseMbid: null });
+  await album.run();
+
+  assert.deepEqual(statuses(album.ids), [
+    ["Nordwind", "failed"],
+    ["Ebbe", "done"],
+    ["Flut", "failed"],
+  ]);
+  assert.equal(album.queued.length, 0);
+});
+
+test("failed tracks the picked release cannot take stay failed with their own reason", async (t) => {
+  const album = await failedAlbumRequest(t, "manual-album-members");
+  const [nordwind, ebbe, flut] = album.ids;
+  downloadTracker.updateMetadata(flut!, { releaseMbid: "manual-album-members-pressing" });
+  downloadTracker.setFailed(flut!, "Pinned elsewhere");
+  const bonus = createTrackedJob(
+    downloadTracker,
+    {
+      artistName: "The Band",
+      albumName: "Der Leuchtturm",
+      albumMbid: "manual-album-members",
+      requestGroupId: "manual-album-members",
+      trackName: "Brandung",
+      durationMs: 1000,
+    },
+    "library",
+  );
+  downloadTracker.setFailed(bonus, "Not on this release");
+  const otherRequest = createTrackedJob(
+    downloadTracker,
+    {
+      artistName: "The Band",
+      albumName: "Der Leuchtturm",
+      albumMbid: "manual-album-members",
+      releaseMbid: album.releaseMbid,
+      requestGroupId: "another-request",
+      trackName: "Flut",
+      trackNumber: 3,
+      durationMs: 1000,
+    },
+    "library",
+  );
+  downloadTracker.setFailed(otherRequest, "Another request");
+  const untouched = [flut!, bonus, otherRequest];
+  const before = untouched.map((id) => trackedJob(downloadTracker, id));
+
+  assert.equal(await album.pick(ebbe!), true);
+
+  assert.deepEqual([...(album.queued[0]?.albumGroupJobIds ?? [])].sort(), [ebbe, nordwind].sort());
+  assert.deepEqual(
+    untouched.map((id) => trackedJob(downloadTracker, id)),
+    before,
+  );
+  assert.deepEqual(
+    before.map((job) => [job.status, job.error]),
+    [
+      ["failed", "Pinned elsewhere"],
+      ["failed", "Not on this release"],
+      ["failed", "Another request"],
+    ],
+  );
+});
+
+test("a manual album pick the queue refuses leaves the album's other tracks failed", async (t) => {
+  const album = await failedAlbumRequest(t, "manual-album-refused");
+  vi.spyOn(downloadTracker, "enqueuePipeline").mockImplementation(() => {
+    throw new Error("queue unavailable");
+  });
+
+  assert.equal(await album.pick(album.ids[1]!), false);
+
+  assert.deepEqual(
+    album.ids.map((id) => {
+      const job = trackedJob(downloadTracker, id);
+      return [job.status, job.error, job.albumGrabAttempted];
+    }),
+    [
+      ["failed", FAILED_REASON, true],
+      ["failed", "Manual download could not be queued", true],
+      ["failed", FAILED_REASON, true],
+    ],
+  );
+});
+
+test("a joined track does not reuse a file already claimed by the manual pick", async (t) => {
+  const album = await failedAlbumRequest(t, "manual-album-picked-collision");
+  const folder = join(state.baseDir, "manual-album-picked-collision");
+  await mkdir(folder, { recursive: true });
+  await writeAudioFixture(join(folder, "01 Nordwind.flac"), {
+    seconds: 1,
+    tags: { title: "Nordwind", artist: "The Band", trackNumber: 1 },
+    overwrite: true,
+  });
+  await writeAudioFixture(join(folder, "02 Ebbe.flac"), {
+    seconds: 1,
+    tags: { title: "Flut", artist: "The Band", trackNumber: 3 },
+    overwrite: true,
+  });
+  mockNzbget(t, folder);
+
+  assert.equal(await album.pick(album.ids[1]!), true);
+  await album.run();
+
+  const [nordwind, ebbe, flut] = album.ids.map((id) => trackedJob(downloadTracker, id));
+  assert.equal(nordwind!.status, "done");
+  assert.equal(ebbe!.status, "done");
+  assert.equal(flut!.status, "failed");
+  assert.equal(flut!.error, "Track was not in the album download");
+  assert.equal(album.queued.length, 0);
+});
+
+// Ten tracks; the download lacks the last one, like a bonus track only one
+// edition has.
+const LONG_LIGHTHOUSE = [
+  ...LIGHTHOUSE,
+  "Brandung",
+  "Möwe",
+  "Leuchtfeuer",
+  "Gezeiten",
+  "Düne",
+  "Seegang",
+  "Nebelhorn",
+];
+const IN_DOWNLOAD = LONG_LIGHTHOUSE.slice(0, -1);
+
+test("a manual album pick imports every track the release has and fails only the one it lacks", async (t) => {
+  for (const pickedTitle of ["Ebbe", "Nebelhorn"]) {
+    const group = `manual-album-subset-${pickedTitle.toLowerCase()}`;
+    const album = await failedAlbumRequest(t, group, { tracklist: LONG_LIGHTHOUSE });
+    const folder = join(state.baseDir, group);
+    await writeTracks(folder, IN_DOWNLOAD);
+    mockNzbget(t, folder);
+    const picked = album.ids[LONG_LIGHTHOUSE.indexOf(pickedTitle)]!;
+
+    assert.equal(await album.pick(picked), true, pickedTitle);
+    await album.run();
+
+    assert.deepEqual(
+      statuses(album.ids),
+      LONG_LIGHTHOUSE.map((title) => [title, title === "Nebelhorn" ? "failed" : "done"]),
+      pickedTitle,
+    );
+    assert.equal(
+      trackedJob(downloadTracker, album.ids.at(-1)).error,
+      "Track was not in the album download",
+      pickedTitle,
+    );
+    assert.equal(album.queued.length, 0, pickedTitle);
+    vi.restoreAllMocks();
+  }
+});
+
+test("an automatic Usenet album grab of a release that lacks one requested track imports nothing and blocks the NZB for every track", async (t) => {
+  const group = "usenet-subset-release";
+  const folder = join(state.baseDir, group);
+  await writeTracks(folder, IN_DOWNLOAD);
+  const ids = addAlbumJobs(group, LONG_LIGHTHOUSE);
+  mockNzbget(t, folder);
+  const payload: SourcePayload = {
+    source: "usenet",
+    phase: "download",
+    jobId: requireFixture(ids[0]),
+    playlistId: "library",
+    downloadAttemptId: getActiveDownloadAttemptId(requireFixture(ids[0])),
+    playlistGeneration: 0,
+    destination: `The Band/${group}`,
+    albumGrab: true,
+    albumGroupJobIds: ids,
+    releaseMbid: await serveRelease(t, group, LONG_LIGHTHOUSE),
+    candidates: [
+      usenetCandidate({
+        guid: `${group}-nzb`,
+        title: "The Band - Album",
+        album: "Album",
+        downloadUrl: `https://nzb.test/${group}`,
+      }),
+    ],
+    candidateIndex: 0,
+  };
+
+  await runToEnd(payload);
+
+  assert.deepEqual(
+    statuses(ids),
+    LONG_LIGHTHOUSE.map((title) => [title, "pending"]),
+  );
+  for (const id of ids) {
+    assert.deepEqual(trackedJob(downloadTracker, id).deniedRemoteSources, [
+      ["usenet", `album:${group}-nzb`],
+    ]);
+  }
 });

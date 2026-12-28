@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import * as v from "valibot";
 import { afterAll, afterEach, beforeEach, test, vi } from "vite-plus/test";
 import type { RequestUser } from "../../backend/middleware/requestUser.ts";
@@ -34,6 +35,9 @@ const [
   { playlistOperationQueue },
   { logger },
   { default: importRoutes },
+  libraryStore,
+  { buildRadio },
+  { addDiscoveryFeedback },
 ] = await setupIsolatedBackend(
   "plugins",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -54,6 +58,9 @@ const [
   () => import("../../backend/services/playlists/playlistOperationQueue.ts"),
   () => import("../../backend/services/logger.ts"),
   () => import("../../backend/routes/playlists/handlers/imports.ts"),
+  () => import("../../backend/services/libraryMediaStore.ts"),
+  () => import("../../backend/services/radio.ts"),
+  () => import("../../backend/services/discovery/feedback.ts"),
 );
 
 const admin = testUser(1, { username: "admin", role: "admin" });
@@ -136,8 +143,14 @@ test("a playlist action shows once its plugin is on and set up, and gets the pla
       id: "send",
       label: "Send to Box",
       target: "playlist",
+      input: null,
     },
   ]);
+  const ignored = await routes(owner).request(
+    "/plugins/box/actions/send",
+    json("POST", { playlistId, input: "not asked for" }),
+  );
+  assert.equal(ignored.status, 200);
 
   const response = await run(owner, "box", "send", playlistId);
   assert.equal(response.status, 200);
@@ -146,6 +159,122 @@ test("a playlist action shows once its plugin is on and set up, and gets the pla
   });
   assert.equal((await run(stranger, "box", "send", playlistId)).status, 404);
   assert.notEqual(db.prepare("SELECT settings FROM plugins").pluck().get(), '{"token":"secret"}');
+});
+
+const gameAction = {
+  actions: [
+    {
+      id: "game",
+      label: "Playlist for a game",
+      target: "playlists",
+      input: { label: "Game", placeholder: "Gloomhaven", suggest: true },
+    },
+  ],
+};
+const suggest = (query: string) =>
+  routes(owner).request("/plugins/games/actions/game/suggest", json("POST", { query }));
+const suggestionsFor = async (query: string) => (await (await suggest(query)).json()).suggestions;
+
+test("an action can ask for text, and the plugin can suggest values while it's typed", async () => {
+  await install(
+    "games",
+    gameAction,
+    `const started = Math.random();
+    export default {
+      actions: { game: ({ user, input, ...rest }) => ({
+        message: \`\${input} for \${user.username} \${Object.keys(rest).includes("playlist")} \${started}\`,
+      }) },
+      suggest: { game: ({ query }) => {
+        if (query === "boom") throw new Error("down");
+        if (query === "odd") return [{ name: "Gloomhaven" }];
+        if (query === "many") return ["x".repeat(201), ...Array.from({ length: 60 }, (_, i) => \`Game \${i}\`)];
+        return ["Gloomhaven", " Gloomhaven ", "", "Gloomhaven: Jaws of the Lion"].map((name) => name + (query === "glo" ? "" : query));
+      } },
+    };`,
+  );
+  await turnOn("games");
+  assert.deepEqual((await actionsFor(owner))[0], {
+    pluginId: "games",
+    pluginName: "Plugin games",
+    id: "game",
+    label: "Playlist for a game",
+    target: "playlists",
+    input: { label: "Game", placeholder: "Gloomhaven", suggest: true },
+  });
+
+  const play = (body: Record<string, unknown>) =>
+    routes(owner).request("/plugins/games/actions/game", json("POST", body));
+  const empty = await play({ input: "   " });
+  assert.equal(empty.status, 400);
+  assert.deepEqual(await empty.json(), { error: "Enter Game" });
+  const ran = await (await play({ input: "  Gloomhaven " })).json();
+  assert.match(ran.message, /^Gloomhaven for owner false /);
+
+  assert.deepEqual(await suggestionsFor("glo"), ["Gloomhaven", "Gloomhaven: Jaws of the Lion"]);
+  assert.deepEqual(await suggestionsFor("  "), []);
+  assert.deepEqual(
+    await suggestionsFor("many"),
+    Array.from({ length: 10 }, (_, i) => `Game ${i}`),
+  );
+  // A failing or malformed answer only means no suggestions, however often.
+  for (let attempt = 0; attempt < 4; attempt++) {
+    assert.deepEqual(await suggestionsFor("boom"), []);
+    assert.deepEqual(await suggestionsFor("odd"), []);
+  }
+  const [listed] = (await listPlugins()).plugins;
+  assert.equal(listed?.enabled, true);
+  assert.equal(listed?.lastError, null);
+  assert.equal(
+    (await (await play({ input: "Citadels" })).json()).message.split(" ").at(-1),
+    ran.message.split(" ").at(-1),
+  );
+
+  await install(
+    "box",
+    sendAction,
+    `export default { actions: { send: () => ({}) }, suggest: { send: () => ["x"] } };`,
+  );
+  await turnOn("box");
+  const unasked = await routes(owner).request(
+    "/plugins/box/actions/send/suggest",
+    json("POST", { playlistId: ownedPlaylist(), query: "x" }),
+  );
+  assert.equal(unasked.status, 404);
+});
+
+test("a slow suggestion gives up without restarting the plugin", async () => {
+  await install(
+    "games",
+    gameAction,
+    `const started = Math.random();
+    export default {
+      actions: { game: () => ({ message: String(started) }) },
+      suggest: { game: () => new Promise(() => {}) },
+    };`,
+  );
+  await turnOn("games");
+  const started = async () =>
+    (
+      await (
+        await routes(owner).request("/plugins/games/actions/game", json("POST", { input: "x" }))
+      ).json()
+    ).message;
+  const before = await started();
+
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    let answer: string[] | undefined;
+    const pending = suggestionsFor("glo").then((found) => (answer = found));
+    for (let waited = 0; !answer && waited < 15_000; waited += 500) {
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    await pending;
+    assert.deepEqual(answer, []);
+  } finally {
+    vi.useRealTimers();
+  }
+  assert.equal(await started(), before);
+  assert.equal((await listPlugins()).plugins[0]?.lastError, null);
 });
 
 test("a plugin runs its new code once its file changes, even when no one restarted it", async () => {
@@ -168,6 +297,7 @@ test("saving one setting keeps the others, and an empty value clears it", async 
       settings: [
         { key: "url", label: "URL", type: "text" },
         { key: "token", label: "Token", type: "password" },
+        { key: "genres", label: "Genres", type: "tags" },
       ],
     },
     "export default {};",
@@ -182,6 +312,49 @@ test("saving one setting keeps the others, and an empty value clears it", async 
   assert.deepEqual(await stored(), { url: "https://box.test", token: "secret" });
   await save({ url: "" });
   assert.deepEqual(await stored(), { token: "secret" });
+  await save({ genres: " Rock,, jazz ,rock, " });
+  assert.deepEqual(await stored(), { token: "secret", genres: "Rock, jazz" });
+  assert.equal((await save({ genres: "rock, ".repeat(500) })).status, 200);
+  assert.deepEqual(await stored(), { token: "secret", genres: "rock" });
+  assert.equal((await save({ genres: "x".repeat(2001) })).status, 400);
+});
+
+test("a new plugin starts at the priority its manifest asks for, and an admin's choice outlasts an update", async () => {
+  const priorityOf = async (id: string) =>
+    (await listPlugins()).plugins.find((plugin) => plugin.id === id)?.priority;
+  const lastResort = (extra: Record<string, unknown> = {}) => ({
+    priority: 60,
+    settings: [{ key: "gap", label: "Gap", type: "number", placeholder: "5" }],
+    ...extra,
+  });
+
+  await install("plain", {}, "export default {};");
+  await install("late", lastResort(), "export default {};");
+  assert.equal(await priorityOf("plain"), 30);
+  assert.equal(await priorityOf("late"), 60);
+  assert.equal(
+    (await listPlugins()).plugins.find((plugin) => plugin.id === "late")?.manifest?.settings[0]
+      ?.placeholder,
+    "5",
+  );
+
+  await routes(admin).request("/plugins/late", json("PUT", { priority: 40 }));
+  await install("late", lastResort({ priority: 70, version: "1.1.0" }), "export default {};");
+  assert.equal(await priorityOf("late"), 40);
+
+  await install("loud", { priority: 5000 }, "export default {};");
+  await install(
+    "hint",
+    { settings: [{ key: "a", label: "A", type: "text", placeholder: "x".repeat(61) }] },
+    "export default {};",
+  );
+  const errors = Object.fromEntries(
+    (await listPlugins()).plugins
+      .filter((plugin) => ["loud", "hint"].includes(plugin.id))
+      .map((plugin) => [plugin.id, plugin.error]),
+  );
+  assert.match(errors.loud ?? "", /priority/);
+  assert.match(errors.hint ?? "", /placeholder/);
 });
 
 test("an admin-only action is hidden from other users and refused for them", async () => {
@@ -257,6 +430,50 @@ test("an error the plugin throws is reported without turning it off", async () =
   assert.equal(down?.lastError, "Box is unreachable");
 });
 
+async function whileDatabaseIsLocked<T>(work: () => T) {
+  const other = new Database(db.name);
+  db.pragma("busy_timeout = 0");
+  try {
+    other.exec("BEGIN IMMEDIATE");
+    return await work();
+  } finally {
+    other.exec("ROLLBACK");
+    other.close();
+    db.pragma("busy_timeout = 5000");
+  }
+}
+
+test("a plugin's answer is kept when its status can't be saved because the database is busy", async () => {
+  await install(
+    "busy",
+    sendAction,
+    `export default { actions: { send: () => ({ message: "sent" }) } };`,
+  );
+  await turnOn("busy");
+  const playlistId = ownedPlaylist();
+
+  const response = await whileDatabaseIsLocked(() => run(owner, "busy", "send", playlistId));
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { message: "sent" });
+});
+
+test("an error the plugin throws is reported as it is while the database is busy", async () => {
+  await install(
+    "unreachable",
+    sendAction,
+    `export default { actions: { send: () => { throw new Error("Box is unreachable"); } } };`,
+  );
+  await turnOn("unreachable");
+  const playlistId = ownedPlaylist();
+  const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+
+  const response = await whileDatabaseIsLocked(() => run(owner, "unreachable", "send", playlistId));
+
+  assert.deepEqual(await response.json(), { error: "Plugin unreachable: Box is unreachable" });
+  warn.mockRestore();
+});
+
 test("safe mode hides plugin actions and refuses to run them", async () => {
   await install(
     "box",
@@ -279,9 +496,26 @@ test("safe mode hides plugin actions and refuses to run them", async () => {
 
 test("plugin folders that can't load are listed with the reason", async () => {
   await install("renamed", { id: "other" }, "");
-  await install("future", { api: 2 }, "");
+  await install("future", { api: 3 }, "");
   await install("nothing", { downloadSource: { tracks: false } }, "");
   await install("fileless", { downloadSource: { files: true } }, "");
+  await install(
+    "untagged",
+    { settings: [{ key: "a", label: "A", type: "text", suggestions: ["x"] }] },
+    "",
+  );
+  await install(
+    "crowded",
+    { settings: [{ key: "a", label: "A", type: "tags", suggestions: Array(201).fill("x") }] },
+    "",
+  );
+  await install(
+    "cities",
+    {
+      settings: [{ key: "a", label: "A", type: "tags", suggestions: ["Seattle", "Portland, OR"] }],
+    },
+    "",
+  );
   await mkdir(path.join(pluginsDir(), "broken"), { recursive: true });
   await writeFile(path.join(pluginsDir(), "broken", "manifest.json"), "{");
 
@@ -290,9 +524,13 @@ test("plugin folders that can't load are listed with the reason", async () => {
   );
   assert.deepEqual(listed, {
     broken: "manifest.json is not valid JSON",
+    cities: "manifest.json settings.0.suggestions.1: tag suggestions cannot contain commas",
     fileless: "manifest.json downloadSource: files needs albums",
+    untagged: "manifest.json settings.0: suggestions needs type tags",
+    crowded:
+      "manifest.json settings.0.suggestions: Invalid length: Expected <=200 but received 201",
     nothing: "manifest.json downloadSource: needs tracks or albums",
-    future: "Needs plugin API 2. This Aurral runs plugin API 1.",
+    future: "Needs plugin API 3. This Aurral runs plugin API 2.",
     renamed: "The folder has to be named other",
   });
   assert.equal(
@@ -302,7 +540,7 @@ test("plugin folders that can't load are listed with the reason", async () => {
   assert.equal((await routes(admin).request("/plugins/broken", { method: "DELETE" })).status, 200);
   assert.deepEqual(
     (await listPlugins()).plugins.map((plugin) => plugin.id),
-    ["fileless", "future", "nothing", "renamed"],
+    ["cities", "crowded", "fileless", "future", "nothing", "renamed", "untagged"],
   );
 });
 
@@ -342,7 +580,7 @@ test("a turned-off capability is hidden and refused while the rest of the plugin
   assert.equal((await actionsFor(owner)).length, 2);
 });
 
-test("album and track actions get the Library's album and tracks", async (t) => {
+test("Library actions receive their targets and can return safe links", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "aurral-plugin-library-"));
   t.onTestFinished(() => rm(root, { recursive: true, force: true }));
   for (const [index, title] of ["Night Drive", "Morning Run"].entries())
@@ -363,11 +601,19 @@ test("album and track actions get the Library's album and tracks", async (t) => 
     "tags",
     {
       actions: [
+        { id: "links", label: "Links", target: "artist" },
+        { id: "unsafe", label: "Unsafe", target: "artist" },
+        { id: "open", label: "Open", target: "artist" },
+        { id: "unsafeOpen", label: "Unsafe open", target: "artist" },
         { id: "album", label: "Album", target: "album" },
         { id: "tracks", label: "Tracks", target: "track" },
       ],
     },
     `export default { actions: {
+      links: ({ artist }) => ({ message: artist.name, links: [{ title: artist.albums[0].title, url: "https://example.org/", subtitle: "Label", timestamp: 1234 }] }),
+      unsafe: () => ({ links: [{ title: "Click", url: "javascript:alert(1)" }] }),
+      open: ({ artist }) => ({ message: artist.name, open: "https://example.org/release", links: [{ title: "Ignored", url: "https://example.org/" }] }),
+      unsafeOpen: () => ({ open: "http://user:pass@example.org/" }),
       album: ({ album }) => ({ message: album.artist + " / " + album.title + ": " + album.tracks.map((track) => track.trackNumber + " " + track.title).join(", ") }),
       tracks: ({ tracks }) => ({ message: tracks.map((track) => track.title + " @ " + track.album + " " + (track.path !== null)).sort().join(", ") }),
     } };`,
@@ -383,6 +629,19 @@ test("album and track actions get the Library's album and tracks", async (t) => 
     message: "Morning Run @ Lowlands true, Night Drive @ Lowlands true",
   });
   assert.equal((await runOn("album", { albumId: "missing" })).status, 404);
+  const artistId = album.artistId;
+  const linked = await runOn("links", { artistId });
+  assert.deepEqual(await linked.json(), {
+    message: "Glass Coast",
+    artistMbid: library.artists.find((artist) => artist.id === artistId)?.mbid ?? null,
+    links: [{ title: "Lowlands", url: "https://example.org/", subtitle: "Label", timestamp: 1234 }],
+  });
+  assert.equal((await runOn("unsafe", { artistId })).status, 502);
+  assert.deepEqual(await (await runOn("open", { artistId })).json(), {
+    message: "Glass Coast",
+    open: "https://example.org/release",
+  });
+  assert.equal((await runOn("unsafeOpen", { artistId })).status, 502);
 });
 
 test("a background action answers right away and reports its result to the user who ran it", async () => {
@@ -437,9 +696,10 @@ test("an event is queued for each subscribed plugin and delivered with its data"
 
   await turnOn("scrobble", { capabilities: { "event:track.played": true } });
   emitPluginEvent("track.played", played);
-  const [job] = queued();
+  const job = notificationQueue.claim();
   assert.ok(job);
   await deliverPluginEvent(v.parse(pluginEventDeliverySchema, job.payload));
+  assert.ok(job.ack());
   const input = JSON.parse(await readFile(out, "utf8"));
   assert.equal(input.event, "track.played");
   assert.deepEqual(input.track, { title: "Night Drive" });
@@ -447,7 +707,7 @@ test("an event is queued for each subscribed plugin and delivered with its data"
   assert.equal(typeof input.libraryFolder, "string");
 
   emitPluginEvent("track.played", played);
-  const [stale] = queued();
+  const stale = notificationQueue.claim();
   assert.ok(stale);
   await install(
     "scrobble",
@@ -499,6 +759,40 @@ test("an import list previews links on its hosts and refuses others", async () =
   assert.equal((await preview("http://glasscoast.bandcamp.com/album/lowlands")).status, 400);
 });
 
+test("a canonical Deezer link reuses the owner's original sync across providers", async () => {
+  await install(
+    "deezer",
+    { importList: { label: "Deezer", hosts: ["deezer.com"] } },
+    `export default { importList: { fetch: ({ url }) => ({
+      name: "Hits", canonicalUrl: url.includes("/bad") ? "https://unrelated.com/" : "https://www.deezer.com/playlist/123",
+      tracks: [{ artist: "Example", title: "Hit" }],
+    }) } };`,
+  );
+  await turnOn("deezer");
+  const existing = flowPlaylistConfig.createStaticPlaylist({
+    ownerUserId: owner.id,
+    name: "Favorites",
+    importSource: {
+      provider: "deezer-playlist",
+      externalId: "123",
+      syncEnabled: true,
+      syncIntervalHours: 12,
+    },
+  });
+  const submit = (externalId: string) =>
+    routes(owner).request(
+      "/playlists/import",
+      json("POST", { name: "Hits", provider: "plugin:deezer", externalId }),
+    );
+  const response = await submit("https://link.deezer.com/s/demo");
+  assert.deepEqual(await response.json(), {
+    success: true,
+    alreadyAdded: true,
+    playlistId: existing.id,
+  });
+  assert.equal((await submit("https://www.deezer.com/bad")).status, 502);
+});
+
 test("an import list that never changes imports once, whatever sync the request asks for", async () => {
   await install(
     "trip",
@@ -528,7 +822,8 @@ test("an import list that never changes imports once, whatever sync the request 
 
   assert.equal(response.status, 200);
   assert.partialDeepStrictEqual(enqueue.mock.calls[0]?.[0], {
-    importSource: { provider: "plugin:trip", syncEnabled: false, syncIntervalHours: 0 },
+    importSource: null,
+    importProvider: "plugin:trip",
   });
 });
 
@@ -559,26 +854,234 @@ test("a scheduled plugin runs once its interval passes and keeps files in its da
 });
 
 test("a plugin's API key acts as an admin only while the plugin can run", async () => {
-  await install("helper", { apiAccess: true }, "export default {};");
-  await turnOn("helper");
-  const plugin = activePlugin("helper");
+  await install("user", { apiAccess: true }, "export default {};");
+  await turnOn("user");
+  const plugin = activePlugin("user");
   assert.ok(plugin);
   const key = pluginInput(plugin).api?.key ?? "";
   const userFor = (apiKey: string) => resolveRequestUser({ headers: { "x-api-key": apiKey } });
 
   assert.deepEqual(
     { username: userFor(key)?.username, role: userFor(key)?.role },
-    { username: "plugin:helper", role: "admin" },
+    { username: "plugin:user", role: "admin" },
   );
   assert.equal(userFor(`${key}x`), null);
 
-  await routes(admin).request("/plugins/helper", json("PUT", { enabled: false }));
+  await routes(admin).request("/plugins/user", json("PUT", { enabled: false }));
   assert.equal(userFor(key), null);
-  assert.equal((await whilePluginTests("helper", async () => userFor(key)))?.role, "admin");
+  assert.equal((await whilePluginTests("user", async () => userFor(key)))?.role, "admin");
 
-  await turnOn("helper", { capabilities: { api: false } });
+  await turnOn("user", { capabilities: { api: false } });
   assert.equal(userFor(key), null);
-  await turnOn("helper", { capabilities: { api: true } });
+  await turnOn("user", { capabilities: { api: true } });
   setSafeMode(true);
   assert.equal(userFor(key), null);
+});
+
+function libraryTracks(artistName: string, count: number) {
+  const artist = libraryStore.upsertLibraryArtist({
+    identityKey: `artist:${artistName}`,
+    name: artistName,
+    mbid: null,
+    metadata: null,
+  });
+  const album = libraryStore.upsertLibraryAlbum({
+    identityKey: `album:${artistName}`,
+    artistId: artist.id,
+    title: `${artistName} LP`,
+    metadata: null,
+  });
+  return Array.from({ length: count }, (_, index) => {
+    const track = libraryStore.upsertLibraryTrack({
+      identityKey: `track:${artistName}:${index}`,
+      title: `${artistName} ${index}`,
+      artistName,
+      metadata: null,
+    });
+    libraryStore.linkLibraryAlbumTrack({
+      albumId: album.id,
+      trackId: track.id,
+      trackNumber: index + 1,
+    });
+    libraryStore.upsertLibraryMediaFile({
+      trackId: track.id,
+      albumId: album.id,
+      source: "aurral",
+      path: `/music/${artistName}/${index}.flac`,
+      format: "flac",
+      durationMs: 60_000,
+    });
+    return track.id;
+  });
+}
+
+const albumOf = (trackId: number) =>
+  db
+    .prepare<[number], { albumId: number }>(
+      "SELECT album_id AS albumId FROM library_media_files WHERE track_id = ?",
+    )
+    .get(trackId)?.albumId;
+const albumGroupsFor = (albumId: number | undefined) =>
+  routes(owner).request(`/plugins/album-groups/${albumId}`);
+
+test("an album groups plugin gets the user and album, and its groups reach the page", async () => {
+  const [first, second] = libraryTracks("Portishead", 2);
+  const groups = [
+    {
+      label: "Above",
+      title: "Opening",
+      detail: "Below",
+      tracks: [
+        { trackId: first },
+        { trackId: second, title: "Part two", number: " II ", artist: " Orchestra " },
+      ],
+    },
+  ];
+  await install(
+    "groups",
+    { albumGroups: true },
+    `export default { albumGroups: ({ user, album }) =>
+      user.id === ${owner.id} && album.tracks.length === 2 ? { tab: " By work ", groups: ${JSON.stringify(groups)} } : null };`,
+  );
+  await turnOn("groups");
+
+  const response = await albumGroupsFor(albumOf(first!));
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    pluginId: "groups",
+    tab: "By work",
+    groups: [
+      {
+        ...groups[0],
+        tracks: [
+          { trackId: first },
+          { trackId: second, title: "Part two", number: "II", artist: "Orchestra" },
+        ],
+      },
+    ],
+  });
+});
+
+test("an album shows no groups when no plugin groups it, and an error when the plugin fails", async () => {
+  const [track] = libraryTracks("Portishead", 2);
+  const albumId = albumOf(track!);
+  await install(
+    "groups",
+    { albumGroups: true },
+    `export default { albumGroups() { throw new Error("down") } };`,
+  );
+
+  assert.equal((await (await routes(owner).request("/plugins/actions")).json()).albumGroups, false);
+  assert.deepEqual(await (await albumGroupsFor(albumId)).json(), {
+    pluginId: null,
+    tab: null,
+    groups: [],
+  });
+  await turnOn("groups");
+  assert.equal((await (await routes(owner).request("/plugins/actions")).json()).albumGroups, true);
+  assert.equal((await albumGroupsFor(albumId)).status, 502);
+  assert.equal((await albumGroupsFor(999_999)).status, 404);
+  await turnOn("groups", { capabilities: { albumGroups: false } });
+  assert.equal((await (await routes(owner).request("/plugins/actions")).json()).albumGroups, false);
+  assert.deepEqual(await (await albumGroupsFor(albumId)).json(), {
+    pluginId: null,
+    tab: null,
+    groups: [],
+  });
+
+  await install(
+    "empty-groups",
+    { albumGroups: true },
+    `export default { albumGroups: () => ({ tab: "By work", groups: [] }) };`,
+  );
+  await turnOn("empty-groups");
+  assert.deepEqual(await (await albumGroupsFor(albumId)).json(), {
+    pluginId: null,
+    tab: null,
+    groups: [],
+  });
+});
+
+const radioReturning = (body: string) => `export default { radio: (input) => ${body} };`;
+const radioFor = (trackId: number, extra: { exclude?: string[]; limit?: number } = {}) =>
+  buildRadio({
+    userId: owner.id,
+    user: owner,
+    seed: { trackIds: [String(trackId)] },
+    limit: 4,
+    similarArtists: async () => [],
+    ...extra,
+  });
+
+test("a radio plugin picks a song's radio, minus tracks Aurral can't play there", async () => {
+  const [seed, queued, first, second, third] = libraryTracks("Portishead", 5);
+  const [blocked] = libraryTracks("Morcheeba", 1);
+  addDiscoveryFeedback(owner.id, { action: "block_artist", artistName: "Morcheeba" });
+  const answer = [third, seed, queued, 999_999, first, third, blocked, second];
+  await install(
+    "mix",
+    { radio: true },
+    radioReturning(
+      `input.seed.trackId === ${seed} && input.count === 4 && input.user.id === ${owner.id}
+        ? { trackIds: ${JSON.stringify(answer)} }
+        : null`,
+    ),
+  );
+  await turnOn("mix");
+
+  assert.deepEqual(await radioFor(seed!, { exclude: [String(queued)] }), [third, first, second]);
+});
+
+for (const [name, body] of [
+  ["returns null", "null"],
+  ["returns too few tracks", "({ trackIds: [] })"],
+  ["throws", "{ throw new Error('server is down') }"],
+]) {
+  test(`song radio falls back to Aurral's own when the plugin ${name}`, async () => {
+    const [seed, ...others] = libraryTracks("Portishead", 5);
+    const code = name === "throws" ? `export default { radio() ${body} };` : radioReturning(body!);
+    await install("mix", { radio: true }, code);
+    await turnOn("mix");
+
+    assert.deepEqual((await radioFor(seed!)).sort(), others.sort());
+  });
+}
+
+test("song radio doesn't wait for a slow plugin", async () => {
+  const [seed, ...others] = libraryTracks("Portishead", 5);
+  await install("mix", { radio: true }, radioReturning("new Promise(() => {})"));
+  await turnOn("mix");
+
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    let picks: number[] | undefined;
+    const radio = radioFor(seed!).then((trackIds) => (picks = trackIds));
+    for (let waited = 0; !picks && waited < 3000; waited += 100) {
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    await radio;
+    assert.deepEqual(picks?.sort(), others.sort());
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("artist radio and a turned-off radio capability don't call the plugin", async () => {
+  const [seed] = libraryTracks("Portishead", 5);
+  await install("mix", { radio: true }, radioReturning("{ throw new Error('called') }"));
+  await turnOn("mix");
+  const lastError = () =>
+    db.prepare<[], { error: string | null }>("SELECT last_error AS error FROM plugins").get()
+      ?.error;
+
+  await buildRadio({
+    userId: owner.id,
+    user: owner,
+    seed: { artists: [{ name: "Portishead" }] },
+    similarArtists: async () => [],
+  });
+  await turnOn("mix", { capabilities: { radio: false } });
+  await radioFor(seed!);
+
+  assert.equal(lastError(), null);
 });

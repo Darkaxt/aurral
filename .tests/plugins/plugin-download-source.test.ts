@@ -3,12 +3,14 @@ import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:
 import { tmpdir } from "node:os";
 import path from "node:path";
 import * as v from "valibot";
-import { afterAll, afterEach, beforeEach, test, vi } from "vite-plus/test";
+import { afterAll, afterEach, beforeEach, test, vi, type TestContext } from "vite-plus/test";
 import {
   cleanupIsolatedState,
   resetDatabase,
   setupIsolatedBackend,
 } from "../helpers/backendTestHarness.ts";
+import { VARIOUS_ARTISTS_MBID } from "../../lib/artistCredit.ts";
+import { pipelinePayloadSchema } from "../../backend/services/pipelinePayloadSchema.ts";
 import { writeFlacFixture } from "../helpers/flacFixture.ts";
 import { brainzmashGroup, serveGroups } from "../helpers/releaseFixture.ts";
 import { createTrackedJob, trackedJob } from "../download/fixtures.ts";
@@ -24,7 +26,7 @@ const [
   { processPluginPipelinePayload },
   { pluginsDir },
   { stopAllPlugins },
-  { refreshInstalledPlugins, updatePlugin },
+  { refreshInstalledPlugins, updatePlugin, listPlugins },
   { getEnabledDownloadSources, getSourceLabel, upgradeSourceIds },
   { cancelDownloadWorkForJobs },
   { logger },
@@ -32,7 +34,9 @@ const [
   { clearScheduledLibraryScan, isLibraryScanActive, scheduleLibraryScan },
   manualSearch,
   { downloadPipelineQueue },
-  { buildNextSourcePayload, pipelinePayloadSchema, processPipelinePayload },
+  { buildNextSourcePayload, processPipelinePayload },
+  { processPlaylistOperation },
+  { resolveDownloadRoot },
 ] = await setupIsolatedBackend(
   "plugin-download-source",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -50,6 +54,8 @@ const [
   () => import("../../backend/services/manualMissingSearchService.ts"),
   () => import("../../backend/services/jobs/queues.ts"),
   () => import("../../backend/services/downloadPipeline.ts"),
+  () => import("../../backend/services/playlists/playlistOperations.ts"),
+  () => import("../../backend/services/downloadPaths.ts"),
 );
 
 const SOURCE = `let polls = 0;
@@ -105,11 +111,16 @@ const IN_PLACE_SOURCE = `export default { downloadSource: {
   discard: () => {},
 } };`;
 
+const LINK_SOURCE = `export default { downloadSource: {
+  search: ({ track, input }) => [{ id: "t1", title: input ?? "No link", artist: track.artist }],
+  download: () => ({ path: "t1.flac" }),
+} };`;
+
 let fixtureDir = "";
 
 async function installSource(
   settings: Record<string, unknown>,
-  downloadSource: Record<string, boolean> = {},
+  downloadSource: Record<string, unknown> = {},
   code = SOURCE,
 ) {
   const folder = path.join(pluginsDir(), "tapes");
@@ -243,6 +254,136 @@ test("a plugin source joins the download sources by its priority and name, upgra
   assert.deepEqual(served(album), ["plugin:tapes", true, false]);
 });
 
+test("exclusive albums bypass higher priorities without changing track sources", async (t) => {
+  const settings = dbOps.getSettings();
+  t.onTestFinished(() => dbOps.updateSettings(settings));
+  dbOps.updateSettings({
+    ...settings,
+    integrations: {
+      metadata: settings.integrations.metadata,
+      slskd: { enabled: true, url: "http://127.0.0.1:9", priority: 1 },
+    },
+  });
+  await installSource({}, { tracks: false, albums: true, keeps: true }, IN_PLACE_SOURCE);
+  const jobId = createTrackedJob(
+    downloadTracker,
+    { artistName: "Glass Coast", trackName: "Night Drive", albumName: "Lowlands" },
+    "library",
+    { requestKind: "album" },
+  );
+  const request = { jobId, phase: "search", albumGrab: true };
+  assert.equal(buildNextSourcePayload(request)?.source, "slskd");
+  const plugin = (await listPlugins()).plugins.find((entry) => entry.id === "tapes");
+  assert.ok(
+    plugin?.manifest?.settings.some(
+      (setting) => setting.label === "Use Tapes exclusively for albums",
+    ),
+  );
+  const manual = (id: string) =>
+    manualSearch
+      .getManualDownloadSources(trackedJob(downloadTracker, id), "missing")
+      .map((source) => source.id);
+  const track = createTrackedJob(
+    downloadTracker,
+    { artistName: "Glass Coast", trackName: "Tide" },
+    "flow",
+  );
+  const trackSources = manual(track);
+  assert.ok(trackSources.includes("slskd"));
+  updatePlugin("tapes", { settings: { "aurral.exclusiveAlbums": true } });
+  assert.equal(buildNextSourcePayload(request)?.source, "plugin:tapes");
+  assert.deepEqual(manual(jobId), ["plugin:tapes"]);
+  assert.deepEqual(manual(track), trackSources);
+  assert.equal(buildNextSourcePayload({ ...request, jobId: track })?.source, "slskd");
+  updatePlugin("tapes", { settings: { "aurral.exclusiveAlbums": false } });
+  assert.equal(buildNextSourcePayload(request, "plugin:tapes")?.source, "slskd");
+});
+
+const lowlandsTracks = ["Tide", "Night Drive"];
+
+function serveLowlands(t: TestContext) {
+  return serveGroups(t, [
+    brainzmashGroup({
+      id: "lowlands-group",
+      title: "Lowlands",
+      artist: "Glass Coast",
+      releases: [
+        {
+          id: "lowlands-release",
+          tracks: lowlandsTracks.map((title) => ({ title, durationMs: 1000 })),
+        },
+      ],
+    }),
+  ]);
+}
+
+async function queueExclusiveAlbum(t: TestContext) {
+  await serveLowlands(t);
+  const ids = lowlandsTracks.map((trackName, index) =>
+    createTrackedJob(
+      downloadTracker,
+      {
+        artistName: "Glass Coast",
+        trackName,
+        albumName: "Lowlands",
+        trackNumber: index + 1,
+        albumMbid: "lowlands-group",
+        releaseMbid: "lowlands-release",
+        requestGroupId: "lowlands",
+      },
+      "library",
+      { requestKind: "album" },
+    ),
+  );
+  const [jobId] = ids;
+  assert.ok(jobId);
+  const { readReleaseManifest } = await import("../../backend/services/releaseResolver.ts");
+  const { manifest } = await readReleaseManifest("lowlands-group", "lowlands-release");
+  assert.ok(downloadTracker.enqueueDownloadPipeline(jobId, { release: manifest }));
+  const payload = v.parse(
+    pipelinePayloadSchema,
+    downloadPipelineQueue.list().find((row) => row.payload?.jobId === jobId)?.payload,
+  );
+  assert.deepEqual(payload.albumGroupJobIds, ids);
+  return { payload, ids };
+}
+
+test("an exclusive album miss ends the whole request with the source error", async (t) => {
+  await installSource(
+    { "aurral.exclusiveAlbums": true },
+    { tracks: false, albums: true, keeps: true },
+    `export default { downloadSource: { searchAlbum: () => [] } };`,
+  );
+  const { payload, ids } = await queueExclusiveAlbum(t);
+  assert.equal(await processPipelinePayload(payload), null);
+  for (const id of ids) {
+    const job = trackedJob(downloadTracker, id);
+    assert.equal(job.status, "failed");
+    assert.match(job.error ?? "", /Tapes: No matching album/);
+  }
+});
+
+test("an incomplete exclusive album never queues its missing tracks separately", async (t) => {
+  const { music, artistId, tide } = await filedFixtures(t);
+  dbOps.setJSONSetting("readOnlyFolders", [music]);
+  indexAlbum(artistId, "Lowlands", { Tide: tide }, "lowlands-group");
+  await installSource(
+    { filed: "1", "aurral.exclusiveAlbums": true },
+    { tracks: false, albums: true, keeps: true },
+    IN_PLACE_SOURCE,
+  );
+  const { payload, ids } = await queueExclusiveAlbum(t);
+  let next: v.InferOutput<typeof pipelinePayloadSchema> | null = payload;
+  while (next) {
+    assert.ok(next.albumGrab);
+    next = await processPipelinePayload(next);
+  }
+  assert.deepEqual(
+    ids.map((id) => trackedJob(downloadTracker, id).status),
+    ["done", "failed"],
+  );
+});
+
 test("a plugin source's download is checked and filed in the Library", async () => {
   const fixture = await writeFlacFixture(
     path.join(fixtureDir, "source.flac"),
@@ -266,6 +407,70 @@ test("a plugin source's download is checked and filed in the Library", async () 
   assert.equal(job.status, "done");
   assert.equal(job.downloadSource, "plugin:tapes");
   await access(String(job.finalPath));
+});
+
+test("a plugin source is asked for a compilation track by its own artist, on a search, a manual Search, and a search for a replacement", async (t) => {
+  await installSource({});
+  const group = brainzmashGroup({
+    id: "game-album",
+    title: "Game Album",
+    artist: "Various Artists",
+    artistId: VARIOUS_ARTISTS_MBID,
+    trackArtists: [{ id: "justice", name: "Justice" }],
+    releases: [
+      {
+        id: "game-release",
+        tracks: [{ title: "Starting from Zero", recordingId: "game-1", artistId: "justice" }],
+      },
+    ],
+  });
+  const [various, ...artists] = group.artists;
+  assert.ok(various);
+  await serveGroups(t, [
+    { ...group, artists: [{ ...various, aliases: ["V.V.A.A."] }, ...artists] },
+  ]);
+  const request = (playlist: string, artistAliases: string[]) =>
+    createTrackedJob(
+      downloadTracker,
+      {
+        artistName: "Various Artists",
+        artistMbid: VARIOUS_ARTISTS_MBID,
+        trackName: "Starting from Zero",
+        albumName: "Game Album",
+        albumMbid: "game-album",
+        trackMbid: "game-1",
+        durationMs: 1000,
+        artistAliases,
+      },
+      playlist,
+    );
+  const { payload } = await runSteps(request("requested", ["Justice"]), "download");
+  assert.equal(payload?.candidates?.[0]?.raw.artist, "Justice");
+
+  const stored = request("stored", ["V.V.A.A."]);
+  downloadTracker.setFailed(stored, "No suitable search results");
+  const { query, results } = await manualSearch.createManualMissingSearch({
+    job: trackedJob(downloadTracker, stored),
+    sourceId: "plugin:tapes",
+    actorId: "user",
+  });
+  assert.deepEqual(
+    [query, results[0]?.subtitle],
+    ["Justice Starting from Zero Game Album", "Justice · Game Album"],
+  );
+
+  const wrong = request("library", ["V.V.A.A."]);
+  downloadTracker.setDone(wrong, path.join(resolveDownloadRoot(), "Wrong Song.flac"));
+  assert.partialDeepStrictEqual(
+    await processPlaylistOperation({
+      kind: "static-playlist-research-track",
+      playlistId: "library",
+      jobId: wrong,
+    }),
+    { success: true, replacementSearch: true },
+  );
+  const replacement = downloadTracker.getAll().find((job) => job.upgradeForJobId === wrong);
+  assert.deepEqual(replacement?.artistAliases, ["Justice"]);
 });
 
 test("a plugin source can hand a download to its client and finish once status says done", async () => {
@@ -374,7 +579,7 @@ test("an album-only plugin source fills a track request with the one file it kep
   await access(String(job.finalPath));
 });
 
-test("manual Search lists a plugin's results, or an album-only plugin's albums, and a chosen album fills the track", async () => {
+test("manual Search lists a plugin's results, passes the text a plugin asks for, or lists an album-only plugin's albums, and a chosen album fills the track", async () => {
   const fixture = await writeFlacFixture(
     path.join(fixtureDir, "source.flac"),
     { title: "Night Drive", artist: "Glass Coast", album: "Lowlands" },
@@ -391,23 +596,41 @@ test("manual Search lists a plugin's results, or an album-only plugin's albums, 
     "plugin-source",
   );
   downloadTracker.setFailed(jobId, "Automatic search found nothing");
-  const search = () =>
+  const search = (input?: string) =>
     manualSearch.createManualMissingSearch({
       job: trackedJob(downloadTracker, jobId),
       sourceId: "plugin:tapes",
       actorId: "user",
+      input,
     });
-
-  await installSource({ fixture });
-  assert.deepEqual(
+  const tapes = () =>
     manualSearch
       .getManualDownloadSources(trackedJob(downloadTracker, jobId), "missing")
-      .find((source) => source.id === "plugin:tapes"),
-    { id: "plugin:tapes", label: "Tapes", source: "plugin:tapes" },
-  );
+      .find((source) => source.id === "plugin:tapes");
+
+  await installSource({ fixture });
+  assert.deepEqual(tapes(), {
+    id: "plugin:tapes",
+    label: "Tapes",
+    source: "plugin:tapes",
+    input: null,
+  });
   assert.deepEqual(
     (await search()).results.map(({ title, subtitle, details }) => [title, subtitle, details]),
     [["Night Drive", "Glass Coast · Lowlands", ["FLAC", "0:01"]]],
+  );
+
+  await installSource({ fixture }, {}, LINK_SOURCE);
+  assert.equal((await search("https://youtu.be/x")).results[0]?.title, "No link");
+
+  const link = { label: "YouTube link", placeholder: "https://youtu.be/…" };
+  await installSource({ fixture }, { input: link }, LINK_SOURCE);
+  assert.deepEqual(tapes()?.input, link);
+  assert.deepEqual(
+    [await search("  https://youtu.be/x  "), await search("   "), await search()].map(
+      ({ results }) => results[0]?.title,
+    ),
+    ["https://youtu.be/x", "No link", "No link"],
   );
 
   await installSource({ fixture }, { tracks: false, albums: true, files: true }, ALBUM_SOURCE);
@@ -425,7 +648,7 @@ test("manual Search lists a plugin's results, or an album-only plugin's albums, 
     jobId,
     actorId: "user",
   });
-  assert.ok(downloadTracker.enqueueManualSelection(jobId, selection));
+  assert.ok(await downloadTracker.enqueueManualSelection(jobId, selection));
   let payload: v.InferOutput<typeof pipelinePayloadSchema> | null = v.parse(
     pipelinePayloadSchema,
     downloadPipelineQueue.list().find((row) => row.payload?.jobId === jobId)?.payload,
@@ -482,19 +705,7 @@ test("a source that files its own album downloads has them found in a read-only 
   indexAlbum(artistId, "Lowlands (Deluxe)", { Tide: tide });
   const before = await Promise.all([readFile(tide), readFile(nightDrive)]);
   await installSource({ filed: "2" }, { tracks: false, albums: true }, IN_PLACE_SOURCE);
-  await serveGroups(t, [
-    brainzmashGroup({
-      id: "lowlands-group",
-      title: "Lowlands",
-      artist: "Glass Coast",
-      releases: [
-        {
-          id: "lowlands-release",
-          tracks: ["Tide", "Night Drive"].map((title) => ({ title, durationMs: 1000 })),
-        },
-      ],
-    }),
-  ]);
+  await serveLowlands(t);
 
   await assert.rejects(
     runToEnd(request("Night Drive", 2, "no-read-only-folders")),
@@ -537,30 +748,18 @@ test("a filed album waits for the Library index, and scans the read-only folders
   const { music, artistId, tide, nightDrive, request } = await filedFixtures(t);
   dbOps.setJSONSetting("readOnlyFolders", [music]);
   await installSource({ filed: "2" }, { tracks: false, albums: true }, IN_PLACE_SOURCE);
-  await serveGroups(t, [
-    brainzmashGroup({
-      id: "lowlands-group",
-      title: "Lowlands",
-      artist: "Glass Coast",
-      releases: [
-        {
-          id: "lowlands-release",
-          tracks: ["Tide", "Night Drive"].map((title) => ({ title, durationMs: 1000 })),
-        },
-      ],
-    }),
-  ]);
+  await serveLowlands(t);
 
   indexAlbum(artistId, "Lowlands", { Tide: tide });
   scheduleLibraryScan({ changedPaths: [music] });
   const waiting = request("Night Drive", 2, "waits");
   let payload = await step((await runSteps(waiting, "poll")).payload!);
   assert.equal(payload?.phase, "poll");
-  payload = await step(payload!);
+  payload = await step(payload);
   assert.equal(payload?.filedPolls, 0);
   indexAlbum(artistId, "Lowlands", { Tide: tide, "Night Drive": nightDrive });
   clearScheduledLibraryScan();
-  assert.equal((await step(payload!))?.phase, "finalize");
+  assert.equal((await step(payload))?.phase, "finalize");
 
   const missing = request("Night Drive", 2, "missing");
   payload = (await runSteps(missing, "poll")).payload!;
@@ -568,12 +767,65 @@ test("a filed album waits for the Library index, and scans the read-only folders
   while (payload && Number(payload.filedPolls ?? 0) < 8) payload = await step(payload);
   assert.equal(payload?.fallbackScanned, true);
   assert.ok(isLibraryScanActive());
-  payload = await step(payload!);
+  payload = await step(payload);
   assert.equal(payload?.filedPolls, 8);
   clearScheduledLibraryScan();
   while (payload && Number(payload.filedPolls ?? 0) < 16) payload = await step(payload);
   await assert.rejects(
     step(payload!),
     /download failed: finished, but Aurral didn't find the album in a read-only folder/,
+  );
+});
+
+test("an album plugin result titled after the release group matches even when the selected pressing has a different title", async (t) => {
+  await installSource(
+    {},
+    { tracks: false, albums: true },
+    `export default { downloadSource: {
+      searchAlbum: ({ album }) => [
+        { id: "wrong", title: "Woman", artist: album.artist },
+        { id: album.releaseGroupMbid, title: "✝", artist: album.artist },
+      ],
+      downloadAlbum: ({ result }) => ({ pending: result.id }),
+      status: () => ({ done: false }),
+      discard: () => {},
+    } };`,
+  );
+  await serveGroups(t, [
+    brainzmashGroup({
+      id: "cross-group",
+      title: "✝",
+      artist: "Justice",
+      releases: [
+        {
+          id: "cross-digital",
+          title: "Justice",
+          tracks: ["Genesis", "D.A.N.C.E"].map((title) => ({ title, durationMs: 1000 })),
+        },
+      ],
+    }),
+  ]);
+  const jobId = createTrackedJob(
+    downloadTracker,
+    {
+      artistName: "Justice",
+      trackName: "Genesis",
+      albumName: "✝",
+      albumMbid: "cross-group",
+      releaseMbid: "cross-digital",
+      trackNumber: 1,
+      durationMs: 1000,
+    },
+    "library",
+  );
+  const { payload } = await runSteps(jobId, "download", {
+    albumGrab: true,
+    albumGroupJobIds: [jobId],
+    releaseMbid: "cross-digital",
+  });
+  assert.equal(payload?.phase, "download");
+  assert.deepEqual(
+    payload?.candidates?.map((candidate) => candidate.raw.id),
+    ["cross-group"],
   );
 });

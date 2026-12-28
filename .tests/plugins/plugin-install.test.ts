@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -23,8 +23,10 @@ const [
   { listPlugins, updatePlugin },
   {
     checkPluginUpdates,
+    fetchOfficialCatalog,
     inspectPluginLink,
     installPluginLink,
+    resetOfficialCatalogCache,
     unpackPluginArchive,
     updatePluginFromSource,
   },
@@ -107,14 +109,15 @@ let scratch = "";
 
 beforeEach(async () => {
   resetDatabase(db);
-  scratch = await mkdtemp(path.join(tmpdir(), "aurral-plugin-install-"));
+  resetOfficialCatalogCache();
+  scratch = await fs.mkdtemp(path.join(tmpdir(), "aurral-plugin-install-"));
 });
 
 afterEach(async () => {
   vi.restoreAllMocks();
   stopAllPlugins();
-  await rm(pluginsDir(), { recursive: true, force: true });
-  await rm(scratch, { recursive: true, force: true });
+  await fs.rm(pluginsDir(), { recursive: true, force: true });
+  await fs.rm(scratch, { recursive: true, force: true });
 });
 
 afterAll(async () => {
@@ -144,6 +147,27 @@ test("a plugin installs off from a compressed zip link and updates from the same
   served = plugin("1.1.0");
   await updatePluginFromSource("box");
   assert.equal((await listPlugins()).plugins[0]?.manifest?.version, "1.1.0");
+});
+
+test("a plugin installs and updates when its staging folder is on another filesystem", async (t) => {
+  let served = plugin("1.0.0");
+  const server = await createMockHttpServer((_request, response) => response.end(served));
+  t.onTestFinished(server.close);
+  const rename = fs.rename.bind(fs);
+  vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+    if (String(from).includes("plugin-installs"))
+      throw Object.assign(new Error("cross-device link not permitted, rename"), { code: "EXDEV" });
+    return rename(from, to);
+  });
+
+  const inspected = await inspectPluginLink(`${server.url}/box.zip`);
+  await installPluginLink(inspected.token, ["box"]);
+  assert.equal((await listPlugins()).plugins[0]?.manifest?.version, "1.0.0");
+
+  served = plugin("1.1.0");
+  await updatePluginFromSource("box");
+  assert.equal((await listPlugins()).plugins[0]?.manifest?.version, "1.1.0");
+  assert.deepEqual(await fs.readdir(pluginsDir()), ["box"]);
 });
 
 test("a GitHub repo link offers each plugin in it and installs the ones chosen", async (t) => {
@@ -324,7 +348,6 @@ test("the daily check finds newer versions with what they add, and Update all in
       ["crate", "1.0.0", undefined, undefined],
     ],
   });
-
   const response = await admin.request("/plugins/updates", { method: "POST" });
   assert.deepEqual(await response.json(), { installed: [{ id: "box", version: "1.1.0" }] });
   assert.deepEqual((await updates()).plugins, [
@@ -333,24 +356,150 @@ test("the daily check finds newer versions with what they add, and Update all in
   ]);
 });
 
+test("the official catalog reads catalog.json from the latest release, falls back on 404, and installs by id", async (t) => {
+  let serveCatalog = true;
+  let catalogHits = 0;
+  const server = await createMockHttpServer((request, response) => {
+    if (request.url === "/lklynet/aurral-plugins/releases/latest") {
+      response.statusCode = 302;
+      response.setHeader(
+        "Location",
+        "https://github.com/lklynet/aurral-plugins/releases/tag/2026-11-30",
+      );
+      response.end();
+      return;
+    }
+    if (request.url === "/lklynet/aurral-plugins/2026-11-30/catalog.json") {
+      catalogHits += 1;
+      if (!serveCatalog) {
+        response.statusCode = 404;
+        response.end();
+        return;
+      }
+      response.setHeader("Content-Type", "application/json");
+      response.end(
+        JSON.stringify({
+          version: 1,
+          plugins: [
+            JSON.parse(manifest("1.0.0", "box")),
+            { ...JSON.parse(manifest("1.0.0", "unsupported")), requires: ["futureFeature"] },
+            { ...JSON.parse(manifest("1.0.0", "future")), api: 99 },
+          ],
+        }),
+      );
+      return;
+    }
+    if (request.url === "/repos/lklynet/aurral-plugins/releases/latest") {
+      response.statusCode = 404;
+      response.end();
+      return;
+    }
+    response.end(
+      zip({
+        "aurral-plugins-main/box/manifest.json": manifest("1.0.0", "box"),
+        "aurral-plugins-main/box/index.js": "export default {};",
+        "aurral-plugins-main/crate/manifest.json": manifest("1.2.0", "crate"),
+        "aurral-plugins-main/crate/index.js": "export default {};",
+      }),
+    );
+  });
+  t.onTestFinished(server.close);
+  const realFetch = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation((input, init) =>
+    realFetch(
+      String(input)
+        .replace("https://github.com", server.url)
+        .replace("https://raw.githubusercontent.com", server.url)
+        .replace("https://api.github.com", server.url),
+      init,
+    ),
+  );
+
+  const firstResponse = await admin.request("/plugins/catalog");
+  assert.equal(firstResponse.status, 200);
+  const first: unknown = await firstResponse.json();
+  assert.deepEqual(first, {
+    plugins: [
+      {
+        manifest: {
+          id: "box",
+          name: "Box",
+          version: "1.0.0",
+          api: 1,
+          requires: [],
+          apiAccess: false,
+          userAccess: false,
+          playerControl: false,
+          downloadSource: null,
+          events: [],
+          importList: null,
+          radio: false,
+          albumGroups: false,
+          pages: false,
+          sections: [],
+          search: false,
+          schedule: null,
+          settings: [],
+          personalSettings: [],
+          test: false,
+          uses: [],
+          actions: [
+            {
+              id: "send",
+              label: "Send to Box",
+              target: "playlist",
+              admin: false,
+              background: false,
+              input: null,
+              fields: [],
+              confirm: null,
+            },
+          ],
+        },
+        capabilities: [{ key: "action:send", label: "Send to Box", kind: "Playlist menu" }],
+      },
+    ],
+  });
+  await fetchOfficialCatalog();
+  assert.equal(catalogHits, 1);
+
+  serveCatalog = false;
+  const fallback = await fetchOfficialCatalog({ force: true });
+  assert.deepEqual(
+    fallback.plugins.map((entry) => entry.manifest.id),
+    ["box", "crate"],
+  );
+
+  const installResponse = await admin.request("/plugins/catalog/install", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: "crate" }),
+  });
+  assert.equal(installResponse.status, 200);
+  const installed: unknown = await installResponse.json();
+  assert.deepEqual(installed, { installed: [{ id: "crate", version: "1.2.0" }] });
+  const [crate] = (await listPlugins()).plugins;
+  assert.equal(crate?.sourceUrl, "https://github.com/lklynet/aurral-plugins");
+});
+
 test("a zip with a path outside its folder is refused before anything is written", async () => {
   const archive = path.join(scratch, "evil.zip");
-  await writeFile(
+  await fs.writeFile(
     archive,
     zip({ "manifest.json": manifest("1.0.0"), "index.js": "", "../escaped.js": "" }),
   );
   const target = path.join(scratch, "plugin");
 
   await assert.rejects(unpackPluginArchive(archive, target), /a path outside its folder/);
-  await assert.rejects(access(path.join(scratch, "escaped.js")));
+  await assert.rejects(fs.access(path.join(scratch, "escaped.js")));
 
   const nested = path.join(scratch, "nested.zip");
-  await writeFile(
+  await fs.writeFile(
     nested,
     zip({ "repo/manifest.json": manifest("1.0.0"), "repo/index.js": "", "repo/../escaped.js": "" }),
   );
   await assert.rejects(unpackPluginArchive(nested, target), /a path outside its folder/);
-  await assert.rejects(access(path.join(scratch, "escaped.js")));
+  await assert.rejects(fs.access(path.join(scratch, "escaped.js")));
 });
 
 test("an agent with a developer key writes and tests a plugin over MCP, and it stays off", async () => {
@@ -387,7 +536,10 @@ test("an agent with a developer key writes and tests a plugin over MCP, and it s
   const written = await call(key, "write_plugin", {
     id: "box",
     manifest: JSON.parse(manifest("1.0.0")),
-    code: `export default { actions: { send: ({ playlist, user }) => { console.log("sending"); return { message: user.username + " sent " + playlist.name }; } } };`,
+    code: `export default {
+      actions: { send: ({ playlist, user }) => { console.log("sending"); return { message: user.username + " sent " + playlist.name }; } },
+      suggest: { send: ({ user, query }) => query === "bad" ? [123] : [user.username + ":" + query] },
+    };`,
   });
   assert.equal(JSON.parse(written.text).loads, true);
 
@@ -402,6 +554,26 @@ test("an agent with a developer key writes and tests a plugin over MCP, and it s
   );
   assert.deepEqual(tested.answer, { message: "agent sent Road trip" });
   assert.ok(tested.logs.some((line: { message: string }) => line.message === "sending"));
+  const suggested = JSON.parse(
+    (
+      await call(key, "test_plugin", {
+        id: "box",
+        path: "suggest.send",
+        input: { query: "glo" },
+      })
+    ).text,
+  );
+  assert.deepEqual(suggested.answer, ["agent:glo"]);
+  const badSuggested = JSON.parse(
+    (
+      await call(key, "test_plugin", {
+        id: "box",
+        path: "suggest.send",
+        input: { query: "bad" },
+      })
+    ).text,
+  );
+  assert.equal(badSuggested.ok, false);
   assert.equal((await listPlugins()).plugins[0]?.enabled, false);
 
   await admin.request("/plugins/box", {

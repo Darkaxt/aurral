@@ -3,7 +3,7 @@ import { deezerPreviewSearchPath } from "../../../../lib/deezerPreview.ts";
 import { getSimilarArtists } from "../../../services/musicDataSource/index.ts";
 import { guessArtistMbid } from "../../../services/artistMatch.ts";
 import { mapWithConcurrency } from "../../../services/discovery/helpers.ts";
-import { releaseGroupCoverImageUrl } from "../../../services/releaseGroupCoverService.ts";
+import { withCoverUrls } from "../../../services/releaseGroupCoverService.ts";
 import {
   similarScoreToMatch,
   type NormalizedAppearsOnAlbum,
@@ -21,6 +21,7 @@ export function toArtistReleaseGroup(
     "first-release-date": album.firstReleaseDate || null,
     "primary-type": album.type || "Album",
     "secondary-types": Array.isArray(album.secondaryTypes) ? album.secondaryTypes : [],
+    ...(!album.typeKnown && { typeKnown: false }),
     rating: album.rating || null,
     listenerCount: album.listeners > 0 ? album.listeners : null,
     coverUrl: buildImageProxyUrl(album.cover),
@@ -41,6 +42,7 @@ export type AppearsOnReleaseGroup = {
   "first-release-date": string | null;
   "primary-type": string;
   "secondary-types": string[];
+  typeKnown?: boolean;
   rating: { count: number; value: number } | null;
   listenerCount?: number | null;
   coverUrl?: string | null;
@@ -56,6 +58,7 @@ export function toAppearsOnReleaseGroup(album: NormalizedAppearsOnAlbum): Appear
     "first-release-date": album.firstReleaseDate || null,
     "primary-type": album.type || "Album",
     "secondary-types": Array.isArray(album.secondaryTypes) ? album.secondaryTypes : [],
+    ...(!album.typeKnown && { typeKnown: false }),
     rating: album.rating || null,
     listenerCount: album.listeners > 0 ? album.listeners : null,
     coverUrl: buildImageProxyUrl(album.cover),
@@ -84,7 +87,7 @@ export const listedReleaseGroup = ({
 export function toLegacyRelations(metadataArtist: NormalizedArtist | null) {
   return Array.isArray(metadataArtist?.links)
     ? metadataArtist.links
-        .filter((link): link is NonNullable<typeof link> => Boolean(link?.target))
+        .filter((link): link is NonNullable<typeof link> => Boolean(link.target))
         .map((link) => ({
           type: link.type || "external",
           url: { resource: link.target },
@@ -126,15 +129,47 @@ export function toDirectSimilarArtists(metadataArtist: NormalizedArtist | null, 
     }));
 }
 
+function resolveTopTrackCovers(
+  tracks: NormalizedArtist["topTracks"],
+  albumsById: ReadonlyMap<string, NormalizedArtist["albums"][number]>,
+  artistName: string,
+  resolvedCovers?: ReadonlyMap<string, string | null>,
+) {
+  const covers = new Map<string, string | null>(resolvedCovers);
+  const unresolved: { id: string; title: string; coverUrl: string | null }[] = [];
+  for (const track of tracks) {
+    const albumId = track.albumId;
+    if (!albumId || covers.has(albumId)) continue;
+    const album = albumsById.get(albumId);
+    const direct = buildImageProxyUrl(album?.cover);
+    if (direct) {
+      covers.set(albumId, direct);
+      continue;
+    }
+    covers.set(albumId, null);
+    unresolved.push({ id: albumId, title: album?.title || "", coverUrl: null });
+  }
+  for (const { id, coverUrl } of withCoverUrls(unresolved, ({ title }) => ({
+    artistName,
+    albumTitle: title,
+  }))) {
+    covers.set(id, coverUrl);
+  }
+  return covers;
+}
+
 export function toArtistTopTracks(
   metadataArtist: NormalizedArtist | null,
   fallbackArtistName = "",
   limit = 20,
+  resolvedCovers?: ReadonlyMap<string, string | null>,
 ) {
   if (!metadataArtist?.topTracks.length) return [];
   const artistName = metadataArtist.name || fallbackArtistName;
   const albumsById = new Map(metadataArtist.albums.map((album) => [album.id, album]));
-  return metadataArtist.topTracks.slice(0, limit).flatMap((track) => {
+  const sliced = metadataArtist.topTracks.slice(0, limit);
+  const coversByAlbumId = resolveTopTrackCovers(sliced, albumsById, artistName, resolvedCovers);
+  return sliced.flatMap((track) => {
     const title = track.title.trim();
     if (!title) return [];
     const album = track.albumId ? albumsById.get(track.albumId) : undefined;
@@ -146,13 +181,41 @@ export function toArtistTopTracks(
         album: album?.title || null,
         albumMbid: track.albumId || null,
         trackMbid: track.recordingId || null,
-        artworkUrl:
-          buildImageProxyUrl(album?.cover) ||
-          (track.albumId ? releaseGroupCoverImageUrl(track.albumId) : null),
-        preview_url: artistName ? deezerPreviewSearchPath(artistName, title) : null,
+        artworkUrl: track.albumId ? (coversByAlbumId.get(track.albumId) ?? null) : null,
+        preview_url: artistName
+          ? deezerPreviewSearchPath(artistName, title, track.durationMs)
+          : null,
       },
     ];
   });
+}
+
+function extractArtistFields(name: string, metadataArtist: NormalizedArtist | null) {
+  if (!metadataArtist) {
+    return {
+      name,
+      sortName: name,
+      disambiguation: "",
+      type: null as NormalizedArtist["type"] | null,
+      genres: [] as NormalizedArtist["genres"],
+      links: [] as NormalizedArtist["links"],
+      rating: null as NormalizedArtist["rating"] | null,
+      listeners: null as NormalizedArtist["listeners"] | null,
+      overview: "",
+    };
+  }
+  const resolvedName = metadataArtist.name || name;
+  return {
+    name: resolvedName,
+    sortName: metadataArtist.sortName || resolvedName,
+    disambiguation: metadataArtist.disambiguation || "",
+    type: metadataArtist.type || null,
+    genres: Array.isArray(metadataArtist.genres) ? metadataArtist.genres : [],
+    links: Array.isArray(metadataArtist.links) ? metadataArtist.links : [],
+    rating: metadataArtist.rating || null,
+    listeners: metadataArtist.listeners || null,
+    overview: metadataArtist.overview || "",
+  };
 }
 
 export function buildArtistBase(
@@ -160,20 +223,23 @@ export function buildArtistBase(
   resolvedMbid: string,
   metadataArtist: NormalizedArtist | null = null,
 ) {
+  const fields = extractArtistFields(name, metadataArtist);
+  const artistRelations = metadataArtist?.artistRelations ?? [];
   return {
     id: resolvedMbid,
-    name: metadataArtist?.name || name,
-    "sort-name": metadataArtist?.sortName || metadataArtist?.name || name,
-    disambiguation: metadataArtist?.disambiguation || "",
+    name: fields.name,
+    "sort-name": fields.sortName,
+    disambiguation: fields.disambiguation,
     "type-id": null,
-    type: metadataArtist?.type || null,
+    type: fields.type,
     country: null,
     "life-span": { begin: null, end: null, ended: false },
-    genres: Array.isArray(metadataArtist?.genres) ? metadataArtist.genres : [],
-    links: Array.isArray(metadataArtist?.links) ? metadataArtist.links : [],
+    genres: fields.genres,
+    links: fields.links,
     relations: toLegacyRelations(metadataArtist),
-    rating: metadataArtist?.rating || null,
-    listeners: metadataArtist?.listeners || null,
-    ...(metadataArtist?.overview && { bio: metadataArtist.overview }),
+    ...(artistRelations.length > 0 && { artistRelations }),
+    rating: fields.rating,
+    listeners: fields.listeners,
+    ...(fields.overview && { bio: fields.overview }),
   };
 }

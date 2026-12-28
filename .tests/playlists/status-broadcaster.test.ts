@@ -256,9 +256,8 @@ test("saved cover changes reach connected clients through playlist status", (t) 
   const cover = {
     mode: "artist",
     artistKey: "artist",
-    template: "a1",
+    color: 1,
     sourceUrl: null,
-    fallbackSignature: null,
   } as const;
   setPlaylistArtworkState(flow.id, cover);
   vi.advanceTimersByTime(4000);
@@ -266,10 +265,32 @@ test("saved cover changes reach connected clients through playlist status", (t) 
     .at(-1)
     ?.status.flows.find((entry) => entry.id === flow.id)?.artworkRevision;
   assert.equal(firstRevision, getPlaylistArtworkState(flow.id)?.revision);
-  setPlaylistArtworkState(flow.id, { ...cover, template: "a2" });
+  setPlaylistArtworkState(flow.id, { ...cover, color: 2 });
   vi.advanceTimersByTime(4000);
   const nextRevision = client.messages
     .at(-1)
     ?.status.flows.find((entry) => entry.id === flow.id)?.artworkRevision;
   assert.ok(firstRevision && nextRevision && nextRevision > firstRevision);
+});
+
+test("quality-upgrade queued and failed between ticks still broadcasts while another download stays active", async (t) => {
+  const { finalizeQualityUpgradeFailure } =
+    await import("../../backend/services/qualityUpgradeOutcome.ts");
+  const activeId = downloadTracker.addJob({ artistName: "A", trackName: "Active" }, "library");
+  const sourceId = downloadTracker.addJob({ artistName: "B", trackName: "Source" }, "library");
+  assert.ok(activeId && sourceId);
+  downloadTracker.setDownloading(activeId);
+  downloadTracker.setDone(sourceId, "/tmp/source.mp3");
+
+  const socket = new SocketTransport();
+  const client = socket.connect("first", { id: 1, role: "admin" });
+  start(t, socket);
+  const beforeCount = client.messages.length;
+
+  const upgradeId = downloadTracker.addUpgradeJob(downloadTracker.getJob(sourceId));
+  assert.ok(upgradeId != null);
+  await finalizeQualityUpgradeFailure(downloadTracker.getJob(upgradeId)!, "No upgrade found");
+
+  vi.advanceTimersByTime(4000);
+  assert.equal(client.messages.length, beforeCount + 1);
 });

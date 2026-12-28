@@ -1,49 +1,26 @@
 import type Database from "better-sqlite3";
-import { searchDocument, searchKey } from "../services/searchText.ts";
+import { searchDocument, searchKey } from "../../lib/searchText.ts";
 import { genreNameSql } from "./library-genre-index.ts";
+import { effectivePlayableGenresCteSql } from "../services/libraryQuery/effectiveGenres.ts";
 
-const SEARCH_INDEX_VERSION = "3";
+const SEARCH_INDEX_VERSION = "5";
 const GENRE_STATS_SETTING_PREFIX = "libraryGenreStats:";
 
-const genreMediaExists = (kind: string, sourceFilter: string | null, availableOnly: boolean) => {
+const genreMediaFilter = (sourceFilter: string | null, availableOnly: boolean) => {
   const filters: string[] = [];
   const parameters: string[] = [];
-  if (sourceFilter) {
-    filters.push("page_media.source = ?");
+  if (sourceFilter === "local") {
+    filters.push("source IN ('aurral', 'readonly')");
+  } else if (sourceFilter?.startsWith("friend:")) {
+    filters.push("source = 'friend' AND friend_library_id = ?");
+    parameters.push(sourceFilter.slice("friend:".length));
+  } else if (sourceFilter) {
+    filters.push("source = ?");
     parameters.push(sourceFilter);
   }
-  if (availableOnly) filters.push("page_media.available = 1");
-  const filterSql = filters.length ? filters.join(" AND ") : "1 = 1";
-  if (kind === "artists") {
-    return {
-      sql: `EXISTS (
-        SELECT 1 FROM library_albums AS page_album
-        JOIN library_album_tracks AS page_album_track ON page_album_track.album_id = page_album.id
-        JOIN library_media_files AS page_media
-          ON page_media.track_id = page_album_track.track_id
-          AND (page_media.album_id = page_album_track.album_id OR page_media.album_id IS NULL)
-        WHERE page_album.artist_id = artist.id AND ${filterSql}
-      )`,
-      parameters,
-    };
-  }
-  if (kind === "albums") {
-    return {
-      sql: `EXISTS (
-        SELECT 1 FROM library_album_tracks AS page_album_track
-        JOIN library_media_files AS page_media
-          ON page_media.track_id = page_album_track.track_id
-          AND (page_media.album_id = page_album_track.album_id OR page_media.album_id IS NULL)
-        WHERE page_album_track.album_id = album.id AND ${filterSql}
-      )`,
-      parameters,
-    };
-  }
+  if (availableOnly) filters.push("available = 1");
   return {
-    sql: `EXISTS (
-      SELECT 1 FROM library_media_files AS page_media
-      WHERE page_media.track_id = track.id AND ${filterSql}
-    )`,
+    sql: filters.length ? filters.join(" AND ") : "1 = 1",
     parameters,
   };
 };
@@ -55,44 +32,22 @@ export function computeLibraryGenreStats(
     availableOnly = false,
   }: { sourceFilter?: string | null; availableOnly?: boolean } = {},
 ) {
-  const entities = [
-    ["artists", "library_artists AS artist", "artist.id"],
-    [
-      "albums",
-      "library_albums AS album JOIN library_artists AS artist ON artist.id = album.artist_id",
-      "album.id",
-    ],
-    ["tracks", "library_tracks AS track", "track.id"],
-  ] as const;
-  const parameters: string[] = [];
-  const rows = entities.map(([kind, from, id]) => {
-    const media = genreMediaExists(kind, sourceFilter, availableOnly);
-    parameters.push(...media.parameters);
-    return `SELECT '${kind}' AS entity_kind, ${id} AS entity_id,
-      genres.genre_key
-      FROM ${from}
-      JOIN library_entity_genres AS genres
-        ON genres.entity_kind = '${kind}' AND genres.entity_id = ${id}
-      WHERE ${media.sql}`;
-  });
+  const media = genreMediaFilter(sourceFilter, availableOnly);
   return db
     .prepare<
       string[],
       { name: string; artists: number | null; albums: number | null; tracks: number | null }
     >(
-      `WITH genre_entities AS (
-       SELECT DISTINCT entity_kind, entity_id, genre_key
-       FROM (${rows.join(" UNION ALL ")})
-     )
-     SELECT ${genreNameSql("genre_entities.genre_key")} AS name,
-       SUM(entity_kind = 'artists') AS artists,
-       SUM(entity_kind = 'albums') AS albums,
-       SUM(entity_kind = 'tracks') AS tracks
-     FROM genre_entities
-     GROUP BY genre_key
-     ORDER BY name COLLATE NOCASE`,
+      `${effectivePlayableGenresCteSql(media.sql)}
+       SELECT ${genreNameSql("effective_genres.genre_key")} AS name,
+         COUNT(DISTINCT artist_id) AS artists,
+         COUNT(DISTINCT album_id) AS albums,
+         COUNT(DISTINCT track_id) AS tracks
+       FROM effective_genres
+       GROUP BY genre_key
+       ORDER BY name COLLATE NOCASE`,
     )
-    .all(...parameters)
+    .all(...media.parameters)
     .map((row) => ({
       name: row.name,
       artists: Number(row.artists || 0),
@@ -102,15 +57,70 @@ export function computeLibraryGenreStats(
 }
 
 export function rebuildStoredLibraryGenreStats(db: Database.Database) {
+  const upsert = db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)");
   for (const availableOnly of [false, true]) {
     const cacheKey = `all:${availableOnly ? "available" : "all"}`;
     const stats = computeLibraryGenreStats(db, { availableOnly });
-    db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(
-      `${GENRE_STATS_SETTING_PREFIX}${cacheKey}`,
-      JSON.stringify(stats),
+    upsert.run(`${GENRE_STATS_SETTING_PREFIX}${cacheKey}`, JSON.stringify(stats));
+  }
+  const hasFriendLibrariesTable = Boolean(
+    db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'connected_friend_libraries'",
+      )
+      .get(),
+  );
+  if (!hasFriendLibrariesTable) return;
+  const friendIds = db
+    .prepare<[], string>("SELECT id FROM connected_friend_libraries")
+    .pluck()
+    .all();
+  if (!friendIds.length) return;
+  upsert.run(
+    `${GENRE_STATS_SETTING_PREFIX}local:available`,
+    JSON.stringify(computeLibraryGenreStats(db, { sourceFilter: "local", availableOnly: true })),
+  );
+  for (const friendId of friendIds) {
+    const sourceFilter = `friend:${friendId}`;
+    upsert.run(
+      `${GENRE_STATS_SETTING_PREFIX}${sourceFilter}:available`,
+      JSON.stringify(computeLibraryGenreStats(db, { sourceFilter, availableOnly: true })),
     );
   }
 }
+
+export const dropLibrarySearchTriggers = (db: Database.Database) => {
+  db.exec(`
+    DROP TRIGGER IF EXISTS library_search_documents_ai;
+    DROP TRIGGER IF EXISTS library_search_documents_au;
+    DROP TRIGGER IF EXISTS library_search_documents_ad;
+  `);
+};
+
+export const createLibrarySearchTriggers = (db: Database.Database) => {
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS library_search_documents_ai
+    AFTER INSERT ON library_search_documents
+    BEGIN
+      INSERT INTO library_search_fts(rowid, search_text) VALUES (new.id, new.search_text);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS library_search_documents_au
+    AFTER UPDATE ON library_search_documents
+    BEGIN
+      INSERT INTO library_search_fts(library_search_fts, rowid, search_text)
+      VALUES ('delete', old.id, old.search_text);
+      INSERT INTO library_search_fts(rowid, search_text) VALUES (new.id, new.search_text);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS library_search_documents_ad
+    AFTER DELETE ON library_search_documents
+    BEGIN
+      INSERT INTO library_search_fts(library_search_fts, rowid, search_text)
+      VALUES ('delete', old.id, old.search_text);
+    END;
+  `);
+};
 
 const createSearchSchema = (db: Database.Database) => {
   const fts5Enabled = db
@@ -141,28 +151,8 @@ const createSearchSchema = (db: Database.Database) => {
       tokenize='trigram',
       detail='none'
     );
-
-    CREATE TRIGGER IF NOT EXISTS library_search_documents_ai
-    AFTER INSERT ON library_search_documents
-    BEGIN
-      INSERT INTO library_search_fts(rowid, search_text) VALUES (new.id, new.search_text);
-    END;
-
-    CREATE TRIGGER IF NOT EXISTS library_search_documents_au
-    AFTER UPDATE ON library_search_documents
-    BEGIN
-      INSERT INTO library_search_fts(library_search_fts, rowid, search_text)
-      VALUES ('delete', old.id, old.search_text);
-      INSERT INTO library_search_fts(rowid, search_text) VALUES (new.id, new.search_text);
-    END;
-
-    CREATE TRIGGER IF NOT EXISTS library_search_documents_ad
-    AFTER DELETE ON library_search_documents
-    BEGIN
-      INSERT INTO library_search_fts(library_search_fts, rowid, search_text)
-      VALUES ('delete', old.id, old.search_text);
-    END;
   `);
+  createLibrarySearchTriggers(db);
   return true;
 };
 
@@ -233,7 +223,7 @@ export function initializeLibrarySearchIndex(db: Database.Database) {
         'library_search_documents_ad'
       )
     `)
-        .get()!.count === 3;
+        .get()?.count === 3;
     const version = db
       .prepare<[string], { value: string }>("SELECT value FROM settings WHERE key = ?")
       .get("librarySearchIndexVersion")?.value;
@@ -262,6 +252,7 @@ export function initializeLibrarySearchIndex(db: Database.Database) {
         "librarySearchIndexVersion",
         SEARCH_INDEX_VERSION,
       );
+      db.prepare("DELETE FROM settings WHERE key = ?").run("librarySearchIndexDirty");
       rebuildStoredLibraryGenreStats(db);
       return true;
     })

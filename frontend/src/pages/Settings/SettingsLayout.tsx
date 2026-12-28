@@ -12,6 +12,7 @@ import { DotLoader } from "../../components/DotLoader";
 import TooltipButton from "../../components/TooltipButton";
 import { useModalDialog } from "../../hooks/useModalDialog.ts";
 import { SettingsLink, useSettingsRoute } from "../../navigation/settingsRoute";
+import { normalizeSettingsPath } from "./settingsSections";
 import "./settings.css";
 import { ModalBackdrop } from "../../components/ModalBackdrop";
 
@@ -147,10 +148,12 @@ export function SettingsPane({
 export function SettingsPage({
   title,
   back,
+  actions,
   children,
 }: {
   title: ReactNode;
   back?: string;
+  actions?: ReactNode;
   children: ReactNode;
 }) {
   const saving = useContext(SettingsSavingContext);
@@ -163,6 +166,7 @@ export function SettingsPage({
       onBack={route.back}
       closeLabel="Close settings"
       onClose={route.close}
+      actions={actions}
       status={
         saving ? (
           <>
@@ -180,11 +184,13 @@ export function SettingsGroup({
   title,
   note,
   actions,
+  bare = false,
   children,
 }: {
   title?: ReactNode;
   note?: ReactNode;
   actions?: ReactNode;
+  bare?: boolean;
   children: ReactNode;
 }) {
   const headingId = useId();
@@ -208,10 +214,14 @@ export function SettingsGroup({
           {actions ? <div className="settings-group__actions">{actions}</div> : null}
         </div>
       ) : null}
-      <div className="settings-card">
-        {note ? <p className="settings-group__note">{note}</p> : null}
-        {children}
-      </div>
+      {bare ? (
+        children
+      ) : (
+        <div className="settings-card">
+          {note ? <p className="settings-group__note">{note}</p> : null}
+          {children}
+        </div>
+      )}
     </section>
   );
 }
@@ -239,6 +249,18 @@ export function SettingsAdvancedGroup({ children }: { children: ReactNode }) {
 
 type Tone = "default" | "warning" | "error";
 
+function SettingsRowLabel({ label, htmlFor }: { label?: ReactNode; htmlFor?: string }) {
+  if (!label) return null;
+  if (htmlFor) {
+    return (
+      <label className="settings-row__label" htmlFor={htmlFor}>
+        {label}
+      </label>
+    );
+  }
+  return <span className="settings-row__label">{label}</span>;
+}
+
 export function SettingsRow({
   label,
   htmlFor,
@@ -258,15 +280,7 @@ export function SettingsRow({
     <div className={`settings-row${stack ? " settings-row--stack" : ""}`}>
       {label || help ? (
         <div className="settings-row__copy">
-          {label ? (
-            htmlFor ? (
-              <label className="settings-row__label" htmlFor={htmlFor}>
-                {label}
-              </label>
-            ) : (
-              <span className="settings-row__label">{label}</span>
-            )
-          ) : null}
+          <SettingsRowLabel label={label} htmlFor={htmlFor} />
           {help ? <p className={`settings-row__help settings-row__help--${tone}`}>{help}</p> : null}
         </div>
       ) : null}
@@ -342,5 +356,5 @@ export function SettingsActions({
 
 export function useSettingsItem() {
   const { path } = useSettingsRoute();
-  return path?.split("/")[1] || null;
+  return normalizeSettingsPath(path)?.split("/")[1] || null;
 }

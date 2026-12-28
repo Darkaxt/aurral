@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
 import { compress } from "hono/compress";
@@ -8,7 +7,11 @@ import { WebSocketServer } from "ws";
 import { isRootHtmlNavigation } from "../../../lib/connectTunnel.ts";
 import { getConnectConfig } from "./connectStore.ts";
 import { authenticateConnect } from "../../middleware/guards.ts";
-import { rateLimit } from "../../middleware/rateLimit.ts";
+import {
+  accountRequestLimit,
+  anonymousRequestLimit,
+  rateLimit,
+} from "../../middleware/rateLimit.ts";
 import { createRequestFailureLogger } from "../../middleware/requestFailureLogger.ts";
 import type { AppEnv } from "../../middleware/requestUser.ts";
 import { appOrigin, corsHeaders, securityHeaders } from "../../middleware/security.ts";
@@ -22,7 +25,7 @@ export const CONNECT_CLIENT_IP_HEADER = "x-aurral-connect-client-ip";
 
 const FIFTEEN_MINUTES = 15 * 60 * 1000;
 
-export function createConnectApp() {
+function createConnectApp() {
   const signInLimit = rateLimit({
     windowMs: FIFTEEN_MINUTES,
     limit: 10,
@@ -61,9 +64,11 @@ export function createConnectApp() {
     .use(corsHeaders)
     .use(createRequestFailureLogger())
     .use(securityHeaders)
-    .use(rateLimit({ windowMs: FIFTEEN_MINUTES, limit: 5000 }))
+    .use(anonymousRequestLimit)
     .use(authenticateConnect)
+    .use(accountRequestLimit)
     .use("/api/auth/login", signInLimit)
+    .use("/api/auth/reauth", signInLimit)
     .use("/api/auth/pair", signInLimit)
     .use("/api/auth/connect-exchange", signInLimit)
     .use("/api/users/me/password", signInLimit)
@@ -108,7 +113,11 @@ export async function startConnectListener(): Promise<ConnectListenerHandle> {
     });
   });
 
-  const { port } = server.address() as AddressInfo;
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    throw new Error("Connect listener did not bind to a TCP port");
+  }
+  const { port } = address;
   return {
     port,
     async close() {

@@ -55,6 +55,7 @@ const range = (value: string) => ({ headers: { Range: value } });
 
 test("a format named like an Object method gets a generic audio type", () => {
   assert.equal(audioContentType("FLAC"), "audio/flac");
+  assert.equal(audioContentType("aif"), "audio/x-aiff");
   assert.equal(audioContentType("constructor"), "audio/constructor");
   assert.equal(audioContentType("toString"), "audio/tostring");
 });
@@ -96,6 +97,20 @@ test("a malformed path is left for the caller to answer", async () => {
 test("a missing file or a directory is left for the caller to answer", async () => {
   assert.equal((await get("missing.flac")).response.status, 404);
   assert.equal((await get("")).response.status, 404);
+});
+
+test("a loudness request settles if the client disconnects during measurement", async () => {
+  const sent = Promise.withResolvers<boolean>();
+  const site = await createMockHttpServer((req, res) => {
+    sent.resolve(sendAudioFile(req, res, path.join(dir, "loud.wav")));
+    res.destroy();
+  });
+  try {
+    await assert.rejects(fetch(site.url, { method: "HEAD" }));
+    assert.equal(await sent.promise, true);
+  } finally {
+    await site.close();
+  }
 });
 
 test("a HEAD request reports the file's measured loudness, and a changed file is measured again", async () => {

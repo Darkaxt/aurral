@@ -19,10 +19,12 @@ import { discardReviewFile } from "./reviewFiles.ts";
 import { logger } from "../logger.ts";
 import { asAppError } from "../../../lib/errors.ts";
 import { recordTrackJobFailed } from "../aurralHistoryService.ts";
+import { registerLocalApprovalFollowUps } from "./downloadOwnerClient.ts";
 
 const approvalFollowUps = new Set<Promise<void>>();
 
 export const hasApprovalFollowUps = () => approvalFollowUps.size > 0;
+registerLocalApprovalFollowUps(hasApprovalFollowUps);
 
 const getBlockedJob = (jobId: string) => {
   const job = downloadTracker.getJob(jobId);
@@ -104,7 +106,11 @@ export async function approveBlockedJob(jobId: string) {
 
 export async function denyBlockedJob(
   jobId: string,
-  { reason = "Denied by user", fileGone = false }: { reason?: string; fileGone?: boolean } = {},
+  {
+    reason = "Denied by user",
+    fileGone = false,
+    timedOut = false,
+  }: { reason?: string; fileGone?: boolean; timedOut?: boolean } = {},
 ) {
   const job = getBlockedJob(jobId);
   if (!job) return { status: 404, error: "Blocked job not found" };
@@ -126,7 +132,9 @@ export async function denyBlockedJob(
             ? `${String(job.remoteUsername || "").trim()}\0${String(job.remoteFilename || "").trim()}`
             : String(job.releaseGuid || "").trim();
         if (job.downloadSource && deniedSourceKey) {
-          downloadTracker.recordDeniedSource(job.id, job.downloadSource, deniedSourceKey);
+          downloadTracker.recordDeniedSource(job.id, job.downloadSource, deniedSourceKey, {
+            explicit: !timedOut,
+          });
         }
       }
       downloadTracker.setPending(job.id, reason, { asRetryCycle: false });
@@ -148,11 +156,12 @@ export async function retryStaleReviews(now = Date.now()) {
   let retried = 0;
   for (const job of downloadTracker.getByStatus("blocked")) {
     const expired = job.completedAt != null && job.completedAt <= cutoff;
-    const options = !(await reviewFileExists(job))
-      ? { reason: "Review file is gone", fileGone: true }
-      : expired
-        ? { reason: "Review timed out" }
-        : null;
+    let options: { reason: string; fileGone?: boolean; timedOut?: boolean } | null = null;
+    if (!(await reviewFileExists(job))) {
+      options = { reason: "Review file is gone", fileGone: true };
+    } else if (expired) {
+      options = { reason: "Review timed out", timedOut: true };
+    }
     if (!options) continue;
     const outcome = await denyBlockedJob(job.id, options);
     if (outcome.status === 200) retried += 1;

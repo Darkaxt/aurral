@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { useSearchParams } from "react-router";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { parseResponse } from "hono/client";
-import { useCollectionTint } from "../components/CollectionHeader";
+import { useCollectionTint } from "../hooks/useCollectionTint.ts";
 import { DotLoader } from "../components/DotLoader";
 import { AlertCircle, Music } from "../components/icons";
 import { SkeletonLibraryGrid, SkeletonStatus } from "../components/Skeletons";
@@ -13,32 +13,25 @@ import { useWebSocketChannel } from "../hooks/useWebSocket";
 import { queryClient, queryKeys } from "../queryClient.ts";
 import { libraryMiscClient } from "../utils/api/clients/libraryMisc.ts";
 import { resolveAuthenticatedApiAssetUrl } from "../utils/api/core.ts";
-import { parseCalendarDate } from "../utils/dateTime.ts";
-import { AlbumCard } from "./DiscoverCards";
-import { useReleaseAlbumAction, type RecentRelease } from "./useReleaseAlbumAction.ts";
+import { useCatalogPlayback } from "../hooks/useCatalogPlayback";
+import "./ReleasesPage.css";
+import { ReleaseCard } from "./DiscoverCards";
+import { useReleaseAlbumAction } from "./useReleaseAlbumAction.ts";
 
 const PAGE_SIZE = 24;
 
 const TABS = [
-  { when: "released", label: "Released" },
+  { when: "released", label: "Out now" },
   { when: "upcoming", label: "Upcoming" },
 ] as const;
 
-const monthLabel = (releaseDate: string) => {
-  const date = parseCalendarDate(releaseDate);
-  if (!date) return "Date to be announced";
-  return date.toLocaleDateString(undefined, {
-    month: "long",
-    year: date.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
-  });
-};
-
 export default function ReleasesPage() {
-  useDocumentTitle("Releases");
+  useDocumentTitle("New releases");
   const { user } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const when = searchParams.get("when") === "upcoming" ? "upcoming" : "released";
   const releaseAction = useReleaseAlbumAction();
+  const playbackFor = useCatalogPlayback();
   const loadMoreRef = useRef<HTMLDivElement>(null);
   const query = useInfiniteQuery({
     queryKey: queryKeys.releaseFeed(user?.id, when),
@@ -55,7 +48,6 @@ export default function ReleasesPage() {
     staleTime: 5 * 60 * 1000,
   });
   const releases = query.data?.pages.flatMap((page) => page.releases) ?? [];
-  const groups = Map.groupBy(releases, (album) => monthLabel(album.releaseDate));
   const tint = useCollectionTint(resolveAuthenticatedApiAssetUrl(releases[0]?.coverUrl));
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = query;
 
@@ -77,22 +69,11 @@ export default function ReleasesPage() {
     return () => observer.disconnect();
   }, [hasNextPage, isFetchingNextPage, fetchNextPage]);
 
-  const renderAlbum = (album: RecentRelease) => (
-    <div key={album.id} className="artist-discover-shelf-card">
-      <AlbumCard
-        album={album}
-        canAddAlbum={releaseAction.canAddAlbum}
-        isPending={releaseAction.isPending(album)}
-        onAlbumAction={releaseAction.onAlbumAction}
-      />
-    </div>
-  );
-
   const renderBody = () => {
     if (query.isPending) {
       return (
         <SkeletonStatus label="Loading releases">
-          <SkeletonLibraryGrid count={12} className="discover-playlist-grid" />
+          <SkeletonLibraryGrid count={12} className="native-library-grid" />
         </SkeletonStatus>
       );
     }
@@ -120,12 +101,16 @@ export default function ReleasesPage() {
     }
     return (
       <section className="feed-page__content">
-        {[...groups].map(([label, albums]) => (
-          <section key={label} className="feed-page__group">
-            <h2 className="artist-section-title--discover">{label}</h2>
-            <div className="discover-playlist-grid">{albums.map(renderAlbum)}</div>
-          </section>
-        ))}
+        <div className="catalog-grid">
+          {releases.map((album) => (
+            <ReleaseCard
+              key={album.id}
+              album={album}
+              action={releaseAction}
+              playbackFor={playbackFor}
+            />
+          ))}
+        </div>
         {hasNextPage ? (
           <div ref={loadMoreRef} className="feed-page__load-more" aria-live="polite">
             {isFetchingNextPage ? <DotLoader size="sm" label={null} /> : "Loading more releases…"}
@@ -137,16 +122,14 @@ export default function ReleasesPage() {
 
   return (
     <div className="feed-page" style={tint ? { "--collection-tint": tint } : undefined}>
-      <header className="feed-page__header">
-        <div className="feed-page__title-row">
-          <h1 className="page-title">Releases</h1>
-        </div>
-        <div className="artist-tabs" role="group" aria-label="Release filters">
+      <header className="feed-page__title-row releases-header">
+        <h1 className="page-title">New releases</h1>
+        <div className="releases-filter" role="group" aria-label="Release filters">
           {TABS.map((tab) => (
             <button
               key={tab.when}
+              className="btn btn-ghost"
               type="button"
-              className={`artist-tab${tab.when === when ? " is-active" : ""}`}
               aria-pressed={tab.when === when}
               onClick={() =>
                 setSearchParams(tab.when === "upcoming" ? { when: "upcoming" } : {}, {

@@ -1,3 +1,4 @@
+import "../helpers/unpacedMetadata.ts";
 import * as v from "valibot";
 import { requireFixture } from "../playlists/fixtures.ts";
 import { signedInAs } from "../helpers/honoApp.ts";
@@ -12,13 +13,6 @@ import {
   setupIsolatedBackend,
 } from "../helpers/backendTestHarness.ts";
 
-vi.mock(import("../../backend/services/apiClients/rateLimiter.ts"), async (importOriginal) => {
-  const { default: createRateLimiter } = await importOriginal();
-  return {
-    default: (_minTime: number, options: Parameters<typeof createRateLimiter>[1]) =>
-      createRateLimiter(0, options),
-  };
-});
 vi.mock(import("../../backend/services/metadataProviderBudget.ts"), async (importOriginal) => ({
   ...(await importOriginal()),
   reserveMetadataProviderRequest: () => 0,
@@ -107,7 +101,7 @@ type ReleaseFixture = {
   title: string;
   type: string;
   date: string;
-  secondary?: string[];
+  secondary?: string[] | null;
   statuses?: string[];
   artistMbid?: string;
   deluxe?: boolean;
@@ -146,7 +140,7 @@ function artistPayload(mbid: string = artistMbid) {
       id: release.id,
       title: release.title,
       type: release.type,
-      secondaryTypes: release.secondary || [],
+      secondaryTypes: release.secondary === undefined ? [] : release.secondary,
       releaseStatuses: release.statuses || ["Official"],
       firstReleaseDate: release.date,
     })),
@@ -462,17 +456,30 @@ test.each(["aurral", "readonly"])(
     libraryStore.storeLibraryAlbumTrackList(album.id, {
       release: {
         id: release.id,
-        tracks: release.tracks.map((track) => ({
-          id: track.id,
-          oldRecordingIds: [],
-          trackNumber: track.trackPosition,
-          mediumNumber: track.mediumNumber,
-          durationMs: track.durationMs,
-          artistId: artistMbid,
-          recordingId: track.recordingId,
-          title: track.title,
-          trackPosition: track.trackPosition,
-        })),
+        tracks: [
+          ...release.tracks.map((track) => ({
+            id: track.id,
+            oldRecordingIds: [],
+            trackNumber: track.trackPosition,
+            mediumNumber: track.mediumNumber,
+            durationMs: track.durationMs,
+            artistId: artistMbid,
+            recordingId: track.recordingId,
+            title: track.title,
+            trackPosition: track.trackPosition,
+          })),
+          {
+            id: "deluxe-only-track",
+            oldRecordingIds: [],
+            trackNumber: release.tracks.length + 1,
+            mediumNumber: 1,
+            durationMs: 180000,
+            artistId: artistMbid,
+            recordingId: "dddddddd-dddd-4ddd-8ddd-999999999999",
+            title: "Deluxe Bonus",
+            trackPosition: release.tracks.length + 1,
+          },
+        ],
       },
     });
 
@@ -494,6 +501,12 @@ test.each(["aurral", "readonly"])(
 
 test("custom rules choose release types and how much of the back catalogue to take", async () => {
   await addArtist();
+  metadataState.extraReleases = [
+    { ...releases.firstAlbum, id: "a2222222-2222-4222-8222-222222222209", statuses: [] },
+    { ...releases.secondAlbum, id: "a2222222-2222-4222-8222-222222222210", secondary: null },
+    { ...releases.secondAlbum, id: "a2222222-2222-4222-8222-222222222211", type: "" },
+  ];
+  clearMetadataProviderCaches();
 
   const cases = [
     [
@@ -691,7 +704,7 @@ test("an album override survives artist monitoring changes and unmonitoring keep
           .prepare<
             unknown[],
             { metadata_json: import("../../backend/db/rows.ts").LibraryAlbumsRow["metadata_json"] }
-          >("SELECT metadata_json FROM library_albums WHERE id = ?")!
+          >("SELECT metadata_json FROM library_albums WHERE id = ?")
           .get(album.id)!.metadata_json,
       ),
     ).monitored,
@@ -784,6 +797,8 @@ test("daily reconciliation queues new releases once, saves upcoming ones for rel
                 id: release.id,
                 title: release.title,
                 type: release.type,
+                secondaryTypes: [],
+                releaseStatuses: ["Official"],
                 releaseDate: release.date,
                 artistIds: [release.artistMbid],
               }),
@@ -860,8 +875,14 @@ test("daily reconciliation wakes every monitored artist on a collaboration relea
 
   const providerGet = http.get.bind(http);
   let freshReleases = [
-    { ...excludedSingle, artistIds: [artistMbid] },
-    { ...excludedAlbum, artistIds: [artistMbid] },
+    { ...excludedSingle, artistIds: [artistMbid], releaseStatuses: ["Official"] },
+    { ...excludedAlbum, artistIds: [artistMbid], releaseStatuses: ["Official"] },
+    {
+      ...excludedAlbum,
+      id: "a6666666-6666-4666-8666-666666666604",
+      artistIds: [artistMbid],
+      releaseStatuses: ["Promotion"],
+    },
   ];
   vi.spyOn(http, "get").mockImplementation(async (url, options) =>
     url.endsWith("/v1/fresh-releases")
@@ -874,6 +895,8 @@ test("daily reconciliation wakes every monitored artist on a collaboration relea
               id: release.id,
               title: release.title,
               type: release.type,
+              secondaryTypes: [],
+              releaseStatuses: release.releaseStatuses,
               releaseDate: release.date,
               artistIds: release.artistIds,
             })),
@@ -889,7 +912,9 @@ test("daily reconciliation wakes every monitored artist on a collaboration relea
 
   metadataState.extraReleases = [collabRelease];
   metadataState.otherReleases = [{ ...collabRelease, artistMbid: otherArtistMbid }];
-  freshReleases = [{ ...collabRelease, artistIds: [artistMbid, otherArtistMbid] }];
+  freshReleases = [
+    { ...collabRelease, artistIds: [artistMbid, otherArtistMbid], releaseStatuses: ["Official"] },
+  ];
   vi.setSystemTime(Date.now() + 7 * 60 * 60 * 1000);
   metadataState.artistRequests = [];
   await processSystemTask({ kind: "aurral-monitoring-reconcile" });

@@ -1,22 +1,32 @@
 import assert from "node:assert/strict";
 import zlib from "node:zlib";
 import { test } from "vite-plus/test";
-import { readSpotifyExport } from "../../frontend/src/utils/spotifyExportFiles.ts";
+import { readImportedHistory } from "../../frontend/src/utils/spotifyExportFiles.ts";
 
 const NOW = Date.UTC(2026, 9, 1);
 const YEAR = 365 * 24 * 60 * 60 * 1000;
 
-function zipFile(name: string, entries: { name: string; data: unknown; deflate: boolean }[]) {
+type ZipEntry = {
+  name: string;
+  data?: unknown;
+  deflate?: boolean;
+  method?: number;
+  body?: Buffer;
+};
+
+function zipFile(name: string, entries: ZipEntry[]) {
   const locals: Buffer[] = [];
   const centrals: Buffer[] = [];
   let offset = 0;
   for (const entry of entries) {
-    const raw = Buffer.from(JSON.stringify(entry.data));
-    const body = entry.deflate ? zlib.deflateRawSync(raw) : raw;
+    const raw = entry.body ?? Buffer.from(JSON.stringify(entry.data ?? {}));
+    const deflate = entry.deflate ?? false;
+    const method = entry.method ?? (deflate ? 8 : 0);
+    const body = entry.body ?? (deflate ? zlib.deflateRawSync(raw) : raw);
     const fileName = Buffer.from(entry.name);
     const header = (size: number) => {
       const buffer = Buffer.alloc(size);
-      buffer.writeUInt16LE(entry.deflate ? 8 : 0, size === 30 ? 8 : 10);
+      buffer.writeUInt16LE(method, size === 30 ? 8 : 10);
       buffer.writeUInt32LE(zlib.crc32(raw), size === 30 ? 14 : 16);
       buffer.writeUInt32LE(body.length, size === 30 ? 18 : 20);
       buffer.writeUInt32LE(raw.length, size === 30 ? 22 : 24);
@@ -79,7 +89,7 @@ test("a Spotify zip keeps real plays, liked tracks and follows, and drops skips 
     },
   ]);
 
-  assert.deepEqual(await readSpotifyExport([zip], NOW), [
+  assert.deepEqual(await readImportedHistory([zip], NOW), [
     {
       name: "Alvvays",
       plays: 3,
@@ -110,6 +120,186 @@ test("a Spotify zip keeps real plays, liked tracks and follows, and drops skips 
   ]);
 });
 
+test("Takeout JSON imports only explicit YouTube Music Topic plays through the shared tally", async () => {
+  const event = (
+    name: string,
+    time: number,
+    titleUrl = "https://music.youtube.com/watch?v=synthetic",
+  ) => ({
+    header: "YouTube Music",
+    title: "Watched Synthetic Song",
+    titleUrl,
+    time: new Date(time).toISOString(),
+    products: ["YouTube"],
+    subtitles: [{ name, url: "https://www.youtube.com/channel/synthetic" }],
+  });
+  const data = [
+    event("Alvvays - Topic", NOW - 2 * YEAR, "https://www.youtube.com/watch?v=synthetic"),
+    event("alvvays - Topic", NOW),
+    {
+      ...event("alvvays - Topic", NOW, "https://youtube.com/watch?v=synthetic"),
+      time: "2026-10-01T02:00:00+02:00",
+    },
+    ...["2026-02-30T12:00:00Z", "2025-02-29T12:00:00Z", "2026-04-31T12:00:00Z"].map((time) => ({
+      ...event("Calendar Rollover - Topic", NOW),
+      time,
+    })),
+    { ...event("Ordinary Video - Topic", NOW), header: "YouTube" },
+    { ...event("Missing Header - Topic", NOW), header: undefined },
+    event("Unverified Channel", NOW),
+    { ...event("Bad Date - Topic", NOW), time: "invalid" },
+    { ...event("Missing Timestamp - Topic", NOW), time: "2026" },
+    { ...event("Local Time - Topic", NOW), time: "2026-10-01T00:00:00" },
+    event("Lookalike - Topic", NOW, "https://music.youtube.com.example.org/watch?v=synthetic"),
+    event("Watch Lookalike - Topic", NOW, "https://www.youtube.com.example.org/watch?v=synthetic"),
+    event("Search - Topic", NOW, "https://music.youtube.com/results?search_query=synthetic"),
+    event("Watch Search - Topic", NOW, "https://www.youtube.com/results?search_query=synthetic"),
+    event("Insecure - Topic", NOW, "http://www.youtube.com/watch?v=synthetic"),
+    {
+      ...event("Ambiguous - Topic", NOW),
+      subtitles: [{ name: "One - Topic" }, { name: "Two - Topic" }],
+    },
+    null,
+  ];
+  const zip = zipFile("takeout.zip", [
+    {
+      name: "Takeout/YouTube and YouTube Music/history/watch-history.json",
+      data,
+      deflate: true,
+    },
+  ]);
+  const expected = [
+    {
+      name: "Alvvays",
+      plays: 3,
+      score: 2.5,
+      likedTracks: 0,
+      followed: false,
+      firstPlayedAt: NOW - 2 * YEAR,
+      lastPlayedAt: NOW,
+    },
+  ];
+  assert.deepEqual(await readImportedHistory([zip], NOW), expected);
+  assert.deepEqual(await readImportedHistory([zip, zip], NOW), expected);
+  const spotify = new File(
+    [JSON.stringify([stream("Alvvays", NOW)])],
+    "Streaming_History_Audio_2026_0.json",
+  );
+  assert.deepEqual(await readImportedHistory([zip, spotify], NOW), [
+    { ...expected[0], plays: 4, score: 3.5 },
+  ]);
+  assert.deepEqual(
+    await readImportedHistory([new File(["<html>history</html>"], "watch-history.html")], NOW),
+    [],
+  );
+  assert.deepEqual(await readImportedHistory([new File(["{}"], "watch-history.json")], NOW), []);
+  await assert.rejects(
+    readImportedHistory([new File(['{"private-title": broken'], "watch-history.json")], NOW),
+    { message: "Couldn't read that export. Takeout exports need to be JSON." },
+  );
+  await assert.rejects(readImportedHistory([new File(["not a zip"], "takeout.zip")], NOW));
+  const stored = zipFile("stored-takeout.zip", [
+    { name: "watch-history.json", data, deflate: false },
+  ]);
+  assert.deepEqual(await readImportedHistory([stored], NOW), expected);
+  const localized = zipFile("localized-takeout.zip", [
+    {
+      name: "Takeout/YouTube y YouTube Music/historial de videos/historial de reproducciones.json",
+      data,
+      deflate: true,
+    },
+  ]);
+  assert.deepEqual(await readImportedHistory([localized], NOW), expected);
+  assert.deepEqual(
+    await readImportedHistory(
+      [new File([JSON.stringify(data)], "historial de reproducciones.json")],
+      NOW,
+    ),
+    expected,
+  );
+  const kidsFirst = zipFile("kids-first-takeout.zip", [
+    {
+      name: "Takeout/YouTube y YouTube\u00A0Music/kids/Perfil/historial de reproducciones.json",
+      data: data.map((row) => ({ ...row, header: "YouTube Kids" })),
+      deflate: true,
+    },
+    {
+      name: "Takeout/YouTube y YouTube\u00A0Music/historial de videos/historial de reproducciones.json",
+      data,
+      deflate: true,
+    },
+  ]);
+  assert.deepEqual(await readImportedHistory([kidsFirst], NOW), expected);
+  const bothNames = zipFile("both-history-names.zip", [
+    {
+      name: "Takeout/YouTube y YouTube\u00A0Music/historial de videos/historial de reproducciones.json",
+      data,
+      deflate: true,
+    },
+    {
+      name: "Takeout/YouTube and YouTube Music/history/watch-history.json",
+      data,
+      deflate: true,
+    },
+  ]);
+  assert.deepEqual(await readImportedHistory([bothNames], NOW), expected);
+  const unsupported = zipFile("unsupported-json.zip", [
+    {
+      name: "Takeout/Other/settings.json",
+      data: {},
+      method: 12,
+      body: Buffer.from([1, 2, 3]),
+    },
+    {
+      name: "Takeout/YouTube y YouTube Music/historial de videos/historial de reproducciones.json",
+      data,
+      deflate: true,
+    },
+  ]);
+  assert.deepEqual(await readImportedHistory([unsupported], NOW), expected);
+  await assert.rejects(
+    readImportedHistory(
+      [
+        zipFile("unsupported-history.zip", [
+          {
+            name: "watch-history.json",
+            data: {},
+            method: 12,
+            body: Buffer.from([1, 2, 3]),
+          },
+        ]),
+      ],
+      NOW,
+    ),
+    /Can't read watch-history\.json from this zip\./,
+  );
+  assert.deepEqual(
+    await readImportedHistory(
+      [
+        zipFile("corrupt-json.zip", [
+          { name: "Takeout/Other/big.json", method: 8, body: Buffer.from([0, 1, 2, 3]) },
+        ]),
+      ],
+      NOW,
+    ),
+    [],
+  );
+  for (const time of ["2024-02-29T23:00:00-02:00", "2024-03-01T00:30:00+02:00"]) {
+    const leapDay = new File(
+      [JSON.stringify([{ ...event("Leap Day - Topic", NOW), time }])],
+      "watch-history.json",
+    );
+    const [artist] = await readImportedHistory([leapDay], NOW);
+    assert.equal(artist?.plays, 1);
+    assert.equal(artist?.firstPlayedAt, Date.parse(time));
+    assert.equal(artist?.lastPlayedAt, Date.parse(time));
+  }
+  assert.deepEqual(
+    await readImportedHistory([new File([JSON.stringify(data)], "watch-history.json")], NOW),
+    expected,
+  );
+});
+
 test("account history files rank what someone plays now above what they played years ago", async () => {
   const play = (artistName: string, playedAt: number) => ({
     endTime: new Date(playedAt).toISOString().slice(0, 16).replace("T", " "),
@@ -127,7 +317,7 @@ test("account history files rank what someone plays now above what they played y
     "StreamingHistory_music_0.json",
   );
 
-  const artists = await readSpotifyExport([history, new File(["{}"], "notes.json")], NOW);
+  const artists = await readImportedHistory([history, new File(["{}"], "notes.json")], NOW);
   assert.deepEqual(
     artists.map(({ name, plays }) => [name, plays]),
     [

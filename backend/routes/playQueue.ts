@@ -1,11 +1,11 @@
-import { extname } from "node:path";
 import { Hono } from "hono";
 import * as v from "valibot";
 import { noCache } from "../middleware/cacheHeaders.ts";
 import { requireAuth, requireUserAccount } from "../middleware/guards.ts";
 import type { AppEnv } from "../middleware/requestUser.ts";
 import { validate } from "../middleware/validate.ts";
-import type { DownloadJob } from "../services/downloadJobs/downloadTracker.ts";
+import { jobQueueTrack, resolveQueueTracks } from "../services/queueResolution.ts";
+import { libraryTagsByPath } from "../services/libraryTrackLookup.ts";
 import { clearPlayerQueue, getPlayerQueue, savePlayerQueue } from "../services/playQueueService.ts";
 import { entryForStreamPath } from "../services/queueEntry.ts";
 import { toQueueTracks } from "../services/queueTracks.ts";
@@ -21,26 +21,15 @@ const playQueueInput = v.object({
   device,
 });
 
-const jobQueueTrack = (job: DownloadJob) => ({
-  id: String(job.id),
-  title: job.trackName || "Unknown Track",
-  artist: job.artistName || "Unknown Artist",
-  album: job.albumName || "Unknown Album",
-  streamPath: `/playlists/stream/${encodeURIComponent(job.id)}`,
-  streamFormat:
-    extname(job.finalPath || "")
-      .slice(1)
-      .toLowerCase() || null,
-  quality: null,
-  durationMs: job.durationMs ?? null,
-  artistMbid: job.artistMbid ?? null,
-  albumMbid: job.albumMbid ?? null,
-  trackMbid: job.trackMbid ?? null,
-  libraryTrackId: null,
-  libraryAlbumId: null,
-  libraryArtistId: null,
-  artworkUrl: null,
-  artworkSource: null,
+const positiveId = v.pipe(v.number(), v.safeInteger(), v.minValue(1));
+const queueReference = v.object({
+  songId: v.optional(v.pipe(v.string(), v.startsWith("song:recording:"), v.maxLength(500))),
+  trackId: v.optional(positiveId),
+  albumId: v.optional(positiveId),
+  jobId: v.optional(v.pipe(v.string(), v.minLength(1), v.maxLength(500))),
+});
+const resolveQueueInput = v.object({
+  refs: v.pipe(v.array(v.nullable(queueReference)), v.maxLength(MAX_ENTRIES)),
 });
 
 export default new Hono<AppEnv>()
@@ -55,9 +44,13 @@ export default new Hono<AppEnv>()
         track,
       ]),
     );
+    const jobTags = libraryTagsByPath(saved.entries.map((entry) => entry?.job?.finalPath));
     const tracks = saved.entries.flatMap((entry, index) => {
       const track = entry?.job
-        ? jobQueueTrack(entry.job)
+        ? jobQueueTrack(
+            entry.job,
+            entry.job.finalPath ? jobTags.get(entry.job.finalPath) : undefined,
+          )
         : entry?.trackId != null && library.get(entry.trackId);
       return track ? [{ track, index }] : [];
     });
@@ -75,6 +68,10 @@ export default new Hono<AppEnv>()
       },
       200,
     );
+  })
+  .post("/resolve", validate("json", resolveQueueInput), (c) => {
+    const { refs } = c.req.valid("json");
+    return c.json({ tracks: resolveQueueTracks(c.var.user, refs) }, 200);
   })
   .put("/", validate("json", playQueueInput), (c) => {
     const { streamPaths, ...queue } = c.req.valid("json");

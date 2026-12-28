@@ -15,13 +15,20 @@ import {
   getAccessibleFlow,
   queueFlowSideEffect,
   enqueueResearchTrack,
+  requireFlowAccess,
   requirePlaylistAccess,
+  requireDownload,
 } from "./utils.ts";
+import { hasPermission } from "../../../../lib/permissions.ts";
 import {
   markPlaylistDownloadWorkCancelled,
   restoreMarkedPlaylistDownloadWork,
 } from "../../../services/downloadJobs/downloadCancellationService.ts";
-import { buildFlowFromTemplate, listFlowTemplates } from "../../../services/flows/flowTemplates.ts";
+import {
+  buildFlowFromTemplate,
+  flowTemplateCover,
+  listFlowTemplates,
+} from "../../../services/flows/flowTemplates.ts";
 import { getDiscoverPlaylistPreset } from "../../../config/discoverPlaylistPresets.ts";
 import { browseCoverFile } from "../../../services/discovery/browseCovers.ts";
 import { sendImageFile } from "../../shared/sendImageFile.ts";
@@ -74,7 +81,7 @@ export default new Hono<AppEnv>()
   .basePath("/playlists")
   .post(
     "/start/:flowId",
-    requirePlaylistAccess,
+    requireFlowAccess,
     validate("json", v.object({ limit: v.nullish(count) })),
     async (c) => {
       try {
@@ -111,7 +118,7 @@ export default new Hono<AppEnv>()
       }
     },
   )
-  .get("/flow-templates", requirePlaylistAccess, async (c) => {
+  .get("/flow-templates", requireFlowAccess, async (c) => {
     try {
       return c.json({ templates: listFlowTemplates(c.var.user) }, 200);
     } catch (error) {
@@ -123,17 +130,13 @@ export default new Hono<AppEnv>()
   })
   .get(
     "/flow-templates/:templateId/cover",
-    requirePlaylistAccess,
+    requireFlowAccess,
     validate("query", v.object({ w: v.optional(v.string()) })),
     async (c) => {
       const template = getDiscoverPlaylistPreset(c.req.param("templateId"));
       if (!template) return c.json({ error: "Flow template not found" }, 404);
       try {
-        const file = await browseCoverFile({
-          title: template.name,
-          template: template.cover,
-          artist: null,
-        });
+        const file = await browseCoverFile(flowTemplateCover(template));
         c.header("Cache-Control", "private, max-age=31536000, immutable");
         const sent = await sendImageFile(c, file, Number(c.req.valid("query").w), {
           contentType: "image/webp",
@@ -144,7 +147,7 @@ export default new Hono<AppEnv>()
       }
     },
   )
-  .post("/flows", requirePlaylistAccess, validate("json", flowCreate), async (c) => {
+  .post("/flows", requireFlowAccess, validate("json", flowCreate), async (c) => {
     try {
       const user = c.var.user;
       const ownerUserId = Number(user.id);
@@ -158,25 +161,21 @@ export default new Hono<AppEnv>()
         );
       }
       const { templateId, ...fields } = c.req.valid("json");
-      let template = null;
+      let payload = fields;
       if (templateId) {
-        try {
-          template = buildFlowFromTemplate(user, templateId);
-        } catch (error) {
-          const failure = asAppError(error);
-          if (!failure?.statusCode) throw error;
-          return c.json({ error: failure.message, message: failure.message }, errorStatus(failure));
-        }
+        const template = buildFlowFromTemplate(user, templateId);
         if (fields.name.trim()) template.name = fields.name.trim();
+        payload = template;
       }
-      const payload = template ?? fields;
       const validationError = flowPayloadError(payload);
       if (validationError) {
         return c.json({ error: validationError, message: validationError }, 400);
       }
       const flow = flowPlaylistConfig.createFlow({
         ...payload,
-        autoDownload: fields.autoDownload ?? isAnyDownloadSourceConfigured(),
+        autoDownload:
+          hasPermission(user, "addAlbum") &&
+          (fields.autoDownload ?? isAnyDownloadSourceConfigured()),
         ownerUserId,
       });
       await playlistManager.ensurePlaylistArtwork(flow.id);
@@ -184,10 +183,13 @@ export default new Hono<AppEnv>()
       return c.json({ success: true, flow }, 200);
     } catch (error) {
       const failure = asAppError(error);
+      if (failure?.statusCode) {
+        return c.json({ error: failure.message, message: failure.message }, errorStatus(failure));
+      }
       return c.json({ error: "Failed to create flow", message: failure?.message }, 500);
     }
   })
-  .put("/flows/:flowId", requirePlaylistAccess, validate("json", flowUpdate), async (c) => {
+  .put("/flows/:flowId", requireFlowAccess, validate("json", flowUpdate), async (c) => {
     try {
       const flowId = c.req.param("flowId");
       const existingFlow = getAccessibleFlow(c.var.user, flowId);
@@ -203,6 +205,7 @@ export default new Hono<AppEnv>()
       const updated = await withPlaylistMutationLock(flowId, () =>
         flowPlaylistConfig.updateFlow(flowId, {
           ...updates,
+          ...(!hasPermission(c.var.user, "addAlbum") && { autoDownload: false }),
           ...(Object.hasOwn(body, "yearFrom") && { yearFrom: body.yearFrom }),
           ...(Object.hasOwn(body, "yearTo") && { yearTo: body.yearTo }),
         }),
@@ -220,7 +223,7 @@ export default new Hono<AppEnv>()
       return c.json({ error: "Failed to update flow", message: failure?.message }, 500);
     }
   })
-  .delete("/flows/:flowId", requirePlaylistAccess, async (c) => {
+  .delete("/flows/:flowId", requireFlowAccess, async (c) => {
     try {
       const flowId = c.req.param("flowId");
       if (!getAccessibleFlow(c.var.user, flowId)) {
@@ -250,7 +253,7 @@ export default new Hono<AppEnv>()
   })
   .put(
     "/flows/:flowId/enabled",
-    requirePlaylistAccess,
+    requireFlowAccess,
     validate("json", v.object({ enabled: v.boolean() })),
     async (c) => {
       try {
@@ -311,6 +314,7 @@ export default new Hono<AppEnv>()
   )
   .post(
     "/flows/:flowId/static-playlist",
+    requireFlowAccess,
     requirePlaylistAccess,
     validate("json", v.object({ name: v.nullish(v.string()) })),
     async (c) => {
@@ -342,7 +346,7 @@ export default new Hono<AppEnv>()
       }
     },
   )
-  .post("/flows/:flowId/download", requirePlaylistAccess, async (c) => {
+  .post("/flows/:flowId/download", requireFlowAccess, requireDownload, async (c) => {
     try {
       const flowId = c.req.param("flowId");
       if (!getAccessibleFlow(c.var.user, flowId)) {
@@ -365,7 +369,7 @@ export default new Hono<AppEnv>()
       );
     }
   })
-  .post("/flows/:flowId/tracks/:jobId/research", requirePlaylistAccess, async (c) => {
+  .post("/flows/:flowId/tracks/:jobId/research", requireFlowAccess, requireDownload, async (c) => {
     try {
       return await enqueueResearchTrack(
         c,
@@ -381,7 +385,7 @@ export default new Hono<AppEnv>()
       );
     }
   })
-  .get("/flows/:flowId/lidarr-import-list", requirePlaylistAccess, (c) => {
+  .get("/flows/:flowId/lidarr-import-list", requireFlowAccess, (c) => {
     const flowId = c.req.param("flowId");
     const flow = getAccessibleFlow(c.var.user, flowId);
     if (!flow) {

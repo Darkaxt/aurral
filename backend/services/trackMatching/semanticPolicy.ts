@@ -1,5 +1,5 @@
 import { getPathParts } from "./candidateNormalizer.ts";
-import { foldDiacritics } from "../providers/metadataRanking.ts";
+import { foldDiacritics, hasNonAscii } from "../providers/metadataRanking.ts";
 import { coreAlbumTitle, discFolderNumber, isReleaseNoiseWord } from "./titleText.ts";
 
 // Aurral-owned semantic variant policy.
@@ -119,7 +119,16 @@ export function sameMixCredit(left: string[] | null, right: string[] | null) {
 }
 
 function normalizeVariantText(value: string | null | undefined) {
-  return String(value || "")
+  const str = String(value || "");
+  if (!str) return "";
+  if (!hasNonAscii(str)) {
+    return str
+      .toLowerCase()
+      .replace(/&/g, " and ")
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+  }
+  return str
     .toLowerCase()
     .replace(/&/g, " and ")
     .replace(/[^\p{L}\p{N}\s]/gu, " ")
@@ -127,10 +136,23 @@ function normalizeVariantText(value: string | null | undefined) {
     .trim();
 }
 
-export function extractVariants(value: string | null | undefined) {
-  const rawText = String(value || "");
-  const text = normalizeVariantText(rawText);
-  const variants: VariantFlags = {
+function readMonoStereo(text: string): "mono" | "stereo" | null {
+  if (/\bmono\b/.test(text)) return "mono";
+  if (/\bstereo\b/.test(text)) return "stereo";
+  return null;
+}
+
+function readContentRating(text: string): "clean" | "explicit" | null {
+  if (/\b(?:clean|edited|censored)\b/.test(text)) return "clean";
+  if (/\bexplicit\b/.test(text)) return "explicit";
+  return null;
+}
+
+const ANY_EXTRACT_VARIANT_HINT =
+  /live|concert|acoustic|unplugged|instrumental|karaoke|demo|outtake|cover|tribute|re-?recorded|sped|slowed|reverb|nightcore|8d|master|rehearsal|edit|extended|full|long|mix|rework|bootleg|vip|mash|alternat|mono|stereo|clean|censored|explicit/i;
+
+function createEmptyVariantFlags(): VariantFlags {
+  return {
     live: false,
     acoustic: false,
     instrumental: false,
@@ -144,9 +166,28 @@ export function extractVariants(value: string | null | undefined) {
     remaster: false,
     remix: false,
   };
+}
+
+function applyVariantPatterns(variants: VariantFlags, rawText: string, text: string) {
   for (const { value: name, pattern } of VARIANT_PATTERNS) {
     if (pattern.test(rawText) || pattern.test(text)) variants[name] = true;
   }
+}
+
+export function extractVariants(value: string | null | undefined) {
+  const rawText = String(value || "");
+  const variants = createEmptyVariantFlags();
+  if (!rawText || !ANY_EXTRACT_VARIANT_HINT.test(rawText)) {
+    return {
+      ...variants,
+      mixVariant: null,
+      mixCredit: null,
+      monoStereo: null,
+      contentRating: null,
+    };
+  }
+  const text = normalizeVariantText(rawText);
+  applyVariantPatterns(variants, rawText, text);
   // "(Original Mix) [2013]" is not a "Mix 2013". The first group is the
   // song's own name, so only the groups after it can end in a version.
   const groups = rawText.split(/[()[\]{}]|\s[-–—]+\s/u).map(normalizeVariantText);
@@ -154,18 +195,12 @@ export function extractVariants(value: string | null | undefined) {
   if (versionGroups.some((group) => /(?:^| )live$/u.test(group))) variants.live = true;
   const mix = readMix(groups, versionGroups);
   if (mix?.value === "remix") variants.remix = true;
-  const monoStereo = /\bmono\b/.test(text) ? "mono" : /\bstereo\b/.test(text) ? "stereo" : null;
-  const contentRating = /\b(?:clean|edited|censored)\b/.test(text)
-    ? "clean"
-    : /\bexplicit\b/.test(text)
-      ? "explicit"
-      : null;
   return {
     ...variants,
     mixVariant: mix?.value ?? null,
     mixCredit: mix?.value === "remix" ? mixCredit(mix.group) : null,
-    monoStereo,
-    contentRating,
+    monoStereo: readMonoStereo(text),
+    contentRating: readContentRating(text),
   };
 }
 
@@ -202,6 +237,68 @@ function contradictionLabel(variantName: string) {
 
 type VariantProfile = ReturnType<typeof extractVariants>;
 
+function scoreMixVariantDelta(
+  expected: VariantProfile,
+  actual: VariantProfile,
+  allowed: Set<string> | null,
+  contradictions: string[],
+) {
+  if (expected.mixVariant && actual.mixVariant) {
+    if (
+      expected.mixVariant === actual.mixVariant &&
+      sameMixCredit(expected.mixCredit, actual.mixCredit)
+    ) {
+      return 10;
+    }
+    contradictions.push(actual.mixVariant);
+    return -90;
+  }
+  // A remix album's tracks are remixes, and a stereo mix album's are
+  // stereo mixes.
+  if (actual.mixVariant && allowed?.has(actual.mixVariant)) return 0;
+  if (actual.mixVariant) {
+    contradictions.push(actual.mixVariant);
+    return -90;
+  }
+  return expected.mixVariant ? -20 : 0;
+}
+
+function scoreMonoStereoDelta(
+  expected: VariantProfile,
+  actual: VariantProfile,
+  contradictions: string[],
+) {
+  // Album titles rarely say which mix they are, so an unrequested "Mono"
+  // is soft: the 1960s catalogs label their own album tracks so.
+  if (expected.monoStereo && actual.monoStereo) {
+    if (expected.monoStereo === actual.monoStereo) return 6;
+    contradictions.push(actual.monoStereo);
+    return -80;
+  }
+  return expected.monoStereo || actual.monoStereo ? -6 : 0;
+}
+
+function scoreContentRatingDelta(
+  expected: VariantProfile,
+  actual: VariantProfile,
+  contradictions: string[],
+) {
+  // A requested rating contradicts a differently rated candidate. An
+  // unqualified request is the release version: an "explicit" label is soft
+  // evidence, but a clean or edited copy is censored audio.
+  if (expected.contentRating && actual.contentRating) {
+    if (expected.contentRating === actual.contentRating) return 4;
+    contradictions.push(`content-rating-${actual.contentRating}`);
+    return -80;
+  }
+  if (expected.contentRating && !actual.contentRating) return -10;
+  if (actual.contentRating === "clean") {
+    contradictions.push("content-rating-clean");
+    return -80;
+  }
+  return actual.contentRating ? -6 : 0;
+}
+
 // `allowed` names versions the request's artist or album carries, such as a
 // live album: an offered title may say so without the requested title saying
 // it too.
@@ -210,7 +307,7 @@ export function compareVariantProfiles(
   actual: VariantProfile,
   allowed: Set<string> | null = null,
 ) {
-  const contradictions = [];
+  const contradictions: string[] = [];
   let score = 0;
 
   for (const name of CONTRADICTION_VARIANTS) {
@@ -224,57 +321,9 @@ export function compareVariantProfiles(
     }
   }
 
-  if (expected.mixVariant && actual.mixVariant) {
-    if (
-      expected.mixVariant === actual.mixVariant &&
-      sameMixCredit(expected.mixCredit, actual.mixCredit)
-    ) {
-      score += 10;
-    } else {
-      contradictions.push(actual.mixVariant);
-      score -= 90;
-    }
-  } else if (actual.mixVariant && allowed?.has(actual.mixVariant)) {
-    // A remix album's tracks are remixes, and a stereo mix album's are
-    // stereo mixes.
-  } else if (actual.mixVariant) {
-    contradictions.push(actual.mixVariant);
-    score -= 90;
-  } else if (expected.mixVariant) {
-    score -= 20;
-  }
-
-  // Album titles rarely say which mix they are, so an unrequested "Mono"
-  // is soft: the 1960s catalogs label their own album tracks so.
-  if (expected.monoStereo && actual.monoStereo) {
-    if (expected.monoStereo === actual.monoStereo) {
-      score += 6;
-    } else {
-      contradictions.push(actual.monoStereo);
-      score -= 80;
-    }
-  } else if (expected.monoStereo || actual.monoStereo) {
-    score -= 6;
-  }
-
-  // A requested rating contradicts a differently rated candidate. An
-  // unqualified request is the release version: an "explicit" label is soft
-  // evidence, but a clean or edited copy is censored audio.
-  if (expected.contentRating && actual.contentRating) {
-    if (expected.contentRating === actual.contentRating) {
-      score += 4;
-    } else {
-      contradictions.push(`content-rating-${actual.contentRating}`);
-      score -= 80;
-    }
-  } else if (expected.contentRating && !actual.contentRating) {
-    score -= 10;
-  } else if (actual.contentRating === "clean") {
-    contradictions.push("content-rating-clean");
-    score -= 80;
-  } else if (actual.contentRating) {
-    score -= 6;
-  }
+  score += scoreMixVariantDelta(expected, actual, allowed, contradictions);
+  score += scoreMonoStereoDelta(expected, actual, contradictions);
+  score += scoreContentRatingDelta(expected, actual, contradictions);
 
   return { score, contradictions };
 }
@@ -395,16 +444,24 @@ const ANY_LABEL_VERSION = new RegExp(
 );
 
 function spacedWords(folded: string) {
-  const words = folded
-    .replace(/&/gu, " and ")
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim();
+  if (!folded) return " ";
+  const words = !hasNonAscii(folded)
+    ? folded
+        .replace(/&/g, " and ")
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim()
+    : folded
+        .replace(/&/gu, " and ")
+        .replace(/[^\p{L}\p{N}]+/gu, " ")
+        .trim();
   return words ? ` ${words} ` : " ";
 }
 
 // The words of a label: scene names separate words with "_" or ".".
 function labelWords(value: string | null | undefined) {
-  return spacedWords(foldDiacritics(String(value || "")).toLowerCase());
+  const str = String(value || "");
+  if (!str) return " ";
+  return spacedWords(hasNonAscii(str) ? foldDiacritics(str).toLowerCase() : str.toLowerCase());
 }
 
 // The groups of a label that names a version, read once for every request
@@ -413,7 +470,9 @@ function labelWords(value: string | null | undefined) {
 // its dash pieces for names that stand alone. Taking names out only removes
 // words, so a label without a version word names none.
 function readLabel(label: string | null | undefined) {
-  const folded = foldDiacritics(String(label || "")).toLowerCase();
+  const str = String(label || "");
+  if (!str) return null;
+  const folded = hasNonAscii(str) ? foldDiacritics(str).toLowerCase() : str.toLowerCase();
   if (!ANY_LABEL_VERSION.test(spacedWords(folded))) return null;
   return folded
     .replace(/_/gu, " ")
@@ -590,21 +649,27 @@ function contextVariants(text: string, { release = false }: { release?: boolean 
   return found;
 }
 
+function collectRequestArtistNames(request: VariantRequest | null) {
+  if (!request) return [];
+  return [
+    ...asList(request.artistName ?? request.artist),
+    ...asList(request.artists),
+    ...asList(request.artistAliases),
+  ];
+}
+
 function requestedNames(request: VariantRequest | null) {
   const trackName = request?.trackName ?? request?.title;
   const albumName = request?.albumName ?? request?.album;
-  const artists = [
-    ...asList(request?.artistName ?? request?.artist),
-    ...asList(request?.artists),
-    ...asList(request?.artistAliases),
-  ];
+  const artists = collectRequestArtistNames(request);
   // A single named after its track, such as "Song (Live)", names nothing but
   // the track, so it must not take the track's own version out of its title.
   const trackTitles = new Set(
     asList(trackName).map((name) => normalizeVariantText(getCoreTitle(name))),
   );
+  const albumNames = asList(albumName);
   const names = [
-    ...[...asList(albumName), ...asList(albumName).map(coreAlbumTitle)].filter(
+    ...[...albumNames, ...albumNames.map(coreAlbumTitle)].filter(
       (name) => !trackTitles.has(normalizeVariantText(getCoreTitle(name))),
     ),
     ...asList(trackName).map(getCoreTitle),
@@ -612,7 +677,7 @@ function requestedNames(request: VariantRequest | null) {
   ];
   return {
     trackName: asList(trackName),
-    albumName: asList(albumName),
+    albumName: albumNames,
     artists,
     releaseTypes: asList(request?.secondaryTypes),
     releaseTracks: Array.isArray(request?.releaseTracks) ? request.releaseTracks : [],

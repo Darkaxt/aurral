@@ -1,11 +1,12 @@
 import * as v from "valibot";
 
 const DEFAULT_POLAR_API_ORIGIN = "https://api.polar.sh";
+const POLAR_API_VERSION = "2027-01";
 const WEBHOOK_TOLERANCE_SEC = 300;
 const WEBHOOK_SECRET_PREFIX = "whsec_";
 const encoder = new TextEncoder();
 
-export const POLAR_SUBSCRIPTION_EVENTS = new Set([
+const POLAR_SUBSCRIPTION_EVENTS = new Set([
   "subscription.created",
   "subscription.active",
   "subscription.updated",
@@ -24,6 +25,7 @@ export type PolarEnv = {
   POLAR_WEBHOOK_SECRET?: string;
   POLAR_PRODUCT_MONTHLY_ID?: string;
   POLAR_PRODUCT_YEARLY_ID?: string;
+  POLAR_PRODUCT_SUPPORTER_ID?: string;
   POLAR_PORTAL_URL?: string;
 };
 
@@ -33,6 +35,7 @@ export type PolarConfig = {
   webhookSecret: string | null;
   monthlyProductId: string | null;
   yearlyProductId: string | null;
+  supporterProductId: string | null;
   portalUrl: string | null;
 };
 
@@ -50,14 +53,17 @@ export function polarConfig(env: PolarEnv): PolarConfig {
     webhookSecret: clean(env.POLAR_WEBHOOK_SECRET),
     monthlyProductId: clean(env.POLAR_PRODUCT_MONTHLY_ID),
     yearlyProductId: clean(env.POLAR_PRODUCT_YEARLY_ID),
+    supporterProductId: clean(env.POLAR_PRODUCT_SUPPORTER_ID),
     portalUrl: rawPortalUrl && isSafePolarUrl(rawPortalUrl) ? rawPortalUrl : null,
   };
 }
 
-export function allowedPolarProductIds(config: PolarConfig): string[] {
-  return [config.monthlyProductId, config.yearlyProductId].filter(
-    (id): id is string => id !== null,
-  );
+export function polarWebhookConfig(env: PolarEnv) {
+  const { monthlyProductId, yearlyProductId, supporterProductId, webhookSecret } = polarConfig(env);
+  const webhookKey = decodePolarWebhookSecret(webhookSecret);
+  const allowedProductIds = [monthlyProductId, yearlyProductId].filter((id) => id !== null);
+  if (!webhookKey || (!allowedProductIds.length && !supporterProductId)) return null;
+  return { webhookKey, allowedProductIds, supporterProductId };
 }
 
 function decodeBase64(input: string): Uint8Array<ArrayBuffer> | null {
@@ -76,7 +82,7 @@ function decodeBase64(input: string): Uint8Array<ArrayBuffer> | null {
   }
 }
 
-export function decodePolarWebhookSecret(secret: string | null): Uint8Array<ArrayBuffer> | null {
+function decodePolarWebhookSecret(secret: string | null): Uint8Array<ArrayBuffer> | null {
   if (!secret || !secret.startsWith(WEBHOOK_SECRET_PREFIX)) return null;
   const decoded = decodeBase64(secret.slice(WEBHOOK_SECRET_PREFIX.length));
   return decoded && decoded.length > 0 ? decoded : null;
@@ -90,6 +96,36 @@ export function isPolarPortalConfigured(config: PolarConfig): boolean {
   return Boolean(config.accessToken);
 }
 
+function parseWebhookHeaders(
+  headers: {
+    webhookId: string | null;
+    webhookTimestamp: string | null;
+    webhookSignature: string | null;
+  },
+  nowMs: number,
+): {
+  webhookId: string;
+  webhookTimestamp: string;
+  webhookSignature: string;
+  timestampSec: number;
+} | null {
+  const webhookId = headers.webhookId?.trim();
+  const webhookTimestamp = headers.webhookTimestamp?.trim();
+  const webhookSignature = headers.webhookSignature?.trim();
+  if (!webhookId || !webhookTimestamp || !webhookSignature || !/^\d+$/.test(webhookTimestamp)) {
+    return null;
+  }
+  const timestampSec = Number(webhookTimestamp);
+  const nowSec = Math.floor(nowMs / 1000);
+  if (
+    !Number.isSafeInteger(timestampSec) ||
+    Math.abs(nowSec - timestampSec) > WEBHOOK_TOLERANCE_SEC
+  ) {
+    return null;
+  }
+  return { webhookId, webhookTimestamp, webhookSignature, timestampSec };
+}
+
 export async function verifyPolarWebhookSignature(
   rawBody: string,
   headers: {
@@ -100,20 +136,8 @@ export async function verifyPolarWebhookSignature(
   secretKey: Uint8Array<ArrayBuffer>,
   nowMs = Date.now(),
 ): Promise<{ valid: true; webhookId: string; timestampMs: number } | { valid: false }> {
-  const webhookId = headers.webhookId?.trim() ?? "";
-  const webhookTimestamp = headers.webhookTimestamp?.trim() ?? "";
-  const webhookSignature = headers.webhookSignature?.trim() ?? "";
-  if (!webhookId || !webhookTimestamp || !webhookSignature || !/^\d+$/.test(webhookTimestamp)) {
-    return { valid: false };
-  }
-  const timestampSec = Number(webhookTimestamp);
-  const nowSec = Math.floor(nowMs / 1000);
-  if (
-    !Number.isSafeInteger(timestampSec) ||
-    Math.abs(nowSec - timestampSec) > WEBHOOK_TOLERANCE_SEC
-  ) {
-    return { valid: false };
-  }
+  const parsed = parseWebhookHeaders(headers, nowMs);
+  if (!parsed) return { valid: false };
 
   const key = await crypto.subtle.importKey(
     "raw",
@@ -122,17 +146,14 @@ export async function verifyPolarWebhookSignature(
     false,
     ["verify"],
   );
-  const message = encoder.encode(`${webhookId}.${webhookTimestamp}.${rawBody}`);
+  const message = encoder.encode(`${parsed.webhookId}.${parsed.webhookTimestamp}.${rawBody}`);
 
-  for (const token of webhookSignature.split(/\s+/)) {
+  for (const token of parsed.webhookSignature.split(/\s+/)) {
     const comma = token.indexOf(",");
-    if (comma <= 0) continue;
-    const version = token.slice(0, comma);
-    if (version !== "v1") continue;
+    if (comma <= 0 || token.slice(0, comma) !== "v1") continue;
     const signature = decodeBase64(token.slice(comma + 1));
-    if (!signature) continue;
-    if (await crypto.subtle.verify("HMAC", key, signature, message)) {
-      return { valid: true, webhookId, timestampMs: timestampSec * 1000 };
+    if (signature && (await crypto.subtle.verify("HMAC", key, signature, message))) {
+      return { valid: true, webhookId: parsed.webhookId, timestampMs: parsed.timestampSec * 1000 };
     }
   }
   return { valid: false };
@@ -193,10 +214,54 @@ function normalizeInterval(value: string | null | undefined): PolarBillingInterv
   return null;
 }
 
+function trimOrNull(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : null;
+}
+
+function buildSubscriptionEvent(
+  type: string,
+  sub: v.InferOutput<typeof polarSubscriptionDataSchema>,
+): PolarSubscriptionEvent {
+  const rawMetadataAccountId =
+    sub.metadata && typeof sub.metadata.account_id === "string" ? sub.metadata.account_id : null;
+  const subscriptionCreatedAt = parseIsoTimestamp(sub.created_at);
+  const timestamps = [
+    parseIsoTimestamp(sub.modified_at),
+    parseIsoTimestamp(sub.ended_at),
+    parseIsoTimestamp(sub.canceled_at),
+    subscriptionCreatedAt,
+  ].filter((ts): ts is number => ts !== null);
+  return {
+    type,
+    subscriptionId: sub.id,
+    subscriptionCreatedAt,
+    status: sub.status.toLowerCase(),
+    productId: trimOrNull(sub.product_id),
+    polarCustomerId: trimOrNull(sub.customer_id) ?? trimOrNull(sub.customer?.id),
+    metadataAccountId: trimOrNull(rawMetadataAccountId),
+    customerExternalId: trimOrNull(sub.customer?.external_id),
+    billingInterval: normalizeInterval(sub.recurring_interval),
+    currentPeriodEnd: parseIsoTimestamp(sub.current_period_end) ?? parseIsoTimestamp(sub.ends_at),
+    cancelAtPeriodEnd: Boolean(sub.cancel_at_period_end),
+    eventTimestamp: timestamps.length > 0 ? Math.max(...timestamps) : null,
+  };
+}
+
+const supporterOrderSchema = v.object({
+  subscription_id: v.null(),
+  status: v.literal("paid"),
+  paid: v.literal(true),
+  id: v.pipe(v.string(), v.nonEmpty()),
+  customer: v.object({ email: v.pipe(v.string(), v.email()) }),
+});
+
 export function parsePolarWebhookEvent(
   rawBody: string,
+  supporterProductId: string | null,
 ):
   | { kind: "subscription"; event: PolarSubscriptionEvent }
+  | { kind: "supporter"; orderId: string; email: string }
   | { kind: "ignored"; type: string }
   | { kind: "invalid" } {
   let decoded: unknown;
@@ -207,47 +272,21 @@ export function parsePolarWebhookEvent(
   }
   const envelope = v.safeParse(webhookEnvelopeSchema, decoded);
   if (!envelope.success) return { kind: "invalid" };
+  if (supporterProductId && envelope.output.type === "order.paid") {
+    const order = envelope.output.data;
+    if (!v.is(v.object({ product_id: v.literal(supporterProductId) }), order)) {
+      return { kind: "ignored", type: envelope.output.type };
+    }
+    const parsed = v.safeParse(supporterOrderSchema, order);
+    if (!parsed.success) return { kind: "invalid" };
+    return { kind: "supporter", orderId: parsed.output.id, email: parsed.output.customer.email };
+  }
   if (!POLAR_SUBSCRIPTION_EVENTS.has(envelope.output.type)) {
     return { kind: "ignored", type: envelope.output.type };
   }
   const data = v.safeParse(polarSubscriptionDataSchema, envelope.output.data);
   if (!data.success) return { kind: "invalid" };
-
-  const sub = data.output;
-  const metadataAccountId =
-    sub.metadata && typeof sub.metadata.account_id === "string"
-      ? sub.metadata.account_id.trim() || null
-      : null;
-  const customerExternalId = sub.customer?.external_id?.trim() || null;
-  const polarCustomerId = sub.customer_id?.trim() || sub.customer?.id?.trim() || null;
-  const currentPeriodEnd =
-    parseIsoTimestamp(sub.current_period_end) ?? parseIsoTimestamp(sub.ends_at);
-  const subscriptionCreatedAt = parseIsoTimestamp(sub.created_at);
-  const timestamps = [
-    parseIsoTimestamp(sub.modified_at),
-    parseIsoTimestamp(sub.ended_at),
-    parseIsoTimestamp(sub.canceled_at),
-    subscriptionCreatedAt,
-  ].filter((ts): ts is number => ts !== null);
-  const eventTimestamp = timestamps.length > 0 ? Math.max(...timestamps) : null;
-
-  return {
-    kind: "subscription",
-    event: {
-      type: envelope.output.type,
-      subscriptionId: sub.id,
-      subscriptionCreatedAt,
-      status: sub.status.toLowerCase(),
-      productId: sub.product_id?.trim() || null,
-      polarCustomerId,
-      metadataAccountId,
-      customerExternalId,
-      billingInterval: normalizeInterval(sub.recurring_interval),
-      currentPeriodEnd,
-      cancelAtPeriodEnd: Boolean(sub.cancel_at_period_end),
-      eventTimestamp,
-    },
-  };
+  return { kind: "subscription", event: buildSubscriptionEvent(envelope.output.type, data.output) };
 }
 
 const checkoutResponseSchema = v.looseObject({
@@ -270,7 +309,7 @@ function isSafePolarUrl(value: string): boolean {
   }
 }
 
-export function polarProductsForPlan(config: PolarConfig, plan: PolarBillingPlan): string[] {
+function polarProductsForPlan(config: PolarConfig, plan: PolarBillingPlan): string[] {
   const ordered =
     plan === "yearly"
       ? [config.yearlyProductId, config.monthlyProductId]
@@ -298,6 +337,7 @@ export async function createPolarCheckout(
       headers: {
         authorization: `Bearer ${config.accessToken}`,
         "content-type": "application/json",
+        "polar-version": POLAR_API_VERSION,
       },
       body: JSON.stringify({
         products,
@@ -335,6 +375,7 @@ export async function createPolarCustomerPortal(
       headers: {
         authorization: `Bearer ${config.accessToken}`,
         "content-type": "application/json",
+        "polar-version": POLAR_API_VERSION,
       },
       body: JSON.stringify({
         customer_id: params.polarCustomerId,

@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import * as v from "valibot";
+import { trackSearchArtist } from "./downloadJobs/trackSearchQueries.ts";
 import createCache from "./apiClients/simpleCache.ts";
 import {
   DownloadSourceError,
@@ -114,15 +115,21 @@ async function searchAlbums(
   denied: ReadonlySet<string>,
 ) {
   if (!release) return [];
-  const albumName = release.title || album.title;
+  const albumNames = [...new Set([release.title, release.groupTitle, album.title].filter(Boolean))];
   const checked = new Set<string>();
   const exact: { id: string; title: string; artist: string; tracks: number; fit: number }[] = [];
   let lastError = "";
-  const queries = buildDeemixAlbumSearchQueries({
-    artistName: album.artist,
-    albumName,
-    compilation: release.compilation,
-  });
+  const queries = [
+    ...new Set(
+      albumNames.flatMap((albumName) =>
+        buildDeemixAlbumSearchQueries({
+          artistName: album.artist,
+          albumName,
+          compilation: release.compilation,
+        }),
+      ),
+    ),
+  ];
   for (const query of queries) {
     const found = await deemix()
       .searchAlbums(query, { limit: SEARCH_LIMIT })
@@ -133,7 +140,9 @@ async function searchAlbums(
       });
     const fresh = found.filter(
       (entry) =>
-        !checked.has(entry.id) && !denied.has(entry.id) && isSameCoreAlbum(entry.title, albumName),
+        !checked.has(entry.id) &&
+        !denied.has(entry.id) &&
+        albumNames.some((albumName) => isSameCoreAlbum(entry.title, albumName)),
     );
     for (const entry of fresh.slice(0, MAX_ALBUMS)) {
       checked.add(entry.id);
@@ -197,6 +206,15 @@ async function queueIds(pending: string) {
   ];
 }
 
+async function queuedItems(queue: Record<string, QueueItem>, pending: string) {
+  return (await queueIds(pending)).flatMap((uuid) => {
+    const item = queue[uuid];
+    return item ? [{ uuid, item }] : [];
+  });
+}
+
+const isUnfinished = ({ item }: { item: QueueItem }) => !FINISHED.has(String(item.status || ""));
+
 function queueError(items: QueueItem[]) {
   for (const error of items.flatMap((item) => item.errors ?? [])) {
     const detail =
@@ -248,9 +266,34 @@ export const deemixSource = {
       return searchTracks(track, denied);
     },
     async manualSearch(track) {
-      const query = [track.artistName, track.trackName, track.albumName].filter(Boolean).join(" ");
-      const found = await deemix().search(query, { limit: MANUAL_RESULTS });
-      return found.filter((result) => result.readable).map(toResult);
+      const primaryQuery = [trackSearchArtist(track), track.trackName, track.albumName]
+        .filter(Boolean)
+        .join(" ");
+      const queries = [
+        ...new Set([primaryQuery, ...buildDeemixSearchQueries(track)].filter(Boolean)),
+      ];
+      const found: DeemixTrack[] = [];
+      const seen = new Set<string>();
+      let lastError = "";
+      for (const query of queries) {
+        try {
+          const results = await deemix().search(query, { limit: MANUAL_RESULTS });
+          mergeSearchResults(
+            found,
+            seen,
+            results.filter((result) => result.readable),
+            (result) => result.id,
+          );
+          if (hasUsableSearchCandidates({ source: "deemix", results: found, request: track })) {
+            break;
+          }
+        } catch (error) {
+          lastError = safeLogDiagnostic(error);
+          logger.warn("deemix", "deemix search failed", { query, error: lastError });
+        }
+      }
+      if (lastError && found.length === 0) throw new DownloadSourceError(lastError);
+      return found.map(toResult);
     },
     async download({ result }) {
       const parsed = v.safeParse(queuedTrack, result);
@@ -294,21 +337,29 @@ export const deemixSource = {
       },
     },
   },
-  async status({ id, directory }) {
+  async inFlight(ids) {
     const queue = await deemix().getQueue();
-    const queued = (await queueIds(id)).flatMap((uuid) => {
-      const item = queue[uuid];
-      return item ? [{ uuid, item }] : [];
-    });
+    const named = await Promise.all(
+      ids.map((id) =>
+        queuedItems(queue, id).then(
+          (items) => (items.some(isUnfinished) ? [[id, null] as const] : []),
+          () => [],
+        ),
+      ),
+    );
+    return new Map(named.flat());
+  },
+  async status({ id, directory }) {
+    const queued = await queuedItems(await deemix().getQueue(), id);
     if (queued.length === 0)
       throw new DownloadSourceError("deemix no longer lists this download in its queue");
-    if (queued.some(({ item }) => !FINISHED.has(String(item.status || "")))) return { done: false };
+    if (queued.some(isUnfinished)) return { done: false };
     const mappings = getPathMappings("deemix");
     const files = [
       ...new Set(
         queued.flatMap(({ item }) =>
           (item.files ?? []).flatMap((file) => {
-            const remote = String(file?.path || "").trim();
+            const remote = String(file.path || "").trim();
             return remote ? [resolveLocalPath(remote, mappings)] : [];
           }),
         ),

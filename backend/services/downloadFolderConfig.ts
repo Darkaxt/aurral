@@ -1,7 +1,13 @@
 import fs from "fs";
 import path from "path";
 import { resolveAurralDataDir } from "../config/data-dir.ts";
-import { stripTrailingSeparators } from "./textUtils.ts";
+
+const stripTrailingSeparators = (value: unknown) => {
+  const text = String(value ?? "");
+  let end = text.length;
+  while (end > 0 && (text[end - 1] === "/" || text[end - 1] === "\\")) end -= 1;
+  return text.slice(0, end);
+};
 
 let storedDownloadFolderPath: string | null = null;
 
@@ -59,6 +65,22 @@ export function getSuggestedDownloadFolderPath() {
   return resolveDefaultDownloadRoot();
 }
 
+export function resolveDownloadRoot(explicitRoot?: string | null) {
+  const override = String(explicitRoot ?? "").trim();
+  if (override) {
+    return path.isAbsolute(override) ? override : path.resolve(process.cwd(), override);
+  }
+  const stored = getStoredDownloadFolderPath();
+  if (stored) {
+    return path.isAbsolute(stored) ? stored : path.resolve(process.cwd(), stored);
+  }
+  const envDownloadFolder = resolveEnvDownloadFolder();
+  if (envDownloadFolder) {
+    return envDownloadFolder;
+  }
+  return resolveDefaultDownloadRoot();
+}
+
 export function resolveYtdlpStagingRoot(configuredPath?: string) {
   return resolvePathValue(configuredPath) || path.join(resolveAurralDataDir(), "_staging");
 }
@@ -72,17 +94,21 @@ function isExistingDirectory(targetPath: string) {
 }
 
 export function getFilesystemBrowseRoots(): string[] {
-  const configured = String(process.env.FILE_BROWSE_ROOTS || "")
+  const rawConfigured = String(process.env.FILE_BROWSE_ROOTS || "")
     .split(",")
     .map((entry) => entry.trim())
-    .filter(Boolean)
-    .map((entry) => resolvePathValue(entry) as string)
-    .filter((entry) => isExistingDirectory(entry));
-  if (configured.length) {
+    .filter(Boolean);
+  if (rawConfigured.length) {
+    const configured = rawConfigured
+      .map((entry) => resolvePathValue(entry))
+      .filter((entry): entry is string => entry !== null && isExistingDirectory(entry));
     return [...new Set(configured.map((entry) => fs.realpathSync(entry)))];
   }
 
   const roots = [];
+  if (storedDownloadFolderPath && isExistingDirectory(storedDownloadFolderPath)) {
+    roots.push(fs.realpathSync(storedDownloadFolderPath));
+  }
   if (isExistingDirectory("/data")) {
     roots.push(fs.realpathSync("/data"));
   }
@@ -101,14 +127,10 @@ export function getFilesystemBrowseRoots(): string[] {
   if (isExistingDirectory(process.cwd())) {
     roots.push(fs.realpathSync(process.cwd()));
   }
-  const uniqueRoots = [...new Set(roots)];
-  if (uniqueRoots.length) {
-    return uniqueRoots;
-  }
   if (isExistingDirectory("/")) {
-    return [path.resolve("/")];
+    roots.push(path.resolve("/"));
   }
-  return [];
+  return [...new Set(roots)];
 }
 
 export function formatBrowseDisplayPath(pathValue: string) {
@@ -186,7 +208,7 @@ export function resolveSafeBrowsePath(
 ) {
   const allowedRoots = (Array.isArray(roots) ? roots : [])
     .map((entry) => resolvePathValue(entry))
-    .filter(Boolean) as string[];
+    .filter((entry): entry is string => Boolean(entry));
   const [fallback] = allowedRoots;
   if (!fallback) {
     return null;
@@ -303,6 +325,17 @@ export function resolveExistingBrowsePath(
   return null;
 }
 
+export function resolveBrowseParent(
+  currentPath: string,
+  allowedRoots: string[] = getFilesystemBrowseRoots(),
+) {
+  const parentDir = path.dirname(currentPath);
+  if (parentDir === currentPath) return null;
+  return resolveSafeBrowsePath(parentDir, allowedRoots)
+    ? resolveExistingBrowsePath(parentDir, allowedRoots)
+    : null;
+}
+
 export function listBrowseDirectory(
   requestedPath: unknown,
   _roots: string[] = getFilesystemBrowseRoots(),
@@ -318,9 +351,7 @@ export function listBrowseDirectory(
     throw new Error("No browsable storage path is available.");
   }
 
-  const parent = allowedRoots.some((root) => pathValue === root)
-    ? null
-    : resolveExistingBrowsePath(path.dirname(pathValue), allowedRoots);
+  const parent = resolveBrowseParent(pathValue, allowedRoots);
 
   const entries = fs
     .readdirSync(pathValue, { withFileTypes: true })

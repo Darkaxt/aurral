@@ -8,7 +8,7 @@ import { insertJob } from "../helpers/jobs.ts";
 import type { PipelinePayload } from "../../backend/services/downloadPipeline.ts";
 import { test, beforeEach, afterAll, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -31,6 +31,8 @@ const [
   orchestratorWorker,
   queues,
   { finalizeQualityUpgradeSuccess },
+  { flowPlaylistConfig },
+  { resolveDownloadRoot },
 ] = await setupIsolatedBackend(
   "download-tracker",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -41,6 +43,8 @@ const [
   () => import("../../backend/services/downloadPipelineWorker.ts"),
   () => import("../../backend/services/jobs/queues.ts"),
   () => import("../../backend/services/qualityUpgradeOutcome.ts"),
+  () => import("../../backend/services/playlists/flowPlaylistConfig.ts"),
+  () => import("../../backend/services/downloadFolderConfig.ts"),
 );
 
 const { DownloadTracker } = trackerModule;
@@ -86,6 +90,64 @@ test("getNextPendingMatching skips future-dated retry jobs and returns ready wor
   const ready = tracker.getNextPendingMatching((job) => job.id === secondId, null);
 
   assert.equal(ready?.id, secondId);
+});
+
+const queueTracks = (tracker: InstanceType<typeof DownloadTracker>, owner: string, count: number) =>
+  tracker.addJobs(
+    Array.from({ length: count }, (_, index) => ({
+      artistName: `${owner} artist`,
+      trackName: `${owner} song ${index}`,
+    })),
+    owner,
+  );
+
+// Takes jobs the way the worker does: each pick is recorded as that owner's turn.
+const takeJobs = (tracker: InstanceType<typeof DownloadTracker>, count: number) => {
+  const turns = new Map<string, number>();
+  const taken: string[] = [];
+  for (let turn = 1; turn <= count; turn += 1) {
+    const job = tracker.getNextPendingMatching(null, turns);
+    if (!job) break;
+    turns.set(job.playlistType, turn);
+    tracker.setDownloading(job.id);
+    taken.push(`${job.playlistType}:${job.trackName.split(" ").at(-1)}`);
+  }
+  return taken;
+};
+
+test("owners take turns, so a newer owner is served behind two busy ones", () => {
+  const tracker = new DownloadTracker();
+  queueTracks(tracker, "library", 6);
+  queueTracks(tracker, "quality-upgrade", 6);
+  queueTracks(tracker, "flow-new", 2);
+
+  assert.deepEqual(takeJobs(tracker, 7), [
+    "library:0",
+    "quality-upgrade:0",
+    "flow-new:0",
+    "library:1",
+    "quality-upgrade:1",
+    "flow-new:1",
+    "library:2",
+  ]);
+});
+
+test("one owner keeps queue order and a retry-tier job waits behind fresh work", () => {
+  const tracker = new DownloadTracker();
+  const [retryId] = queueTracks(tracker, "library", 3);
+  queueTracks(tracker, "flow-new", 1);
+  tracker.setPending(retryId!, "retry later", { asRetryCycle: true });
+
+  assert.deepEqual(takeJobs(tracker, 4), ["library:1", "flow-new:0", "library:2", "library:0"]);
+});
+
+test("a job moved to the front leads its owner's turn", () => {
+  const tracker = new DownloadTracker();
+  const ids = queueTracks(tracker, "library", 3);
+  queueTracks(tracker, "flow-new", 1);
+  tracker.queueFirst([ids[2]!]);
+
+  assert.deepEqual(takeJobs(tracker, 3), ["library:2", "flow-new:0", "library:0"]);
 });
 
 test("one album pipeline reserves sibling jobs before queue handoff", async () => {
@@ -272,7 +334,7 @@ test("a queued album grab exposes durable membership without replacing track act
   assert.ok(
     requests.every(
       (item) => item.requestedAt === requireFixture(requests[0]).albumGrab!.requestedAt,
-    )!,
+    ),
   );
 });
 
@@ -532,12 +594,12 @@ test("album activity excludes hidden member identities from an authorized respon
   const { getAurralHistoryRequests } =
     await import("../../backend/services/aurralHistoryRequests.ts");
   const visible = (
-    await getAurralHistoryRequests({ id: 42, username: "listener", role: "user" })
+    await getAurralHistoryRequests({ id: 42, username: "listener", role: "user", permissions: {} })
   ).filter((item) => ids.includes(item.jobId!));
   assert.equal(visible.length, 1);
   assert.deepEqual(requireFixture(visible[0]).albumGrab!.memberJobIds, [ids[0]]);
   const admin = (
-    await getAurralHistoryRequests({ id: 1, username: "admin", role: "admin" })
+    await getAurralHistoryRequests({ id: 1, username: "admin", role: "admin", permissions: {} })
   ).filter((item) => ids.includes(item.jobId!));
   assert.equal(admin.length, 2);
   assert.deepEqual(requireFixture(admin[0]).albumGrab!.memberJobIds, ids);
@@ -697,19 +759,20 @@ test("a job keeps why it was queued across restart, and upgrades and flows say s
   tracker.setPending(libraryId, null, { cause: { kind: "missing", playlistId: null } });
   tracker.setDone(flowId, "/music/song.flac");
   const upgradeId = requireFixture(tracker.addUpgradeJob(tracker.getJob(flowId)));
+  const upgradeCause = downloadCause(trackedJob(tracker, upgradeId));
 
   const restarted = new DownloadTracker();
   const causeOf = (id: string) => downloadCause(trackedJob(restarted, id));
   assert.deepEqual(causeOf(libraryId), { kind: "missing", playlistId: null });
   assert.deepEqual(causeOf(flowId), { kind: "flow", playlistId: "flow-1" });
-  assert.deepEqual(downloadCause(trackedJob(tracker, upgradeId)), {
+  assert.deepEqual(upgradeCause, {
     kind: "upgrade",
     playlistId: null,
   });
   assert.equal(causeOf(legacyId), null);
 });
 
-test("an upgrade skips the files and releases its track already rejected", () => {
+test("an upgrade skips the files and releases its track or an earlier upgrade rejected", () => {
   const tracker = new DownloadTracker();
   const doneId = requireFixture(
     tracker.addJob({ artistName: "The Band", trackName: "Song" }, "library"),
@@ -725,11 +788,52 @@ test("an upgrade skips the files and releases its track already rejected", () =>
   ];
   assert.deepEqual(trackedJob(tracker, upgradeId).deniedRemoteSources, denied);
   const stored = db
-    .prepare<[string], { denied_remote_sources: string | null }>(
-      "SELECT denied_remote_sources FROM download_jobs WHERE id = ?",
+    .prepare<[], { source: string; candidate_key: string }>(
+      "SELECT source, candidate_key FROM rejected_download_sources ORDER BY created_at, rowid",
     )
-    .get(upgradeId);
-  assert.deepEqual(JSON.parse(stored?.denied_remote_sources ?? "null"), denied);
+    .all()
+    .map((row) => [row.source, row.candidate_key]);
+  assert.deepEqual(stored, denied);
+
+  tracker.recordDeniedSource(upgradeId, "slskd", "other\0Album\\08 - Other Song.flac");
+  tracker.removeJob(upgradeId);
+  const reloaded = new DownloadTracker();
+  const nextUpgradeId = requireFixture(reloaded.addUpgradeJob(reloaded.getJob(doneId)));
+  assert.deepEqual(trackedJob(reloaded, nextUpgradeId).deniedRemoteSources, [
+    ...denied,
+    ["slskd", "other\0Album\\08 - Other Song.flac"],
+  ]);
+});
+
+test("an automatic rejection expires after 30 days unless it happens again or the user made it", () => {
+  const tracker = new DownloadTracker();
+  const id = requireFixture(
+    tracker.addJob({ artistName: "The Band", trackName: "Song" }, "library"),
+  );
+  const age = (days: number) =>
+    db
+      .prepare("UPDATE rejected_download_sources SET created_at = ?")
+      .run(Date.now() - days * 24 * 60 * 60 * 1000);
+  const denied = () => trackedJob(tracker, id).deniedRemoteSources;
+  tracker.recordDeniedSource(id, "usenet", "automatic");
+  tracker.recordDeniedSource(id, "usenet", "explicit", { explicit: true });
+  tracker.recordDeniedSource(id, "usenet", "both");
+  tracker.recordDeniedSource(id, "usenet", "both", { explicit: true });
+  tracker.recordDeniedSource(id, "usenet", "both");
+
+  age(29);
+  assert.deepEqual(denied(), [
+    ["usenet", "automatic"],
+    ["usenet", "explicit"],
+    ["usenet", "both"],
+  ]);
+  age(31);
+  assert.deepEqual(denied(), [
+    ["usenet", "explicit"],
+    ["usenet", "both"],
+  ]);
+  tracker.recordDeniedSource(id, "usenet", "automatic");
+  assert.deepEqual(denied()?.at(-1), ["usenet", "automatic"]);
 });
 
 test("partial album fallback persists per-track mode across restart", async () => {
@@ -978,7 +1082,7 @@ test("a web-side tracker asks the download process to start once for a batch of 
   }
 });
 
-test("a web-side tracker preserves pending upgrades but excludes them from normal pending work", () => {
+test("a web-side tracker preserves pending upgrades and reads the same pending queue", () => {
   const tracker = new DownloadTracker();
   const sourceId = createTrackedJob(
     tracker,
@@ -1003,7 +1107,7 @@ test("a web-side tracker preserves pending upgrades but excludes them from norma
     assert.equal(tracker.getJob(upgradeId)?.status, "pending");
     assert.deepEqual(
       webTracker.peekPending(10).map((job) => job.id),
-      [pendingId],
+      [upgradeId, pendingId],
     );
   } finally {
     process.env.NODE_ENV = previousEnv;
@@ -1063,6 +1167,32 @@ test("a started worker keeps its process busy only while downloads are pending",
   } finally {
     worker.stop();
   }
+});
+
+test("a restarted download process starts the worker when an album grab hands tracks back", async (t) => {
+  const previousGroup = process.env.AURRAL_BACKGROUND_WORKER_GROUP;
+  process.env.AURRAL_BACKGROUND_WORKER_GROUP = "worker";
+  t.onTestFinished(() => {
+    if (previousGroup === undefined) delete process.env.AURRAL_BACKGROUND_WORKER_GROUP;
+    else process.env.AURRAL_BACKGROUND_WORKER_GROUP = previousGroup;
+  });
+  const worker = localDownloadWorker(workerModule.downloadWorker);
+  worker.stop();
+  const start = vi.mocked(worker.start);
+  start.mockClear();
+  const tracker = new DownloadTracker();
+  const jobId = createTrackedJob(
+    tracker,
+    { artistName: "The Band", trackName: "Song" },
+    "library",
+    { saved: true },
+  );
+
+  tracker.setDownloading(jobId);
+  tracker.releaseFromAlbumGrab(jobId, "Album file failed verification: missing-tracks");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  assert.equal(start.mock.calls.length, 1);
 });
 
 test("stopping the worker returns its downloads to the queue and leaves it stopped", async () => {
@@ -1239,7 +1369,7 @@ test("returns complete playlist job lists unless a caller explicitly limits them
   assert.equal(tracker.getByPlaylistType("large-static-playlist", 500).length, 500);
 });
 
-test("drops orphaned upgrade jobs on restart and updates every shared file reference", () => {
+test("keeps valid pending upgrade jobs on restart, drops orphaned ones, and updates every shared file reference", () => {
   const tracker = new DownloadTracker();
   const firstId = createTrackedJob(
     tracker,
@@ -1260,21 +1390,35 @@ test("drops orphaned upgrade jobs on restart and updates every shared file refer
   const upgradeId = tracker.addUpgradeJob(trackedJob(tracker, firstId));
   assert.ok(upgradeId);
   assert.equal(tracker.addUpgradeJob(trackedJob(tracker, secondId)), null);
-  const reloaded = new DownloadTracker();
-  assert.equal(reloaded.getJob(upgradeId), null);
-  const reloadedUpgradeId = reloaded.addUpgradeJob(trackedJob(reloaded, secondId));
-  assert.ok(reloadedUpgradeId);
 
-  const changed = reloaded.replaceFinalPath(
+  const reloaded = new DownloadTracker();
+  assert.equal(reloaded.getJob(upgradeId)?.status, "pending");
+  assert.equal(reloaded.addUpgradeJob(trackedJob(reloaded, secondId)), null);
+
+  const orphanSourceId = createTrackedJob(
+    reloaded,
+    { artistName: "Artist", trackName: "Orphan", albumName: "Album" },
+    "library",
+  );
+  reloaded.setDone(orphanSourceId, "/library/Orphan.mp3", "Album");
+  const orphanUpgradeId = requireFixture(
+    reloaded.addUpgradeJob(trackedJob(reloaded, orphanSourceId)),
+  );
+  reloaded.removeJob(orphanSourceId);
+  const afterOrphanReload = new DownloadTracker();
+  assert.equal(afterOrphanReload.getJob(orphanUpgradeId), null);
+  assert.equal(afterOrphanReload.getJob(upgradeId)?.status, "pending");
+
+  const changed = afterOrphanReload.replaceFinalPath(
     "/library/Song.mp3",
     "/library/Song.flac",
     { tier: "flac-standard", format: "flac", sampleRate: 44100, bitDepth: 16 },
-    reloadedUpgradeId,
+    upgradeId,
   );
   assert.equal(changed.length, 2);
-  assert.equal(reloaded.getJob(firstId)?.finalPath, "/library/Song.flac");
-  assert.equal(reloaded.getJob(firstId)?.downloadSource, "ytdlp");
-  assert.equal(reloaded.getJob(secondId)?.qualityTier, "flac-standard");
+  assert.equal(afterOrphanReload.getJob(firstId)?.finalPath, "/library/Song.flac");
+  assert.equal(afterOrphanReload.getJob(firstId)?.downloadSource, "ytdlp");
+  assert.equal(afterOrphanReload.getJob(secondId)?.qualityTier, "flac-standard");
 });
 
 test("a stored job reads as failed when it is done without a file or has an unknown status", () => {
@@ -1295,6 +1439,100 @@ test("a stored job reads as failed when it is done without a file or has an unkn
   assert.equal(reloaded.getJob(pathlessId)?.status, "failed");
   assert.equal(reloaded.getJob(unknownId)?.status, "failed");
   assert.equal(reloaded.getStats().failed, 2);
+});
+
+test("a Library file a flow re-searches is still on disk after the flow refreshes", async () => {
+  const { processPlaylistOperation } =
+    await import("../../backend/services/playlists/playlistOperations.ts");
+  const { playlistManager } = await import("../../backend/services/playlists/playlistManager.ts");
+  const { downloadDestinationForJob } =
+    await import("../../backend/services/downloadJobs/downloadOwnership.ts");
+  const { activatePlaylistDownloadGeneration } =
+    await import("../../backend/services/downloadJobs/downloadCancellation.ts");
+  const settings = dbOps.getSettings();
+  dbOps.updateSettings({
+    ...settings,
+    integrations: { ...settings.integrations, slskd: { enabled: true, url: "http://127.0.0.1:9" } },
+  });
+  const tracker = trackerModule.downloadTracker;
+  const root = resolveDownloadRoot();
+  const flow = flowPlaylistConfig.createFlow({ name: "Re-search Flow", size: 10 });
+  activatePlaylistDownloadGeneration(flow.id);
+  const album = path.join(root, "Artist", "Album");
+  const linked = path.join(album, "01 - Linked.flac");
+  const kept = path.join(album, "02 - Kept.flac");
+  await mkdir(album, { recursive: true });
+  await writeFile(linked, "library bytes");
+  await writeFile(kept, "library bytes");
+  const track = (trackName: string) => ({ artistName: "Artist", trackName, albumName: "Album" });
+  const link = createTrackedJob(tracker, track("Linked"), flow.id);
+  const control = createTrackedJob(tracker, track("Kept"), "library");
+  tracker.setDone(link, linked, "Album");
+  tracker.setDone(control, kept, "Album");
+
+  for (const [playlistId, jobId] of [
+    [flow.id, link],
+    ["library", control],
+  ]) {
+    await processPlaylistOperation({ kind: "static-playlist-research-track", playlistId, jobId });
+  }
+  const replacements = tracker
+    .getAll()
+    .filter((job) => job.upgradeForJobId === link || job.upgradeForJobId === control);
+  for (const replacement of replacements) {
+    const destination = path.join(
+      root,
+      downloadDestinationForJob(replacement),
+      `${replacement.trackName}.flac`,
+    );
+    await mkdir(path.dirname(destination), { recursive: true });
+    await writeFile(destination, "replacement bytes");
+    await finalizeQualityUpgradeSuccess(replacement, destination, null);
+  }
+  await playlistManager.weeklyReset([flow.id]);
+
+  assert.equal(await readFile(linked, "utf8"), "library bytes");
+  assert.deepEqual(
+    replacements.map((job) => job.upgradeForJobId),
+    [control],
+  );
+  const controlPath = requireFixture(tracker.getJob(control)?.finalPath);
+  assert.equal(path.dirname(controlPath), album);
+  assert.equal(await readFile(controlPath, "utf8"), "replacement bytes");
+
+  // Upgrades queued while the flow's job still had its own file, finishing after the job came to play a Library file.
+  const requeued = createTrackedJob(tracker, track("Requeued"), flow.id);
+  const flowCopy = path.join(root, "_flows", flow.id, "Artist", "Album", "Requeued.flac");
+  const libraryFile = path.join(album, "03 - Requeued.flac");
+  await writeFile(libraryFile, "library bytes");
+  const finishQueuedUpgrade = async (finishedAt: string) => {
+    tracker.setDone(requeued, flowCopy, "Album");
+    const queued = requireFixture(tracker.addUpgradeJob(tracker.getJob(requeued)));
+    tracker.setDone(requeued, libraryFile, "Album");
+    await finalizeQualityUpgradeSuccess(requireFixture(tracker.getJob(queued)), finishedAt, null);
+    assert.equal(tracker.getJob(queued), null);
+  };
+  const upgradeFile = path.join(path.dirname(flowCopy), "Requeued (2).flac");
+  await mkdir(path.dirname(upgradeFile), { recursive: true });
+  await writeFile(upgradeFile, "upgrade bytes");
+  await finishQueuedUpgrade(upgradeFile);
+  await assert.rejects(stat(upgradeFile), { code: "ENOENT" });
+
+  // A file the client filed in a read-only folder, or one imported in place, stays.
+  const { saveReadOnlyFolderPaths } = await import("../../backend/services/libraryFolders.ts");
+  const readOnly = path.join(path.dirname(root), "read-only");
+  const filed = path.join(readOnly, "Artist", "Album", "03 - Requeued.flac");
+  await mkdir(path.dirname(filed), { recursive: true });
+  await writeFile(filed, "filed bytes");
+  saveReadOnlyFolderPaths([readOnly]);
+  try {
+    await finishQueuedUpgrade(filed);
+    await finishQueuedUpgrade(libraryFile);
+  } finally {
+    saveReadOnlyFolderPaths([]);
+  }
+  assert.equal(await readFile(filed, "utf8"), "filed bytes");
+  assert.equal(await readFile(libraryFile, "utf8"), "library bytes");
 });
 
 test("finalizes an upgrade when optional quality metadata is absent, giving the job the upgrade's download details and leaving its Activity alone", async () => {
@@ -1372,7 +1610,8 @@ test("finalizes an upgrade when optional quality metadata is absent, giving the 
     const activity = activityIds.map((id) => dbOps.getAurralHistoryById(id));
     assert.ok(activity.every(Boolean), name);
     tracker.updateQuality(sourceId, { tier: "mp3-128", format: "mp3" });
-    tracker.markQualityUpgradeChecked(sourceId);
+    tracker.markQualityUpgradeChecked(sourceId, { missed: true });
+    assert.equal(tracker.getJob(sourceId)?.qualityUpgradeMisses, 1);
     assert.deepEqual(
       activityIds.map((id) => dbOps.getAurralHistoryById(id)),
       activity,
@@ -1388,6 +1627,7 @@ test("finalizes an upgrade when optional quality metadata is absent, giving the 
     assert.equal(tracker.getJob(upgradeId), null, name);
     assert.equal(tracker.getJob(sourceId)?.finalPath, finalPath, name);
     const reloaded = trackedJob(new DownloadTracker(), sourceId);
+    assert.equal(reloaded.qualityUpgradeMisses, 0);
     assert.deepEqual(
       {
         downloadSource: reloaded.downloadSource,
@@ -1417,6 +1657,26 @@ test("finalizes an upgrade when optional quality metadata is absent, giving the 
       name,
     );
   }
+});
+
+test("a quality refresh classifies a shared file after its first track is removed", async () => {
+  const tracker = trackerModule.downloadTracker;
+  const sharedPath = path.join(isolatedState.baseDir, "shared.flac");
+  const addDone = (trackName: string, playlistId: string, filePath: string) => {
+    const jobId = createTrackedJob(tracker, { artistName: "Artist", trackName }, playlistId);
+    assert.ok(jobId != null);
+    tracker.setDone(jobId, filePath, "Album");
+    return jobId;
+  };
+  addDone("Other", "library", path.join(isolatedState.baseDir, "other.flac"));
+  const removedId = addDone("Song", "library", sharedPath);
+  const keptId = addDone("Song", "discover", sharedPath);
+
+  const refresh = qualityProfileService.reclassifyQualityJobs();
+  tracker.removeJob(removedId);
+  await refresh;
+
+  assert.ok(tracker.getJob(keptId)?.qualityCheckedAt);
 });
 
 test("classifies a file outside the Library folder without making it eligible for upgrades, also when its read-only folder is the Library folder", async () => {
@@ -1520,6 +1780,115 @@ test("file reuse finds matching jobs across status changes, reloads, and removal
   assert.deepEqual(tracker.getDoneByTrackName(track.trackName), []);
 });
 
+test("album jobs are read by album MBID in any spelling through its indexes", () => {
+  const tracker = new DownloadTracker();
+  const releaseGroup = "a1111111-1111-4111-8111-111111111111";
+  const release = "b2222222-2222-4222-8222-222222222222";
+  const job = (trackName: string, albumMbid?: string) =>
+    createTrackedJob(tracker, { artistName: "Artist", trackName, albumMbid }, "library");
+  const first = job("One", releaseGroup);
+  const second = job("Two", release.toUpperCase());
+  const padded = job("Three", releaseGroup);
+  job("Other", "c3333333-3333-4333-8333-333333333333");
+  job("No album");
+  db.prepare("UPDATE download_jobs SET album_mbid = ? WHERE id = ?").run(
+    ` ${releaseGroup.toUpperCase()}\t`,
+    padded,
+  );
+
+  assert.deepEqual(
+    tracker
+      .getByAlbumMbids([` ${releaseGroup.toUpperCase()}`, release])
+      .map(({ id }) => id)
+      .toSorted(),
+    [first, second, padded].toSorted(),
+  );
+  assert.deepEqual(tracker.getByAlbumMbids([""]), []);
+
+  const sources: string[] = [];
+  const prototype = Reflect.getPrototypeOf(db.prepare("SELECT 1"));
+  assert.ok(prototype);
+  const all: unknown = Reflect.get(prototype, "all");
+  assert.ok(typeof all === "function");
+  Reflect.set(prototype, "all", function (this: { source: string }, ...args: unknown[]): unknown {
+    sources.push(this.source);
+    const result: unknown = Reflect.apply(all, this, args);
+    return result;
+  });
+  try {
+    tracker.getByAlbumMbids([releaseGroup]);
+  } finally {
+    Reflect.set(prototype, "all", all);
+  }
+  const [source] = sources;
+  assert.ok(source);
+  const plan = db
+    .prepare<[string], { detail: string }>(`EXPLAIN QUERY PLAN ${source}`)
+    .all(JSON.stringify([releaseGroup]))
+    .map(({ detail }) => detail);
+  assert.deepEqual(
+    plan.filter((detail) => /^SCAN download_jobs$/.test(detail)),
+    [],
+  );
+  assert.ok(plan.some((detail) => detail.includes("idx_download_jobs_album_key")));
+  assert.ok(plan.some((detail) => detail.includes("idx_download_jobs_unicode_album_mbid")));
+});
+
+test("lookups return only the jobs a caller names, oldest first", () => {
+  const tracker = new DownloadTracker();
+  const folder = path.resolve("/music/_flows/flow1");
+  const addJob = (trackName: string, playlistType: string) => {
+    const id = createTrackedJob(tracker, { artistName: "Band", trackName }, playlistType);
+    assert.ok(id != null);
+    return id;
+  };
+  const addDone = (trackName: string, playlistType: string, filePath: string) => {
+    const id = addJob(trackName, playlistType);
+    tracker.setDone(id, filePath, "Album");
+    return id;
+  };
+  const shared = path.join(folder, "Band", "Shared.flac");
+  const flowShared = addDone("Shared", "flow1", shared);
+  const before = addDone("Before", "flow1", path.resolve("/music/_flows/flow0/Before.flac"));
+  const inside = addDone("Inside", "library", path.join(folder, "\u{10FFFF}.flac"));
+  const sibling = addDone("Sibling", "flow1", path.resolve("/music/_flows/flow10/Sibling.flac"));
+  const dashed = addDone("Dashed", "flow1", path.resolve("/music/_flows/flow1-old/Dashed.flac"));
+  const libraryShared = addDone("Shared", "library", shared);
+  const failed = addJob("Failed", "flow1");
+  db.prepare("UPDATE download_jobs SET status = 'failed', final_path = ? WHERE id = ?").run(
+    shared,
+    failed,
+  );
+  const upgrade = tracker.addUpgradeJob(tracker.getJob(flowShared));
+  assert.ok(upgrade != null);
+  const waiting = addJob("Waiting", "library");
+  const fileless = addDone("Fileless", "library", shared);
+  db.prepare("UPDATE download_jobs SET final_path = NULL WHERE id = ?").run(fileless);
+  db.prepare("UPDATE download_jobs SET created_at = rowid").run();
+  const ids = (jobs: { id: string }[]) => jobs.map((job) => job.id);
+
+  assert.deepEqual(ids(tracker.getDoneInFolder(folder)), [flowShared, inside, libraryShared]);
+  assert.deepEqual(ids(tracker.getDoneByFinalPaths([shared, "/music/missing.flac"])), [
+    flowShared,
+    libraryShared,
+  ]);
+  assert.deepEqual(ids(tracker.getUpgradesForFiles([shared])), [upgrade]);
+  assert.deepEqual(ids(tracker.getWithUpgrades([flowShared, sibling])), [
+    flowShared,
+    sibling,
+    upgrade,
+  ]);
+  const done = [flowShared, before, inside, sibling, dashed, libraryShared];
+  assert.deepEqual(tracker.getDoneIds(), [...done].sort());
+  assert.deepEqual(ids(tracker.getDoneSummaries()), done);
+  assert.deepEqual(ids(tracker.getPlaylistSummaries("library", ["done", "pending"])).slice(0, 3), [
+    inside,
+    libraryShared,
+    waiting,
+  ]);
+  assert.deepEqual(ids(tracker.getByStatus("failed", "pending")).slice(0, 2), [failed, upgrade]);
+});
+
 test("Search all can retry a batch rolled back by SQLite", async () => {
   const tracker = trackerModule.downloadTracker;
   const worker = workerModule.downloadWorker;
@@ -1564,11 +1933,132 @@ test("an upgrade for a file blocks another upgrade from a job that shares the fi
     "library",
   );
   assert.ok(original != null && imported != null);
-  tracker.setDone(original, "/library/song.flac", "Album");
+  tracker.setDone(original, "/library/disc/../song.flac", "Album");
   tracker.setDone(imported, "/library/song.flac", "Album");
 
   const upgrade = tracker.addUpgradeJob(tracker.getJob(original));
   assert.equal(tracker.findActiveUpgradeJob(tracker.getJob(imported))?.id, upgrade);
   tracker.reconcileCommittedJobs();
   assert.equal(tracker.findActiveUpgradeJob(tracker.getJob(imported))?.id, upgrade);
+  assert.equal(tracker.clearCompleted(), 0);
+  assert.ok(tracker.getJob(original));
+  assert.ok(tracker.getJob(imported));
+});
+
+test("a flow track that plays a Library file is never the source of an upgrade or a replacement", () => {
+  const tracker = new DownloadTracker();
+  const flow = flowPlaylistConfig.createFlow({ name: "Linking Flow", size: 10 });
+  const root = resolveDownloadRoot();
+  const link = createTrackedJob(tracker, { artistName: "Artist", trackName: "Linked" }, flow.id);
+  const library = createTrackedJob(tracker, { artistName: "Artist", trackName: "Kept" }, "library");
+  tracker.setDone(link, path.join(root, "Artist", "Album", "01 - Linked.flac"), "Album");
+  tracker.setDone(library, path.join(root, "Artist", "Album", "02 - Kept.flac"), "Album");
+
+  assert.equal(tracker.addUpgradeJob(tracker.getJob(link)), null);
+  assert.equal(tracker.addReplacementSearchJob(tracker.getJob(link)), null);
+  assert.ok(tracker.addReplacementSearchJob(tracker.getJob(library)));
+
+  for (const folder of ["_flows", "aurral-weekly-flow"]) {
+    const id = createTrackedJob(tracker, { artistName: "Artist", trackName: folder }, flow.id);
+    tracker.setDone(id, path.join(root, folder, flow.id, "Artist", "Album", "Own.flac"), "Album");
+    const upgrade = tracker.addUpgradeJob(tracker.getJob(id));
+    assert.ok(upgrade, folder);
+    tracker.removeJob(upgrade);
+    assert.ok(tracker.addReplacementSearchJob(tracker.getJob(id)), folder);
+  }
+});
+
+test("newly added pending jobs queue behind a deferred job across connections", () => {
+  const tracker = new DownloadTracker();
+  const first = createTrackedJob(tracker, { artistName: "Artist", trackName: "First" }, "library");
+  const second = createTrackedJob(
+    tracker,
+    { artistName: "Artist", trackName: "Second" },
+    "library",
+  );
+  assert.ok(first && second);
+
+  assert.equal(tracker.deferPendingToBack(first, "Waiting"), true);
+  const third = createTrackedJob(tracker, { artistName: "Artist", trackName: "Third" }, "library");
+  assert.ok(third);
+
+  const otherDb = new Database(db.name);
+  try {
+    const fourth = "cross-conn-job";
+    const sameTime = tracker.getJob(first)!.createdAt;
+    otherDb
+      .prepare(
+        `INSERT INTO download_jobs (
+          id, artist_name, track_name, owner_id, owner_type, status, created_at, queue_rank, retry_cycle
+        ) VALUES (
+          ?, 'Artist', 'Fourth', 'library', 'library', 'pending', ?,
+          COALESCE((SELECT MAX(queue_rank) FROM download_jobs WHERE status = 'pending' AND manual_replacement_search = 0), 0) + 1,
+          0
+        )`,
+      )
+      .run(fourth, sameTime);
+
+    assert.deepEqual(
+      tracker.peekPending(10).map((job) => job.id),
+      [second, first, third, fourth],
+    );
+  } finally {
+    otherDb.close();
+  }
+});
+
+test("album upgrade fallback keeps siblings ahead of later albums and behind an explicit request", async () => {
+  dbOps.updateSettings({ integrations: { slskd: { enabled: true, url: "http://127.0.0.1:9" } } });
+  const tracker = new DownloadTracker({ enqueuePipeline: () => {} });
+  const upgrade = (trackName: string, trackNumber: number, albumMbid: string) => {
+    const id = requireFixture(
+      createTrackedJob(
+        tracker,
+        {
+          artistName: "The Band",
+          albumName: "Album",
+          albumMbid,
+          releaseMbid: albumMbid + "-release",
+          trackName,
+          trackNumber,
+        },
+        "library",
+      ),
+    );
+    tracker.setDone(id, "/library/" + albumMbid + "/" + trackName + ".mp3");
+    return requireFixture(tracker.addUpgradeJob(trackedJob(tracker, id)));
+  };
+  const first = upgrade("First", 1, "album-a");
+  const second = upgrade("Second", 2, "album-a");
+  const later = upgrade("Third", 1, "album-b");
+  const release = await albumRelease("album-a", ["First", "Second"]);
+  assert.equal(tracker.enqueueDownloadPipeline(first, { release }), true);
+  assert.equal(trackedJob(tracker, second).status, "downloading");
+  tracker.setDownloading(first);
+  const manual = upgrade("Fourth", 1, "album-c");
+  tracker.queueFirst([manual]);
+  tracker.releaseFromAlbumGrab(second);
+  assert.deepEqual(takeJobs(tracker, 3), [
+    "quality-upgrade:Fourth",
+    "quality-upgrade:Second",
+    "quality-upgrade:Third",
+  ]);
+  assert.equal(trackedJob(tracker, later).status, "downloading");
+});
+
+test("DownloadWorker.wake(0) schedules the loop immediately instead of waiting a cooldown", () => {
+  vi.useFakeTimers();
+  try {
+    const worker = new workerModule.DownloadWorker();
+    let ticks = 0;
+    worker.running = true;
+    worker.processLoop = () => {
+      ticks += 1;
+    };
+    worker.wake(0);
+    vi.advanceTimersByTime(10);
+    assert.equal(ticks, 1);
+  } finally {
+    vi.useRealTimers();
+  }
 });

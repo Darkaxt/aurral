@@ -9,9 +9,12 @@ import {
   isAuthRequiredByConfig,
   isCrossSite,
   isRecentlyAuthenticated,
-  resolveRequestUser,
-  resolveTokenUser,
+  resolveRequestAuth,
+  resolveTokenAuth,
 } from "../services/auth.ts";
+import { reauthRequiredPayload } from "../services/authMethods.ts";
+import { isBlockedForPluginUserAccess } from "../services/plugins/pluginUserTokens.ts";
+import { extractScopedBearerKey } from "../services/scopedKeys.ts";
 import type { AppEnv, RequestUser } from "./requestUser.ts";
 
 type SignedIn = AppEnv & { Variables: { user: RequestUser } };
@@ -19,20 +22,24 @@ type SignedIn = AppEnv & { Variables: { user: RequestUser } };
 const unauthorized = <E extends AppEnv>(c: Context<E>) =>
   c.json({ error: "Unauthorized", ...getUnauthorizedDetails(c.req.header("authorization")) }, 401);
 
+const readContextUser = (c: {
+  get: (key: "user") => RequestUser | undefined;
+}): RequestUser | undefined => c.get("user");
+
 export const requireAuth = createMiddleware<SignedIn>(async (c, next) => {
-  if (!c.get("user")) return unauthorized(c);
+  if (!readContextUser(c)) return unauthorized(c);
   await next();
 });
 
 export const requireAdmin = createMiddleware<SignedIn>(async (c, next) => {
-  if (c.get("user")?.role !== "admin") {
+  if (c.get("user").role !== "admin") {
     return c.json({ error: "Forbidden", message: "Admin access required" }, 403);
   }
   await next();
 });
 
 export const requireUserAccount = createMiddleware<SignedIn>(async (c, next) => {
-  const userId = Number(c.get("user")?.id);
+  const userId = Number(c.get("user").id);
   if (!Number.isSafeInteger(userId) || userId <= 0) {
     return c.json(
       {
@@ -45,11 +52,11 @@ export const requireUserAccount = createMiddleware<SignedIn>(async (c, next) => 
   await next();
 });
 
-export const requirePermission = (permission: Permission) =>
+export const requirePermission = (permission: Permission, alternative?: Permission) =>
   createMiddleware<SignedIn>(async (c, next) => {
-    const user = c.get("user");
+    const user = readContextUser(c);
     if (!user) return unauthorized(c);
-    if (!hasPermission(user, permission)) {
+    if (!hasPermission(user, permission) && !(alternative && hasPermission(user, alternative))) {
       return c.json({ error: "Forbidden", message: `Permission required: ${permission}` }, 403);
     }
     await next();
@@ -57,12 +64,10 @@ export const requirePermission = (permission: Permission) =>
 
 export const requireRecentAuth = (maxAgeMinutes?: number) =>
   createMiddleware<SignedIn>(async (c, next) => {
-    if (!c.get("user")) return unauthorized(c);
-    if (!isRecentlyAuthenticated(c.req.header("authorization"), maxAgeMinutes)) {
-      return c.json(
-        { error: "reauth_required", message: "Please confirm your credentials to continue" },
-        401,
-      );
+    const user = readContextUser(c);
+    if (!user) return unauthorized(c);
+    if (!isRecentlyAuthenticated(c.req.header("authorization"), maxAgeMinutes, c.get("session"))) {
+      return c.json(reauthRequiredPayload(user.id), 401);
     }
     await next();
   });
@@ -87,6 +92,13 @@ const openPaths = new Set([
   "/api/auth/oidc/exchange",
   "/api/auth/google/login",
   "/api/auth/google/exchange",
+  "/api/auth/hub/login",
+  "/api/auth/hub/callback",
+  "/api/auth/hub/exchange",
+  "/api/auth/hub/desktop/start",
+  "/api/auth/hub/desktop/complete",
+  "/api/auth/hub/direct/start",
+  "/api/auth/hub/direct/complete",
   "/api/mcp",
 ]);
 
@@ -111,11 +123,15 @@ const isConnectOpen = (method: string, path: string) =>
     (path.startsWith("/api/image-proxy/") || path.startsWith("/api/deezer/preview/")));
 
 const tokenPaths = [
+  /^\/api\/library\/file-downloads\/track\/[^/]+\/[^/]+$/i,
+  /^\/api\/library\/file-downloads\/album\/[^/]+$/i,
   /^\/api\/library\/stream\/[^/]+\/[^/]+$/i,
   /^\/api\/library\/file-stream\/[^/]+\/[^/]+$/i,
+  /^\/api\/lounge\/[^/]+\/stream\/[^/]+$/i,
   /^\/api\/playlists\/stream\/[^/]+$/i,
   /^\/api\/playlists\/staging-stream\/[^/]+$/i,
   /^\/api\/deezer\/preview$/i,
+  /^\/api\/previews$/i,
 ];
 
 const tokenArtworkPaths = [
@@ -134,35 +150,96 @@ const acceptsLinkToken = (method: string, path: string) =>
   tokenPaths.some((pattern) => pattern.test(path)) ||
   (method === "GET" && tokenArtworkPaths.some((pattern) => pattern.test(path)));
 
+const applyAuth = (
+  c: Context<AppEnv>,
+  auth: NonNullable<ReturnType<typeof resolveRequestAuth>>,
+) => {
+  c.set("user", auth.user);
+  if (auth.session) c.set("session", auth.session);
+  if (auth.pluginAuth) c.set("pluginAuth", auth.pluginAuth);
+  if (auth.localBypass) c.set("localBypass", true);
+  c.res.headers.set("Cross-Origin-Resource-Policy", "cross-origin");
+};
+
+const pluginUserAccessDenial = (
+  auth: ReturnType<typeof resolveRequestAuth>,
+  method: string,
+  path: string,
+): string | null => {
+  if (auth?.pluginAuth?.mode !== "user") return null;
+  if (isBlockedForPluginUserAccess(path)) {
+    return "Plugin listener access cannot use account security endpoints";
+  }
+  if (auth.pluginAuth.scope === "read" && method !== "GET" && method !== "HEAD") {
+    return "This plugin call only has read access";
+  }
+  return null;
+};
+
+const shouldApplyAuth = (
+  auth: ReturnType<typeof resolveRequestAuth>,
+  crossSite: boolean,
+  linkToken: boolean,
+): auth is NonNullable<ReturnType<typeof resolveRequestAuth>> =>
+  Boolean(auth && (auth.user.id > 0 || crossSite || linkToken || isAuthRequiredByConfig()));
+
+const resolveAuthenticatedOrForbid = (
+  c: Context<AppEnv>,
+  auth: ReturnType<typeof resolveRequestAuth>,
+) => {
+  const denied = pluginUserAccessDenial(auth, c.req.method, c.req.path);
+  if (denied) return c.json({ error: "Forbidden", message: denied }, 403);
+  if (auth) applyAuth(c, auth);
+  return null;
+};
+
+function rejectUnauthenticated(
+  c: Context<AppEnv>,
+  sameSiteApi: boolean,
+  crossSite: boolean,
+  linkToken: boolean,
+) {
+  if (sameSiteApi && !isAuthRequiredByConfig()) return null;
+  if (crossSite || !linkToken) return unauthorized(c);
+  return null;
+}
+
+const isTriageLogRequest = (method: string, path: string) =>
+  (method === "GET" &&
+    (path === "/api/logs" || path === "/api/logs/problems" || path === "/api/logs/export")) ||
+  (method === "POST" && path === "/api/logs/fresh");
+
+const hasTriageBearer = (c: Context<AppEnv>) =>
+  Boolean(extractScopedBearerKey("triage", c.req.header("authorization")));
+
 export const authenticate = createMiddleware<AppEnv>(async (c, next) => {
   const { method, path } = c.req;
   if (!path.startsWith("/api") || isOpen(method, path)) return next();
+  if (isTriageLogRequest(method, path) && hasTriageBearer(c)) return next();
   const credentials = requestCredentials(c);
   const crossSite = isCrossSite(credentials);
   const linkToken = acceptsLinkToken(method, path);
-  if (!crossSite && !linkToken) {
-    if (path.startsWith("/api/onboarding") && !dbOps.getSettings().onboardingComplete) {
-      return next();
-    }
-    if (!isAuthRequiredByConfig()) return next();
-  }
-  const user = linkToken ? resolveTokenUser(credentials) : resolveRequestUser(credentials);
-  if (user) {
-    c.set("user", user);
-    c.res.headers.set("Cross-Origin-Resource-Policy", "cross-origin");
-  } else if (crossSite || !linkToken) return unauthorized(c);
+  const sameSiteApi = !crossSite && !linkToken;
+  if (sameSiteApi && !dbOps.getSettings().onboardingComplete) return next();
+  const auth = linkToken ? resolveTokenAuth(credentials) : resolveRequestAuth(credentials);
+  const blocked = shouldApplyAuth(auth, crossSite, linkToken)
+    ? resolveAuthenticatedOrForbid(c, auth)
+    : rejectUnauthenticated(c, sameSiteApi, crossSite, linkToken);
+  if (blocked) return blocked;
   return next();
 });
 
 export const authenticateConnect = createMiddleware<AppEnv>(async (c, next) => {
   const { method, path } = c.req;
   if (!path.startsWith("/api") || isConnectOpen(method, path)) return next();
+  if (isTriageLogRequest(method, path) && hasTriageBearer(c)) return next();
   const credentials = requestCredentials(c);
   const linkToken = acceptsLinkToken(method, path);
-  const user = linkToken ? resolveTokenUser(credentials) : resolveRequestUser(credentials);
-  if (user) {
-    c.set("user", user);
-    c.res.headers.set("Cross-Origin-Resource-Policy", "cross-origin");
+  const auth = linkToken ? resolveTokenAuth(credentials) : resolveRequestAuth(credentials);
+  if (auth) {
+    const denied = pluginUserAccessDenial(auth, method, path);
+    if (denied) return c.json({ error: "Forbidden", message: denied }, 403);
+    applyAuth(c, auth);
     return next();
   }
   return unauthorized(c);

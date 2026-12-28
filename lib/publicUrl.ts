@@ -56,7 +56,8 @@ const stripBrackets = (hostname: string) => {
 };
 
 export const isPrivateHostname = (hostname: string) => {
-  const normalized = stripBrackets(hostname);
+  const raw = stripBrackets(hostname);
+  const normalized = raw.endsWith(".") ? raw.slice(0, -1) : raw;
   if (!normalized) return true;
   if (
     normalized === "localhost" ||
@@ -94,8 +95,3 @@ export async function resolvePublicUrl(value: string) {
   const pinned: [typeof first, ...(typeof first)[]] = [first, ...rest];
   return { url: value, addresses: pinned };
 }
-
-export const assertPublicUrl = async (value: string) => {
-  await resolvePublicUrl(value);
-  return value;
-};

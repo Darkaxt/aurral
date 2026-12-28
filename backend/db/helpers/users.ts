@@ -1,8 +1,10 @@
+import { DEFAULT_PERMISSIONS } from "../../../lib/permissions.ts";
+export type { Permission } from "../../../lib/permissions.ts";
 import crypto from "crypto";
 import * as v from "valibot";
 import { db, dbHelpers } from "../../config/db-sqlite.ts";
 import { decryptWithKey, encryptWithKey } from "../../config/encryption.ts";
-import { dbOps, getSettingsEncryptionKey } from "./settings.ts";
+import { settingsOps as dbOps, getSettingsEncryptionKey } from "./settings.ts";
 import type { UsersRow } from "../rows.ts";
 
 export type UserPermissions = Record<string, unknown>;
@@ -45,9 +47,15 @@ const getUserByIdStmt = db.prepare<[number], UsersRow>("SELECT * FROM users WHER
 const getUserAuthByIdStmt = db.prepare<[number], UserAuthRow>(
   "SELECT id, username, role, permissions, status, is_protected, role_source FROM users WHERE id = ?",
 );
+const getUsernamesByIdsStmt = db.prepare<[string], Pick<UsersRow, "id" | "username">>(
+  "SELECT id, username FROM users WHERE id IN (SELECT value FROM json_each(?))",
+);
+const getSingleUserStmt = db.prepare<[], UsersListRow>(
+  "SELECT id, username, role, permissions, status, is_protected, role_source, has_local_password FROM users LIMIT 2",
+);
 const countUsersStmt = db.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM users");
 const insertUserStmt = db.prepare(
-  "INSERT INTO users (username, password_hash, subsonic_password, role, permissions, has_local_password, is_protected) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  "INSERT INTO users (username, password_hash, subsonic_password, role, permissions, has_local_password, is_protected, supporter_prompt_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
 );
 const updateUserStmt = db.prepare(
   "UPDATE users SET username = ?, password_hash = ?, subsonic_password = ?, role = ?, permissions = ?, status = ?, role_source = ?, has_local_password = ? WHERE id = ?",
@@ -67,19 +75,13 @@ const updateApiKeyStmt = db.prepare<[string, string, number]>(
 const getUserAuthByApiKeyHashStmt = db.prepare<[string], UserAuthRow>(
   "SELECT id, username, role, permissions, status, is_protected, role_source FROM users WHERE api_key_hash = ?",
 );
+const supporterPromptStmt = db.prepare<[number], Pick<UsersRow, "supporter_prompt_at">>(
+  "SELECT supporter_prompt_at FROM users WHERE id = ?",
+);
+const setSupporterPromptStmt = db.prepare<[number | null, number]>(
+  "UPDATE users SET supporter_prompt_at = ? WHERE id = ? AND supporter_prompt_at IS NOT NULL",
+);
 const deleteUserStmt = db.prepare("DELETE FROM users WHERE id = ?");
-
-const DEFAULT_PERMISSIONS = {
-  accessPlaylists: false,
-  addArtist: true,
-  addAlbum: true,
-  changeMonitoring: false,
-  deleteArtist: false,
-  deleteAlbum: false,
-  deleteTrack: false,
-};
-
-export type Permission = keyof typeof DEFAULT_PERMISSIONS | "accessSettings";
 
 function newUserPermissions() {
   const configured = dbOps.getSettings().security.defaultPermissions ?? {};
@@ -101,8 +103,11 @@ function decryptSubsonicPassword(value: string | null | undefined) {
 
 const hashApiKey = (key: string) => crypto.createHash("sha256").update(key).digest("hex");
 
-function parseStoredPermissions(raw: string | null | undefined): UserPermissions {
-  const stored = dbHelpers.readJSON(v.record(v.string(), v.unknown()), raw, "users.permissions");
+const permissionsSchema = v.record(v.string(), v.unknown());
+
+export function parseStoredPermissions(raw: string | null | undefined): UserPermissions {
+  if (!raw) return { ...DEFAULT_PERMISSIONS };
+  const stored = dbHelpers.readJSON(permissionsSchema, raw, "users.permissions");
   if (!stored) return { ...DEFAULT_PERMISSIONS };
   return Object.fromEntries(Object.entries(stored).map(([key, value]) => [key, value === true]));
 }
@@ -121,6 +126,13 @@ function toUserAuth(row: UserAuthRow | undefined) {
 }
 
 export const userOps = {
+  showSupporterPrompt(userId: number) {
+    const scheduled = supporterPromptStmt.get(userId)?.supporter_prompt_at;
+    return scheduled != null && scheduled <= Date.now();
+  },
+  dismissSupporterPrompt(userId: number, reminder: "later" | "never") {
+    setSupporterPromptStmt.run(reminder === "later" ? Date.now() + 30 * 86_400_000 : null, userId);
+  },
   getDefaultPermissions() {
     return { ...DEFAULT_PERMISSIONS };
   },
@@ -137,6 +149,18 @@ export const userOps = {
       isProtected: !!row.is_protected,
       roleSource: row.role_source || "local",
       hasLocalPassword: !!row.has_local_password,
+    };
+  },
+  getUserCredentialsByUsername(username: string) {
+    const row = getUserByUsernameStmt.get(String(username).trim().toLowerCase());
+    if (!row || (row.status || "active") !== "active") return null;
+    return {
+      id: row.id,
+      username: row.username,
+      role: row.role || "user",
+      permissions: parseStoredPermissions(row.permissions),
+      passwordHash: row.password_hash,
+      subsonicPassword: decryptSubsonicPassword(row.subsonic_password),
     };
   },
   getUserById(id: number | string | null | undefined) {
@@ -156,6 +180,15 @@ export const userOps = {
   },
   getUserAuthById(id: number | string) {
     return toUserAuth(getUserAuthByIdStmt.get(parseInt(String(id), 10)));
+  },
+  getUsernamesByIds(ids: readonly number[]) {
+    const names = new Map<number, string>();
+    const uniqueIds = [...new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))];
+    if (!uniqueIds.length) return names;
+    for (const row of getUsernamesByIdsStmt.all(JSON.stringify(uniqueIds))) {
+      if (row.username) names.set(row.id, row.username);
+    }
+    return names;
   },
   getUserAuthByApiKey(key: string) {
     return toUserAuth(getUserAuthByApiKeyHashStmt.get(hashApiKey(key)));
@@ -187,7 +220,26 @@ export const userOps = {
     return true;
   },
   countUsers() {
-    return countUsersStmt.get()!.count;
+    return countUsersStmt.get()?.count ?? 0;
+  },
+  getSingleUser() {
+    const rows = getSingleUserStmt.all();
+    const sole = rows.length === 1 ? rows[0] : null;
+    return {
+      count: rows.length,
+      user: sole
+        ? {
+            id: sole.id,
+            username: sole.username,
+            role: sole.role || "user",
+            permissions: parseStoredPermissions(sole.permissions),
+            status: sole.status || "active",
+            isProtected: !!sole.is_protected,
+            roleSource: sole.role_source || "local",
+            hasLocalPassword: !!sole.has_local_password,
+          }
+        : null,
+    };
   },
   getAllUsers() {
     const rows = getAllUsersStmt.all();
@@ -223,9 +275,10 @@ export const userOps = {
         dbHelpers.stringifyJSON(perms),
         hasLocalPassword ? 1 : 0,
         isProtected ? 1 : 0,
+        Date.now() + 14 * 86_400_000,
       );
       return {
-        id: result.lastInsertRowid as number,
+        id: Number(result.lastInsertRowid),
         username: un,
         role,
         permissions: perms,
@@ -242,26 +295,25 @@ export const userOps = {
     const existing = userOps.getUserById(id);
     const existingRow = getUserByIdStmt.get(parseInt(String(id), 10));
     if (!existing || !existingRow) return null;
+    const resolveSubsonicPassword = () => {
+      if (data.subsonicPassword !== undefined) {
+        return encryptSubsonicPassword(data.subsonicPassword) ?? null;
+      }
+      if (data.passwordHash !== undefined && data.passwordHash !== existing.passwordHash) {
+        return null;
+      }
+      return existingRow.subsonic_password || null;
+    };
     const username = data.username !== undefined ? String(data.username).trim() : existing.username;
-    const passwordHash =
-      data.passwordHash !== undefined ? data.passwordHash : existing.passwordHash;
-    const passwordHashChanged =
-      data.passwordHash !== undefined && data.passwordHash !== existing.passwordHash;
-    const subsonicPassword =
-      data.subsonicPassword !== undefined
-        ? encryptSubsonicPassword(data.subsonicPassword)
-        : passwordHashChanged
-          ? null
-          : existingRow.subsonic_password || null;
-    const role = data.role !== undefined ? data.role : existing.role;
-    const permissions =
-      data.permissions !== undefined
-        ? { ...DEFAULT_PERMISSIONS, ...data.permissions }
-        : existing.permissions;
-    const status = data.status !== undefined ? data.status : existing.status;
-    const roleSource = data.roleSource !== undefined ? data.roleSource : existing.roleSource;
-    const hasLocalPassword =
-      data.hasLocalPassword !== undefined ? !!data.hasLocalPassword : existing.hasLocalPassword;
+    const passwordHash = data.passwordHash ?? existing.passwordHash;
+    const subsonicPassword = resolveSubsonicPassword();
+    const role = data.role ?? existing.role;
+    const permissions = data.permissions
+      ? { ...existing.permissions, ...data.permissions }
+      : existing.permissions;
+    const status = data.status ?? existing.status;
+    const roleSource = data.roleSource ?? existing.roleSource;
+    const hasLocalPassword = data.hasLocalPassword ?? existing.hasLocalPassword;
     try {
       updateUserStmt.run(
         username.toLowerCase(),

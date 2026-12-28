@@ -1,3 +1,5 @@
+import { FAVORITE_FILTERS } from "../../../../lib/favoriteFilter.ts";
+import { favoritePage } from "../../../services/favoritePage.ts";
 import { Hono, type Context } from "hono";
 import { createFactory } from "hono/factory";
 import * as v from "valibot";
@@ -10,45 +12,60 @@ import { sendFile } from "../../../services/fileResponses.ts";
 import { getLibraryArtwork, type LibraryArtworkKind } from "../../../services/libraryArtwork.ts";
 import { sendViaNode } from "../../shared/sendViaNode.ts";
 import {
+  getLibraryArtistIdentity,
   getLibraryFavoriteTargetKeys,
+  getLibraryHome,
   getLibraryPage,
   LIBRARY_VIEW,
 } from "../../../services/libraryQueryService.ts";
+import { getArtistAppearsOnTracks } from "../../../services/queueTracks.ts";
 import {
   getLibraryStars,
   getLibraryFavorites,
+  getTrackFavorites,
   restoreStars,
   starMany,
   unstarMany,
 } from "../../../services/subsonicLibraryService.ts";
 import {
+  forgetUnfinishedFullScan,
   getLibraryScanStatus,
   getScheduledLibraryScanJobId,
+  getUnfinishedFullScan,
   scheduleLibraryItemScan,
   scheduleLibraryScan,
 } from "../../../services/libraryScanWorker.ts";
 import { asAppError } from "../../../../lib/errors.ts";
 import { LIBRARY_STATUSES } from "../../../../lib/libraryStatus.ts";
 import { getLibraryArtistPlays } from "../../../services/artistListening.ts";
-import { toPublicLibrary, toPublicLibraryPage } from "../../../services/publicLibrary.ts";
+import {
+  toPublicLibrary,
+  toPublicLibraryHome,
+  toPublicLibraryPage,
+} from "../../../services/publicLibrary.ts";
 
-export function resolveAvailableOnly(queryValue: unknown) {
+function resolveAvailableOnly(queryValue: unknown) {
   if (queryValue === "true") return true;
   if (queryValue === "false") return false;
   return LIBRARY_VIEW;
 }
 
-async function sendLibraryArtwork(c: Context<AppEnv>, kind: LibraryArtworkKind, id: string) {
+async function sendLibraryArtwork(
+  c: Context<AppEnv>,
+  kind: LibraryArtworkKind,
+  id: string,
+  query: { v?: string; w?: string },
+) {
   if (!c.var.user && isAuthRequiredByConfig()) return c.json({ error: "Unauthorized" }, 401);
   const notFound = () => {
     c.header("Cache-Control", "private, max-age=300");
     return c.json({ error: "Artwork not found" }, 404);
   };
-  const artwork = await getLibraryArtwork(kind, id).catch(() => null);
+  const artwork = await getLibraryArtwork(kind, id, Number(query.w)).catch(() => null);
   if (!artwork) return notFound();
   c.header(
     "Cache-Control",
-    c.req.query("v") ? "private, max-age=31536000, immutable" : "private, max-age=3600",
+    query.v ? "private, max-age=31536000, immutable" : "private, max-age=3600",
   );
   return (
     (await sendViaNode(c, sendFile, artwork.filePath, {
@@ -58,9 +75,12 @@ async function sendLibraryArtwork(c: Context<AppEnv>, kind: LibraryArtworkKind, 
   );
 }
 
+const coverQuery = v.object({ v: v.optional(v.string()), w: v.optional(v.string()) });
+
 const libraryItemId = v.pipe(v.number(), v.integer(), v.minValue(1));
 const refreshInput = v.object({
   mode: v.optional(v.picklist(["quick", "full"])),
+  fresh: v.optional(v.boolean()),
   albumId: v.optional(libraryItemId),
   artistId: v.optional(libraryItemId),
 });
@@ -82,6 +102,16 @@ const pageQuery = v.object({
   compact: v.optional(v.string()),
 });
 
+const trackFavoritesQuery = v.object({
+  ids: v.pipe(
+    v.string(),
+    v.maxLength(4250),
+    v.transform((ids) => ids.split(",")),
+    v.array(v.pipe(v.string(), v.digits(), v.toNumber(), v.safeInteger(), v.minValue(1))),
+    v.maxLength(250),
+  ),
+});
+
 const favoritesInput = v.object({
   ids: v.optional(v.array(v.string())),
   starred: v.optional(v.boolean()),
@@ -93,45 +123,107 @@ const restoreInput = v.object({
   favorites: v.optional(v.array(v.object({ id: v.string(), starredAt: v.number() }))),
 });
 
-const libraryPage = factory.createHandlers(noCache, validate("query", pageQuery), (c) => {
-  const user = c.var.user;
+const homeQuery = v.object({
+  compact: v.optional(v.string()),
+  source: v.optional(v.string()),
+  limit: v.optional(v.string()),
+});
+
+function buildLibraryHomePayload(
+  user: AppEnv["Variables"]["user"],
+  options: { source?: string; limit?: number; compact: boolean },
+) {
+  const stars = getLibraryStars(user);
+  return toPublicLibraryHome(
+    getLibraryHome({
+      ...options,
+      userId: user?.id ?? null,
+    }),
+    user ? stars.keys : null,
+  );
+}
+
+const libraryHome = factory.createHandlers(noCache, validate("query", homeQuery), (c) => {
   const query = c.req.valid("query");
   try {
-    const stars = getLibraryStars(user);
-    const kind = query.kind?.trim() ?? "";
-    const pageSize = query.pageSize === undefined ? NaN : Number(query.pageSize);
-    if (!kind || !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 100) {
-      return c.json({ error: "kind and pageSize (1-100) are required" }, 400);
+    const parsedLimit = query.limit === undefined ? undefined : Number(query.limit);
+    if (
+      parsedLimit !== undefined &&
+      (!Number.isSafeInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100)
+    ) {
+      return c.json({ error: "limit must be between 1 and 100" }, 400);
     }
-    const page = toPublicLibraryPage(
-      getLibraryPage({
+    return c.json(
+      buildLibraryHomePayload(c.var.user, {
         source: query.source,
-        availableOnly: resolveAvailableOnly(query.availableOnly),
-        kind,
-        page: query.page,
-        pageSize,
-        query: query.query,
-        genre: query.genre,
-        status: query.status,
-        sort: query.sort,
-        direction: query.direction,
-        artistId: query.artistId,
-        albumId: query.albumId,
-        userId: user?.id ?? null,
-        favorites: query.favorite ? stars.favorites : null,
+        limit: parsedLimit,
+        compact: query.compact === "true",
       }),
-      user ? stars.keys : null,
+      200,
     );
-    if (query.compact !== "true" || page.kind === "genres") return c.json(page, 200);
+  } catch (error) {
+    const failure = asAppError(error);
+    if (failure?.message.startsWith("Unsupported library source:")) {
+      return c.json({ error: failure.message }, 400);
+    }
+    return c.json({ error: "Failed to query library home", message: failure?.message }, 500);
+  }
+});
+
+function parseLibraryPageQuery(query: v.InferOutput<typeof pageQuery>) {
+  const kind = query.kind?.trim() ?? "";
+  const pageSize = query.pageSize === undefined ? NaN : Number(query.pageSize);
+  if (!kind || !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 100) return null;
+  return { kind, pageSize, compact: query.compact === "true" && kind !== "genres" };
+}
+
+const isUnsupportedLibraryQueryError = (message: string | undefined) =>
+  Boolean(
+    message?.startsWith("Unsupported library source:") ||
+    message?.startsWith("Unsupported library page kind:"),
+  );
+
+const fetchPublicLibraryPage = (
+  query: v.InferOutput<typeof pageQuery>,
+  user: AppEnv["Variables"]["user"],
+  parsed: NonNullable<ReturnType<typeof parseLibraryPageQuery>>,
+) => {
+  const stars = getLibraryStars(user);
+  return toPublicLibraryPage(
+    getLibraryPage({
+      source: query.source,
+      availableOnly: resolveAvailableOnly(query.availableOnly),
+      kind: parsed.kind,
+      page: query.page,
+      pageSize: parsed.pageSize,
+      query: query.query,
+      genre: query.genre,
+      status: query.status,
+      sort: query.sort,
+      direction: query.direction,
+      artistId: query.artistId,
+      albumId: query.albumId,
+      userId: user?.id ?? null,
+      favorites: query.favorite ? stars.favorites : null,
+      includeGenres: !parsed.compact,
+    }),
+    user ? stars.keys : null,
+  );
+};
+
+const libraryPage = factory.createHandlers(noCache, validate("query", pageQuery), (c) => {
+  try {
+    const query = c.req.valid("query");
+    const parsed = parseLibraryPageQuery(query);
+    if (!parsed) return c.json({ error: "kind and pageSize (1-100) are required" }, 400);
+    const page = fetchPublicLibraryPage(query, c.var.user, parsed);
+    if (!parsed.compact || page.kind === "genres") return c.json(page, 200);
     const { items, genres, ...compactPage } = page;
     return c.json(compactPage, 200);
   } catch (error) {
     const failure = asAppError(error);
-    if (
-      failure?.message.startsWith("Unsupported library source:") ||
-      failure?.message.startsWith("Unsupported library page kind:")
-    ) {
-      return c.json({ error: failure.message }, 400);
+    if (isUnsupportedLibraryQueryError(failure?.message)) {
+      return c.json({ error: failure?.message ?? "Invalid library query" }, 400);
     }
     return c.json({ error: "Failed to query library", message: failure?.message }, 500);
   }
@@ -139,26 +231,52 @@ const libraryPage = factory.createHandlers(noCache, validate("query", pageQuery)
 
 export default new Hono<AppEnv>()
   .basePath("/library")
-  .get("/albums/:albumId/cover", (c) => sendLibraryArtwork(c, "album", c.req.param("albumId")))
-  .get("/artists/:artistId/cover", (c) => sendLibraryArtwork(c, "artist", c.req.param("artistId")))
+  .get("/albums/:albumId/cover", validate("query", coverQuery), (c) =>
+    sendLibraryArtwork(c, "album", c.req.param("albumId"), c.req.valid("query")),
+  )
+  .get("/artists/:artistId/cover", validate("query", coverQuery), (c) =>
+    sendLibraryArtwork(c, "artist", c.req.param("artistId"), c.req.valid("query")),
+  )
   .get("/artists/:artistId/plays", requireAuth, noCache, (c) => {
     const plays = getLibraryArtistPlays(c.var.user.id, Number(c.req.param("artistId")));
     if (plays === null) return c.json({ error: "Artist not found" }, 404);
     return c.json({ plays }, 200);
   })
+  .get("/artists/:artistId/appearances", noCache, (c) => {
+    const artist = getLibraryArtistIdentity(Number(c.req.param("artistId")));
+    if (!artist) return c.json({ error: "Artist not found" }, 404);
+    return c.json(
+      {
+        tracks: getArtistAppearsOnTracks({
+          artistId: artist.id,
+          mbid: artist.mbid,
+          name: artist.name,
+          revision: artist.revision,
+        }),
+      },
+      200,
+    );
+  })
   .post("/refresh", requireAuth, validate("json", refreshInput), (c) => {
-    const { mode, albumId, artistId } = c.req.valid("json");
-    const jobId = albumId
-      ? scheduleLibraryItemScan({ albumId })
-      : artistId
-        ? scheduleLibraryItemScan({ artistId })
-        : scheduleLibraryScan({ force: mode === "full" });
+    const { mode, fresh, albumId, artistId } = c.req.valid("json");
+    if (mode === "full" && fresh === true && !albumId && !artistId) forgetUnfinishedFullScan();
+    let jobId: number | null;
+    if (albumId) jobId = scheduleLibraryItemScan({ albumId });
+    else if (artistId) jobId = scheduleLibraryItemScan({ artistId });
+    else jobId = scheduleLibraryScan({ force: mode === "full" });
     if (jobId === null) return c.json({ error: "No files to rescan" }, 404);
     return c.json({ queued: true, jobId, status: getLibraryScanStatus(jobId) }, 202);
   })
   .get("/refresh", requireAuth, noCache, (c) => {
     const jobId = getScheduledLibraryScanJobId();
-    return c.json({ jobId, status: jobId == null ? null : getLibraryScanStatus(jobId) }, 200);
+    return c.json(
+      {
+        jobId,
+        status: jobId == null ? null : getLibraryScanStatus(jobId),
+        unfinishedFullScan: getUnfinishedFullScan(),
+      },
+      200,
+    );
   })
   .get("/refresh/:jobId", requireAuth, noCache, (c) => {
     const status = getLibraryScanStatus(c.req.param("jobId"));
@@ -167,7 +285,32 @@ export default new Hono<AppEnv>()
     }
     return c.json(status, 200);
   })
+  .get("/home", ...libraryHome)
   .get("/", ...libraryPage)
+  .get(
+    "/favorites/page",
+    requireAuth,
+    requireUserAccount,
+    noCache,
+    validate(
+      "query",
+      v.object({
+        type: v.optional(v.picklist(FAVORITE_FILTERS), "all"),
+        direction: v.optional(v.picklist(["asc", "desc"]), "asc"),
+        page: v.optional(v.string()),
+        pageSize: v.optional(v.string()),
+      }),
+    ),
+    (c) => c.json(favoritePage(c.var.user, c.req.valid("query")), 200),
+  )
+  .get(
+    "/favorites/tracks",
+    requireAuth,
+    requireUserAccount,
+    noCache,
+    validate("query", trackFavoritesQuery),
+    (c) => c.json(getTrackFavorites(c.var.user, c.req.valid("query").ids), 200),
+  )
   .get("/favorites", requireAuth, noCache, (c) => {
     const { library, ...favorites } = getLibraryFavorites(c.var.user);
     return c.json({ ...favorites, library: toPublicLibrary(library) }, 200);

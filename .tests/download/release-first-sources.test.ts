@@ -7,6 +7,7 @@ import {
   ytdlpResult,
 } from "./fixtures.ts";
 import type { PipelinePayload } from "../../backend/services/downloadPipeline.ts";
+import { pipelinePayloadSchema } from "../../backend/services/pipelinePayloadSchema.ts";
 import type { StoredIntegrations } from "../../backend/db/helpers/settings.ts";
 import type { TestContext } from "vite-plus/test";
 import { createTrackedJob, trackedJob } from "./fixtures.ts";
@@ -34,7 +35,6 @@ const [
     buildNextSourcePayload,
     enqueuePendingJobsWithoutBatch,
     failPipelineJob,
-    pipelinePayloadSchema,
   },
   { prowlarrClient },
   { downloadWorker: workerInstance, DownloadWorker },
@@ -50,6 +50,7 @@ const [
   { denyBlockedJob },
   { retryTrackDownload },
   { playlistManager },
+  { SourceBusyError },
 ] = await setupIsolatedBackend(
   "release-first-sources",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -71,6 +72,7 @@ const [
   () => import("../../backend/services/downloadJobs/blockedJobReview.ts"),
   () => import("../../backend/services/albumJobs.ts"),
   () => import("../../backend/services/playlists/playlistManager.ts"),
+  () => import("../../backend/services/download/downloadSource.ts"),
 );
 const downloadWorker = localDownloadWorker(workerInstance);
 
@@ -471,6 +473,43 @@ test("a track request searches yt-dlp ranked first before its release, and never
   });
 });
 
+test("a track request YouTube limits goes on to its release and Soulseek, then waits for YouTube off the search slots", async (t) => {
+  const sources = useQuickSources();
+  const retryAt = Date.now() + 15 * 60 * 1000;
+  sources.ytdlpSearch.mockImplementation(async () => {
+    throw new SourceBusyError("YouTube is limiting downloads right now", retryAt);
+  });
+  const group = album("limited", "Limited Band", [
+    { id: "limited-release", tracks: ["First", "Second", "Third"] },
+  ]);
+  await serveGroups(t, [group]);
+  const [track] = libraryJobs(group, ["Second"]);
+  assert.ok(track !== undefined);
+  await downloadWorker.processJob(trackedJob(downloadTracker, track));
+
+  let payload: PipelinePayload | null = claimQueued(track);
+  for (let step = 0; step < 60 && payload?.phase !== "waiting"; step += 1) {
+    sources.albumStep = payload?.albumGrab === true;
+    payload = await processPipelinePayload(payload);
+  }
+  assert.ok(payload?.delaySeconds);
+  assert.deepEqual([payload.source, payload.phase], ["ytdlp", "waiting"]);
+  assert.deepEqual(sources.searched(), ["soulseek album", "soulseek track"]);
+  assert.equal(storedRequest(track).quick_searched_sources, "[]");
+  assert.equal(trackedJob(downloadTracker, track).status, "downloading");
+
+  sources.ytdlpSearch.mockImplementation(async () => [
+    ytdlpResult({
+      id: "found",
+      title: "Limited Band - Second",
+      channel: "Limited Band - Topic",
+      durationSec: 200,
+    }),
+  ]);
+  const found = await processPipelinePayload(payload);
+  assert.deepEqual([found?.phase, found?.delaySeconds], ["download", 0]);
+});
+
 test("a track request starts on its release as before when an album source ranks above yt-dlp", async (t) => {
   const sources = useQuickSources();
   useSources({
@@ -589,6 +628,106 @@ test("an album request whose tracks the Library or a read-only folder already ha
   );
   assert.deepEqual(queuedFor([pending, failed]), []);
   assert.equal(scheduleScanLibrary.mock.calls.length, 0);
+});
+
+test("a retried playlist track uses the Library's copy on another album, and an album request does not", async (t) => {
+  useSources({ slskd: { enabled: true, url: "http://127.0.0.1:9" } });
+  const group = album("millennium", "Kate Bush", [
+    { id: "millennium-release", tracks: ["Running Up That Hill"] },
+  ]);
+  await serveGroups(t, [group]);
+  const filePath = path.join(state.baseDir, "music", "Kate Bush", "Hounds", "01.flac");
+  await mkdir(path.dirname(filePath), { recursive: true });
+  await writeFile(filePath, "audio");
+  const artist = libraryStore.upsertLibraryArtist({ identityKey: "name:kate", name: "Kate Bush" });
+  const owned = libraryStore.upsertLibraryAlbum({
+    identityKey: "name:kate:hounds",
+    artistId: artist.id,
+    title: "Hounds of Love",
+  });
+  const song = { artistName: "Kate Bush", trackName: "Running Up That Hill" };
+  const libraryTrack = libraryStore.upsertLibraryTrack({
+    identityKey: "name:kate:hounds:hill",
+    title: song.trackName,
+    artistName: song.artistName,
+  });
+  libraryStore.linkLibraryAlbumTrack({ albumId: owned.id, trackId: libraryTrack.id });
+  libraryStore.upsertLibraryMediaFile({
+    trackId: libraryTrack.id,
+    albumId: owned.id,
+    source: "aurral",
+    path: filePath,
+  });
+  const wanted = { ...song, albumName: "Music of the Millennium II" };
+  const [requested] = libraryJobs(group, [song.trackName]);
+  const older = downloadTracker.addJob(wanted, "library", { startedByPlaylist: "playlist" });
+  const newer = downloadTracker.addJob(wanted, "library", {
+    cause: { kind: "playlist", playlistId: "playlist" },
+  });
+  assert.ok(requested !== undefined && older !== null && newer !== null);
+
+  for (const id of [requested, older, newer]) {
+    downloadTracker.setFailed(id, "No results");
+    await retryTrackDownload(id);
+    await downloadWorker.processJob(trackedJob(downloadTracker, id));
+    const job = trackedJob(downloadTracker, id);
+    assert.equal(job.status === "done", id !== requested);
+    assert.equal(job.finalPath ?? null, id === requested ? null : filePath);
+  }
+});
+
+test("a metadata outage does not link a playlist track to another recording on another album", async (t) => {
+  useQuickSources();
+  const [wanted, owned] = [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222",
+  ];
+  const group = album("forgotten", "Forgetful Band", [
+    { id: "forgotten-release", tracks: ["Song"] },
+  ]);
+  await serveGroups(t, [group], { unavailable: () => true });
+  clearApiCaches();
+  clearReleaseManifests();
+  const filePath = path.join(state.baseDir, "music", "Forgetful Band", "Hits", "01.flac");
+  await mkdir(path.dirname(filePath), { recursive: true });
+  await writeFile(filePath, "audio");
+  const artist = libraryStore.upsertLibraryArtist({
+    identityKey: "name:forgetful",
+    name: "Forgetful Band",
+  });
+  const hits = libraryStore.upsertLibraryAlbum({
+    identityKey: "name:forgetful:hits",
+    artistId: artist.id,
+    title: "Hits",
+  });
+  const libraryTrack = libraryStore.upsertLibraryTrack({
+    identityKey: `recording:${owned}`,
+    mbid: owned,
+    title: "Song",
+    artistName: "Forgetful Band",
+  });
+  libraryStore.linkLibraryAlbumTrack({ albumId: hits.id, trackId: libraryTrack.id });
+  libraryStore.upsertLibraryMediaFile({
+    trackId: libraryTrack.id,
+    albumId: hits.id,
+    source: "aurral",
+    path: filePath,
+  });
+  const [id] = libraryJobs(group, ["Song"], {
+    requestGroupId: null,
+    requestKind: "track",
+    trackMbid: wanted,
+  });
+  assert.ok(id !== undefined);
+  downloadTracker.setStartedByPlaylist(id, "outage");
+
+  for (const attempt of ["first", "retried"]) {
+    await downloadWorker.processJob(trackedJob(downloadTracker, id));
+    const { status, trackMbid } = trackedJob(downloadTracker, id);
+    assert.deepEqual([status === "done", trackMbid], [false, null], attempt);
+    downloadTracker.setFailed(id, "No results");
+    await retryTrackDownload(id);
+  }
 });
 
 test("a quick search cut off by a restart searches yt-dlp again", async (t) => {
@@ -1693,6 +1832,51 @@ test("a track step that fails on every retry hands the track to the next source 
     stopped.mock.calls.map((call) => call[0]),
     ["lone-search"],
   );
+});
+
+test("a track whose file reaches the Library while it searches uses that file instead of failing", async () => {
+  useSources({
+    slskd: { enabled: true, url: "http://127.0.0.1:9", priority: 1 },
+    ytdlp: { enabled: false },
+  });
+  vi.spyOn(slskd, "deleteSearch").mockImplementation(async () => true);
+  const track = { artistName: "Tide Band", trackName: "Tide Song", durationMs: 200000 };
+  const id = createTrackedJob(downloadTracker, track, "library");
+  await downloadWorker.processJob(trackedJob(downloadTracker, id));
+  const searching = {
+    ...sourceless(claimQueued(id)),
+    source: "slskd" as const,
+    activeSearch: { id: "tide-search", query: "Tide Band", startedAt: 0 },
+  };
+  const filePath = path.join(state.baseDir, "music", "Tide Band", "Tide Album", "tide song.flac");
+  await mkdir(path.dirname(filePath), { recursive: true });
+  await writeFile(filePath, "audio");
+  const artist = libraryStore.upsertLibraryArtist({ identityKey: "name:tide", name: "Tide Band" });
+  const libraryAlbum = libraryStore.upsertLibraryAlbum({
+    identityKey: "name:tide:album",
+    artistId: artist.id,
+    title: "Tide Album",
+  });
+  const libraryTrack = libraryStore.upsertLibraryTrack({
+    identityKey: "name:tide:song",
+    title: "Tide Song",
+    artistName: "Tide Band",
+  });
+  libraryStore.linkLibraryAlbumTrack({ albumId: libraryAlbum.id, trackId: libraryTrack.id });
+  libraryStore.upsertLibraryMediaFile({
+    trackId: libraryTrack.id,
+    albumId: libraryAlbum.id,
+    source: "aurral",
+    path: filePath,
+  });
+
+  assert.equal(await failPipelineJob(searching, "No suitable slskd search results"), null);
+  const job = trackedJob(downloadTracker, id);
+  assert.deepEqual([job.status, job.finalPath], ["done", filePath]);
+  const { getAurralHistoryRequests } =
+    await import("../../backend/services/aurralHistoryRequests.ts");
+  const entry = (await getAurralHistoryRequests()).find((item) => item.jobId === id);
+  assert.deepEqual([entry?.status, entry?.statusLabel], ["completed", "Reused"]);
 });
 
 test("an album attempt whose first source is down searches the next source once, then searches for the track on every other source before the one that failed", async (t) => {

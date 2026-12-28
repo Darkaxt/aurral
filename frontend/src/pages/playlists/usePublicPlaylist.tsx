@@ -9,7 +9,34 @@ import { queryKeys } from "../../queryClient.ts";
 import { hubLinkClient } from "../../utils/api/clients/hubLink.ts";
 import { readApiError } from "../../utils/api/errors.ts";
 import type { StaticPlaylist } from "../../utils/playlistStats.ts";
-import { optionMenuItem } from "./playlistPageUtils";
+import { Globe } from "../../components/icons";
+
+function buildPublicConfirmProps(handle: string | null, playlistName: string) {
+  if (handle) {
+    return {
+      title: `Make ${playlistName} public?`,
+      body: `Anyone using Aurral can find it on Discover and add it. It shows as @${handle}, with its title and tracks. No files are shared.`,
+      confirmLabel: "Make public",
+    };
+  }
+  return {
+    title: "Link aurral.org first",
+    body: "Public playlists show your aurral.org handle. Link an account in Profile, then try again.",
+    confirmLabel: "Open Profile",
+  };
+}
+
+function buildPublicModalProps(
+  handle: string | null,
+  playlistName: string,
+  problem: { message: string; rename: boolean } | null,
+) {
+  return {
+    ...buildPublicConfirmProps(handle, playlistName),
+    cancelLabel: problem?.rename ? "Edit details" : "Cancel",
+    error: problem?.message,
+  };
+}
 
 export function usePublicPlaylist(playlist: StaticPlaylist, onEditDetails: () => void) {
   const { user } = useAuth();
@@ -56,43 +83,41 @@ export function usePublicPlaylist(playlist: StaticPlaylist, onEditDetails: () =>
     onError: (error) => showError(readApiError(error).error || "Couldn't reach aurral.org."),
   });
 
-  const isPublic = Boolean(state.data?.playlistIds.includes(playlist.id));
-  const shown = eligible && state.data && (state.data.available || isPublic);
-  const handle = state.data?.handle ?? null;
+  const isSynced = playlist.importSource?.syncEnabled === true;
+  const { playlistIds, available, handle = null } = state.data ?? {};
+  const isPublic = Boolean(playlistIds?.includes(playlist.id));
+  const shown = eligible && (isPublic || (!isSynced && available));
   const close = () => {
     setConfirming(false);
     setProblem(null);
   };
+  const modalCopy = buildPublicModalProps(handle, playlist.name, problem);
 
   return {
     isPublic,
     menuItem: shown
-      ? optionMenuItem({
+      ? {
           id: "public",
-          label: "Public",
-          checked: isPublic,
+          label: isPublic ? "Make private" : "Make public",
+          icon: Globe,
           onSelect: () => {
             if (isPublic) return hide.mutate();
             setConfirming(true);
             void state.refetch();
           },
-        })
+        }
       : null,
     modal: (
       <ConfirmModal
         open={confirming}
-        title={handle ? `Make ${playlist.name} public?` : "Link aurral.org first"}
-        body={
-          handle
-            ? `Anyone using Aurral can find it on Discover and add it. It shows as @${handle}, with its title and tracks. No files are shared.`
-            : "Public playlists show your aurral.org handle. Link an account in Profile, then try again."
-        }
-        confirmLabel={handle ? "Make public" : "Open Profile"}
-        cancelLabel={problem?.rename ? "Edit details" : "Cancel"}
+        title={modalCopy.title}
+        body={modalCopy.body}
+        confirmLabel={modalCopy.confirmLabel}
+        cancelLabel={modalCopy.cancelLabel}
         busyLabel="Publishing…"
         tone="primary"
         busy={publish.isPending}
-        error={problem?.message}
+        error={modalCopy.error}
         onCancel={() => {
           const rename = problem?.rename;
           close();

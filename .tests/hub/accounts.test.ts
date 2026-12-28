@@ -1,21 +1,28 @@
 import assert from "node:assert/strict";
+import { createSign, generateKeyPairSync } from "node:crypto";
 import * as v from "valibot";
 import { afterAll, afterEach, beforeEach, test, vi } from "vite-plus/test";
 import { HANDLE_HOLD_MS, claimHandle, deleteAccount } from "../../hub/src/handles.ts";
+import { creditKey } from "../../lib/publicPlaylist.ts";
+import { shelf as publicationShelf } from "../../hub/src/publications.ts";
 import { sha256Hex } from "../../hub/src/instances.ts";
 import { LINK_CODE_MS, approveLink, linkStatus, startLink } from "../../hub/src/links.ts";
 import { authorizeShareInstance } from "../../web/functions/_shareInstances.js";
 import hub, { signInProviders, type Bindings } from "../../hub/src/index.ts";
 import { localHub, missingAuthSchema } from "../../hub/testing.ts";
+import {
+  cookieHeader,
+  cookieJar,
+  githubOAuthResponse,
+  HUB_AUTH_ENV,
+  HUB_ORIGIN as ORIGIN,
+  resetHubTables,
+} from "./helpers.ts";
 
-const ORIGIN = "http://hub.test";
 const local = await localHub();
 const env: Bindings = {
   ...local.env,
-  HUB_ORIGIN: ORIGIN,
-  AUTH_SECRET: "a-test-secret-that-is-long-enough-for-better-auth",
-  GITHUB_CLIENT_ID: "github-client",
-  GITHUB_CLIENT_SECRET: "github-secret",
+  ...HUB_AUTH_ENV,
   DISCORD_CLIENT_ID: "discord-client",
   DISCORD_CLIENT_SECRET: "discord-secret",
 };
@@ -27,37 +34,17 @@ let githubId = 4242;
 beforeEach(() => {
   vi.stubGlobal("fetch", async (input: string | URL | Request) => {
     const url = new URL(input instanceof Request ? input.url : input);
-    if (url.href === "https://github.com/login/oauth/access_token") {
-      return Response.json({
-        access_token: "gho_secret",
-        token_type: "bearer",
-        scope: "read:user",
-      });
-    }
-    if (url.href === "https://api.github.com/user") {
-      return Response.json({
+    return (
+      githubOAuthResponse(url, () => ({
         id: githubId,
         login: "lee",
         name: "Real Name",
         avatar_url: "https://avatars.example/4242",
-      });
-    }
-    return new Response(null, { status: 404 });
+      })) ?? new Response(null, { status: 404 })
+    );
   });
 });
 afterEach(() => vi.unstubAllGlobals());
-
-const cookieJar = (response: Response, jar = new Map<string, string>()) => {
-  for (const cookie of response.headers.getSetCookie()) {
-    const [pair = ""] = cookie.split(";");
-    const [name = "", value = ""] = pair.split("=");
-    if (value) jar.set(name, value);
-    else jar.delete(name);
-  }
-  return jar;
-};
-const cookieHeader = (jar: Map<string, string>) =>
-  [...jar].map(([name, value]) => `${name}=${value}`).join("; ");
 
 async function signInWithGitHub() {
   const start = await hub.request(`${ORIGIN}/account/sign-in/github`, {}, env);
@@ -86,11 +73,16 @@ const rows = async () => ({
 });
 
 const reset = () =>
-  db.batch(
-    ["listening", "friends", "publications", "links", "instances", "handles", "accounts"].map(
-      (table) => db.prepare(`DELETE FROM ${table}`),
-    ),
-  );
+  resetHubTables(db, [
+    "listening",
+    "friends",
+    "publications",
+    "sign_in_requests",
+    "links",
+    "instances",
+    "handles",
+    "accounts",
+  ]);
 
 test("schema in the migrations matches what better-auth expects", async () => {
   assert.deepEqual(await missingAuthSchema(env), []);
@@ -162,8 +154,12 @@ test("routes that would store provider tokens or edit the account are off", asyn
   }
 });
 
-test("only GitHub and Discord sign in unless Eden configures its own provider", () => {
+test("only configured providers sign in unless Eden configures its own provider", () => {
   assert.deepEqual(signInProviders(env), ["github", "discord"]);
+  assert.deepEqual(
+    signInProviders({ ...env, GOOGLE_CLIENT_ID: "g-id", GOOGLE_CLIENT_SECRET: "g-secret" }),
+    ["google", "github", "discord"],
+  );
   assert.deepEqual(signInProviders({ ...env, GITHUB_CLIENT_ID: undefined }), ["discord"]);
   assert.deepEqual(signInProviders({ ...env, EDEN_OIDC_ISSUER: "http://127.0.0.1:1" }), [
     "github",
@@ -287,8 +283,12 @@ test("a server links a user once a signed-in account approves its code, and eith
   ).text();
   assert.match(confirm, /Link local account lee to @lee_k\?/);
 
-  assert.equal((await form("/link", jar, { code })).headers.get("location"), "/account");
+  assert.equal((await form("/link", jar, { code })).headers.get("location"), "/account?linked=1");
   assert.equal((await form("/link", jar, { code })).status, 404);
+  const linkedAccountPage = await (
+    await api("/account?linked=1", { headers: { cookie: cookieHeader(jar) } })
+  ).text();
+  assert.match(linkedAccountPage, /Linked! You can return to your Aurral tab/);
   const linkedAccountId = await db
     .prepare("SELECT account_id FROM links")
     .first<string>("account_id");
@@ -299,6 +299,14 @@ test("a server links a user once a signed-in account approves its code, and eith
   });
 
   const linkId = await db.prepare("SELECT id FROM links").first<string>("id");
+  const unlinkConfirm = await (
+    await api(`/account/unlink/${linkId}`, { headers: { cookie: cookieHeader(jar) } })
+  ).text();
+  assert.match(unlinkConfirm, /set a local password there first/i);
+  const deleteConfirm = await (
+    await api("/account/delete", { headers: { cookie: cookieHeader(jar) } })
+  ).text();
+  assert.match(deleteConfirm, /set a local password there first/i);
   githubId = 5151;
   const stranger = await signInWithGitHub();
   await form(`/account/unlink/${linkId}`, stranger, {});
@@ -423,7 +431,7 @@ test("linked servers add friends by handle, both asking makes friends, friends s
   });
   await share(
     "bob",
-    { title: "Nude", artist: "Radiohead", album: null },
+    { title: "Nude", artist: "Radiohead", album: null, albumMbid: radiohead },
     time + 60_000,
     top(3),
     time,
@@ -477,7 +485,7 @@ test("linked servers add friends by handle, both asking makes friends, friends s
     friends: [
       {
         handle: "bob",
-        nowPlaying: { title: "Nude", artist: "Radiohead", album: null },
+        nowPlaying: { title: "Nude", artist: "Radiohead", album: null, albumMbid: radiohead },
         lastPlayed: { title: "Old", artist: "Radiohead", album: null, at: time - 300_000 },
         topPlays: {
           stats: {
@@ -545,7 +553,14 @@ test("a linked server shares now playing and top plays, and they leave with the 
       }>();
 
   const before = Date.now();
-  const track = { title: " Reckoner ", artist: "Radiohead", album: null, durationMs: 290_000 };
+  const inRainbows = "6e335887-60ba-38f0-95af-fae7774336bf";
+  const track = {
+    title: " Reckoner ",
+    artist: "Radiohead",
+    album: "In Rainbows",
+    albumMbid: inRainbows,
+    durationMs: 290_000,
+  };
   assert.equal((await share("/now-playing", "PUT", track)).status, 204);
   const top = {
     artists: [{ name: "Radiohead", plays: 12 }],
@@ -561,7 +576,8 @@ test("a linked server shares now playing and top plays, and they leave with the 
   assert.deepEqual(JSON.parse(shared?.now_playing ?? ""), {
     title: "Reckoner",
     artist: "Radiohead",
-    album: null,
+    album: "In Rainbows",
+    albumMbid: inRainbows,
   });
   assert.ok(shared && shared.played_at >= before);
   assert.equal(shared.playing_until, shared.played_at + 290_000);
@@ -633,12 +649,27 @@ test("a linked server publishes playlists to the shelf, and they leave with the 
       )
       .bind(INSTANCE.instanceId, await sha256Hex(linkToken)),
   ]);
+  const namesakes = [
+    "8effa06b-1367-4e44-ac92-669edd5bc454",
+    "5b11f4ce-a62d-471e-81fc-a69a8278c7da",
+  ];
   const track = { title: "Song", artistName: "Band", path: "tracks/1/2", size: 9, format: "flac" };
   const send = (method: string, path: string, title: string, token = linkToken) =>
     api(path, {
       method,
       headers: { authorization: `Bearer ${token}` },
-      body: JSON.stringify({ ref: title, manifest: { kind: "playlist", title, tracks: [track] } }),
+      body: JSON.stringify({
+        ref: title,
+        manifest: {
+          kind: "playlist",
+          title,
+          tracks: [
+            { ...track, artistMbid: namesakes[0] },
+            { ...track, title: "Second", artistMbid: namesakes[1] },
+            { ...track, artistName: "Another" },
+          ],
+        },
+      }),
     });
   const idOf = async (response: Response) =>
     v.parse(v.object({ id: v.string() }), await response.json()).id;
@@ -649,6 +680,7 @@ test("a linked server publishes playlists to the shelf, and they leave with the 
         title: v.string(),
         handle: v.string(),
         artist: v.nullable(v.string()),
+        artists: v.optional(v.array(v.string())),
       }),
     ),
   });
@@ -673,9 +705,19 @@ test("a linked server publishes playlists to the shelf, and they leave with the 
   }
   assert.equal(await idOf(await send("POST", "/v1/publications", "Two")), ids[1]);
   const latest = ids.at(-1) ?? "";
+  assert.deepEqual((await shelf())[0]?.artists, ["Band", "Another"]);
+  const credits = (await publicationShelf(db, 0))[0];
+  assert.equal(credits?.artistCount, 3);
+  for (const id of namesakes) assert(credits?.artistKeys.includes(creditKey("mbid:" + id)));
   assert.deepEqual(
-    (await shelf()).map(({ title, handle, artist }) => `${handle}:${title}:${artist}`),
+    (await publicationShelf(db, 0)).map(
+      ({ title, handle, artist }) => `${handle}:${title}:${artist}`,
+    ),
     ["lee_k:Late night:Band", "lee_k:Three:Band", "lee_k:Two:Band"],
+  );
+  assert.deepEqual(
+    (await publicationShelf(db, 86_400_000)).map(({ title }) => title),
+    ["Late night", "Three", "One"],
   );
   await db
     .prepare(
@@ -727,4 +769,347 @@ test("a linked server publishes playlists to the shelf, and they leave with the 
   await deleteAccount(db, "lee");
   assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM publications").first("n"), 0);
   assert.equal(await profile("lee_k"), 404);
+});
+
+test("signing in with Google asks only for openid and stores only the sub ID", async () => {
+  await reset();
+  const googleEnv: Bindings = {
+    ...env,
+    GOOGLE_CLIENT_ID: "google-client",
+    GOOGLE_CLIENT_SECRET: "google-secret",
+  };
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const jwk = { ...publicKey.export({ format: "jwk" }), kid: "g1", alg: "RS256", use: "sig" };
+  const signIdToken = (payload: Record<string, unknown>) => {
+    const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "g1" })).toString(
+      "base64url",
+    );
+    const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+    const signer = createSign("RSA-SHA256");
+    signer.update(`${header}.${body}`);
+    const sig = signer.sign(privateKey).toString("base64url");
+    return `${header}.${body}.${sig}`;
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const idToken = signIdToken({
+    iss: "https://accounts.google.com",
+    aud: "google-client",
+    sub: "10987654321",
+    iat: nowSec,
+    exp: nowSec + 3600,
+  });
+
+  vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.href === "https://oauth2.googleapis.com/token") {
+      return Response.json({
+        access_token: "ya29.secret",
+        token_type: "Bearer",
+        scope: "openid",
+        id_token: idToken,
+      });
+    }
+    if (url.href === "https://www.googleapis.com/oauth2/v3/certs") {
+      return Response.json({ keys: [jwk] });
+    }
+    return new Response(null, { status: 404 });
+  });
+
+  const start = await hub.request(`${ORIGIN}/account/sign-in/google`, {}, googleEnv);
+  assert.equal(start.status, 302);
+  const authUrl = new URL(start.headers.get("location") ?? "");
+  assert.equal(authUrl.searchParams.get("scope"), "openid");
+  assert.equal(authUrl.searchParams.get("include_granted_scopes"), null);
+  const state = authUrl.searchParams.get("state");
+  const jar = cookieJar(start);
+
+  const callback = await hub.request(
+    `${ORIGIN}/v1/auth/callback/google?code=gcode&state=${state}`,
+    { headers: { cookie: cookieHeader(jar) } },
+    googleEnv,
+  );
+  assert.equal(callback.headers.get("location"), "/account");
+
+  const stored = await rows();
+  assert.deepEqual(
+    stored.accounts.map(({ name, email, image }) => ({ name, email, image })),
+    [{ name: "", email: "google-10987654321@users.aurral.org", image: null }],
+  );
+  assert.deepEqual(stored.identities, [
+    {
+      provider: "google",
+      provider_account_id: "10987654321",
+      access_token: null,
+      refresh_token: null,
+      id_token: null,
+      scope: null,
+    },
+  ]);
+});
+
+test("direct server sign-in validates returnTo, preserves continuation across sign-in, and consumes the code once", async () => {
+  await reset();
+  githubId = 4242;
+  assert.equal(await authorizeShareInstance(db, INSTANCE.instanceId, INSTANCE.secret), true);
+
+  const badReturn = await api("/v1/sign-in", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ...INSTANCE, returnTo: "https://evil.example/steal" }),
+  });
+  assert.equal(badReturn.status, 400);
+
+  const returnUrl = "http://192.168.1.50:3009/api/auth/hub/callback";
+  const started = await api("/v1/sign-in", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ...INSTANCE, returnTo: returnUrl }),
+  });
+  assert.equal(started.status, 201);
+  const { requestId } = v.parse(v.object({ requestId: v.string() }), await started.json());
+  const state = "state-abc-123";
+
+  const signedOut = await api(`/sign-in?request=${requestId}&state=${state}`);
+  assert.equal(signedOut.status, 200);
+  const signedOutHtml = await signedOut.text();
+  assert.match(signedOutHtml, /Sign in to continue to your Aurral server/);
+  assert.match(signedOutHtml, /sign-in\/github\?next=%2Fsign-in%3F/);
+
+  const next = `/sign-in?${new URLSearchParams({ request: requestId, state })}`;
+  const oauthStart = await api(`/account/sign-in/github?next=${encodeURIComponent(next)}`);
+  const oauthState = new URL(oauthStart.headers.get("location") ?? "").searchParams.get("state");
+  const jar = cookieJar(oauthStart);
+  const oauthCallback = await api(`/v1/auth/callback/github?code=code&state=${oauthState}`, {
+    headers: { cookie: cookieHeader(jar) },
+  });
+  assert.equal(oauthCallback.headers.get("location"), next);
+  cookieJar(oauthCallback, jar);
+
+  const claimed = await form("/account/handle", jar, { handle: "lee_k", next });
+  assert.equal(claimed.headers.get("location"), next);
+
+  const confirm = await api(next, { headers: { cookie: cookieHeader(jar) } });
+  assert.equal(confirm.status, 200);
+  assert.match(await confirm.text(), /Sign in to 192\.168\.1\.50:3009 as @lee_k\?/);
+  assert.match(
+    confirm.headers.get("content-security-policy") ?? "",
+    /form-action 'self' http:\/\/192\.168\.1\.50:3009/,
+  );
+
+  const approved = await form("/sign-in", jar, { request: requestId, state });
+  assert.equal(approved.status, 302);
+  const redirect = new URL(approved.headers.get("location") ?? "");
+  assert.equal(`${redirect.origin}${redirect.pathname}`, returnUrl);
+  assert.equal(redirect.searchParams.get("state"), state);
+  const code = redirect.searchParams.get("code") ?? "";
+  assert.ok(code.length > 20);
+
+  assert.equal((await form("/sign-in", jar, { request: requestId, state })).status, 400);
+
+  assert.equal(await authorizeShareInstance(db, "inst_bbbbbbbbbbb", "z".repeat(43)), true);
+  const wrongInstance = await api("/v1/sign-in/exchange", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      instanceId: "inst_bbbbbbbbbbb",
+      secret: "z".repeat(43),
+      requestId,
+      code,
+    }),
+  });
+  assert.equal(wrongInstance.status, 400);
+
+  const exchanged = await api("/v1/sign-in/exchange", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ...INSTANCE, requestId, code }),
+  });
+  assert.equal(exchanged.status, 200);
+  const payload = v.parse(
+    v.object({ accountId: v.string(), handle: v.string() }),
+    await exchanged.json(),
+  );
+  assert.equal(payload.handle, "lee_k");
+
+  const replayed = await api("/v1/sign-in/exchange", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ...INSTANCE, requestId, code }),
+  });
+  assert.equal(replayed.status, 400);
+});
+
+test("remembers the last sign-in method in a cookie and shows the Last used pill", async () => {
+  await reset();
+  githubId = 4242;
+
+  const sent: { to: string; text: string }[] = [];
+  const emailEnv: Bindings = {
+    ...env,
+    EMAIL_FROM: "Aurral <noreply@aurral.org>",
+    EMAIL: {
+      send: async (message) => {
+        sent.push({
+          to: Array.isArray(message.to) ? message.to.join(",") : message.to,
+          text: message.text ?? "",
+        });
+        return { messageId: "msg-1" };
+      },
+    },
+  };
+
+  const oauthStart = await hub.request(`${ORIGIN}/account/sign-in/github`, {}, emailEnv);
+  const oauthState = new URL(oauthStart.headers.get("location") ?? "").searchParams.get("state");
+  const jar = cookieJar(oauthStart);
+  const oauthCallback = await hub.request(
+    `${ORIGIN}/v1/auth/callback/github?code=code&state=${oauthState}`,
+    { headers: { cookie: cookieHeader(jar) } },
+    emailEnv,
+  );
+  const oauthLastCookie = oauthCallback.headers
+    .getSetCookie()
+    .find((header) => header.startsWith("aurral_last_auth=github;"));
+  assert.ok(oauthLastCookie);
+  assert.match(oauthLastCookie, /;\s*HttpOnly/i);
+  cookieJar(oauthCallback, jar);
+  assert.equal(jar.get("aurral_last_auth"), "github");
+
+  const backfillJar = new Map(jar);
+  backfillJar.delete("aurral_last_auth");
+  const handlePickerRes = await hub.request(
+    `${ORIGIN}/account`,
+    { headers: { cookie: cookieHeader(backfillJar) } },
+    emailEnv,
+  );
+  assert.equal(handlePickerRes.status, 200);
+  cookieJar(handlePickerRes, backfillJar);
+  assert.equal(backfillJar.get("aurral_last_auth"), "github");
+
+  await form("/account/handle", jar, { handle: "lee_k" });
+
+  const signedOut = await form("/account/sign-out", jar, {});
+  assert.equal(signedOut.status, 302);
+  cookieJar(signedOut, jar);
+  assert.equal(jar.get("aurral_last_auth"), "github");
+
+  const signInHtml = await (
+    await hub.request(`${ORIGIN}/account`, { headers: { cookie: cookieHeader(jar) } }, emailEnv)
+  ).text();
+  assert.match(signInHtml, /Continue with GitHub<span class="last-used">Last used<\/span>/);
+  assert.doesNotMatch(signInHtml, /Continue with Discord<span class="last-used">/);
+  assert.equal((signInHtml.match(/Last used/g) ?? []).length, 1);
+
+  const bogusHtml = await (
+    await hub.request(
+      `${ORIGIN}/account`,
+      { headers: { cookie: "aurral_last_auth=google" } },
+      emailEnv,
+    )
+  ).text();
+  assert.doesNotMatch(bogusHtml, /Last used/);
+
+  const deleteJar = await signInWithGitHub();
+  const deleted = await form("/account/delete", deleteJar, {});
+  assert.equal(deleted.status, 302);
+  cookieJar(deleted, deleteJar);
+  assert.equal(deleteJar.get("aurral_last_auth"), undefined);
+
+  const emailStart = await hub.request(
+    `${ORIGIN}/account/sign-in/email`,
+    {
+      method: "POST",
+      headers: { origin: ORIGIN },
+      body: new URLSearchParams({ email: "lee@example.com" }),
+    },
+    emailEnv,
+  );
+  assert.equal(emailStart.status, 200);
+  const linkMatch = /token=([A-Za-z0-9_-]+)/.exec(sent[0]?.text ?? "");
+  assert.ok(linkMatch?.[1]);
+
+  const verified = await hub.request(
+    `${ORIGIN}/account/sign-in/email/verify`,
+    {
+      method: "POST",
+      headers: { origin: ORIGIN },
+      body: new URLSearchParams({ token: linkMatch[1] }),
+    },
+    emailEnv,
+  );
+  assert.equal(verified.status, 303);
+  const emailLastCookie = verified.headers
+    .getSetCookie()
+    .find((header) => header.startsWith("aurral_last_auth=email;"));
+  assert.ok(emailLastCookie);
+  assert.match(emailLastCookie, /;\s*HttpOnly/i);
+  const emailJar = cookieJar(verified);
+  assert.equal(emailJar.get("aurral_last_auth"), "email");
+
+  const signedOutEmail = await hub.request(
+    `${ORIGIN}/account/sign-out`,
+    {
+      method: "POST",
+      headers: { origin: ORIGIN, cookie: cookieHeader(emailJar) },
+      body: new URLSearchParams(),
+    },
+    emailEnv,
+  );
+  cookieJar(signedOutEmail, emailJar);
+  const emailSignInHtml = await (
+    await hub.request(
+      `${ORIGIN}/account`,
+      { headers: { cookie: cookieHeader(emailJar) } },
+      emailEnv,
+    )
+  ).text();
+  assert.match(
+    emailSignInHtml,
+    /<div class="last-used-wrap">[\s\S]*?<input[\s\S]*?name="email"[\s\S]*?<span class="last-used">Last used<\/span>/,
+  );
+  assert.equal((emailSignInHtml.match(/Last used/g) ?? []).length, 1);
+});
+
+test("the shelf keeps new publications in place and gives older creators a turn", async () => {
+  await reset();
+  const seed = "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i < 84)";
+  await db.batch([
+    db.prepare(
+      seed +
+        " INSERT INTO accounts (id,name,email,email_verified,created_at,updated_at) SELECT 'a'||i,'','a'||i,1,1,1 FROM n",
+    ),
+    db.prepare(seed + " INSERT INTO handles (handle,account_id) SELECT 'u'||i,'a'||i FROM n"),
+    db.prepare(
+      seed +
+        " INSERT INTO links (id,instance_id,user_name,token_hash,account_id,linked_at) SELECT 'l'||i,'one','a'||i,'t'||i,'a'||i,1 FROM n",
+    ),
+    db.prepare(
+      seed +
+        " INSERT INTO publications (id,link_id,ref,title,track_count,manifest,published_at,updated_at) SELECT 'p'||i,'l'||i,'r','list',6,'{}',i,i FROM n",
+    ),
+  ]);
+  const first = (await publicationShelf(db, 0)).map(({ id }) => id);
+  const next = (await publicationShelf(db, 86_400_000)).map(({ id }) => id);
+  assert.equal(first.length, 60);
+  assert.equal(next.length, 60);
+  assert.deepEqual(first.slice(0, 36), next.slice(0, 36));
+  assert.equal(new Set([...first, ...next]).size, 84);
+
+  await db.batch([
+    db.prepare("UPDATE publications SET delisted = 1 WHERE published_at > 28"),
+    db.prepare(
+      seed +
+        " INSERT INTO publications (id,link_id,ref,title,track_count,manifest,published_at,updated_at) SELECT 'mix'||i,'l'||((i-1)%28+1),'mix'||i,'list',6,'{}',100+i,100+i FROM n",
+    ),
+  ]);
+  const shown = new Set<string>();
+  for (let day = 0; day < 4; day++) {
+    const picks = await publicationShelf(db, day * 86_400_000);
+    assert.equal(picks.length, 60);
+    for (const pick of picks) shown.add(pick.id);
+    for (const group of Object.values(Object.groupBy(picks, (item) => item.handle))) {
+      assert.ok(group && group.length <= 3);
+    }
+  }
+  assert.equal(shown.size, 112);
 });

@@ -1,6 +1,6 @@
 export type ImageSize = { url: string; width: number };
 
-export const RESIZED_IMAGE_WIDTHS = [128, 256, 512] as const;
+const RESIZED_IMAGE_WIDTHS = [128, 256, 512] as const;
 
 export const resizedImageWidth = (requested: number) =>
   requested > 0 ? (RESIZED_IMAGE_WIDTHS.find((width) => width >= requested) ?? null) : null;
@@ -12,6 +12,14 @@ const DEEZER =
   /^(https?:\/\/[\w-]+\.dzcdn\.net\/images\/[a-z]+\/[0-9a-f]+\/)(\d+)x\d+(-[^/?#]*\.(?:jpg|png))$/i;
 const DEEZER_MAX_WIDTH = 1000;
 const DEEZER_WIDTHS = [120, 250, 500, DEEZER_MAX_WIDTH];
+const APPLE_COVER =
+  /^(https:\/\/is\d+(?:-ssl)?\.mzstatic\.com\/image\/thumb\/[^?#]+\/)600x600(bb\.[a-z]+)$/i;
+const APPLE_COVER_WIDTHS = [100, 250, 500, 600];
+const CAA_CDN_ORIGIN = "https://caa.aurral.org/release/";
+const CAA_RELEASE =
+  /^https?:\/\/(?:coverartarchive\.org\/release|imagecache\.lidarr\.audio\/v1\/caa)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/\d+)(?:-(250|500|1200))?(\.(?:jpg|jpeg|png))(?=[?#]|$)/i;
+const CAA_CDN_RELEASE =
+  /^https:\/\/caa\.aurral\.org\/release\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/\d+)(?:-(250|500|1200))?(\.(?:jpg|jpeg|png))(?=[?#]|$)/i;
 const CAA_COVER =
   /^(https?:\/\/coverartarchive\.org\/release\/[^/?#]+\/[^/?#]+)-(?:250|500|1200)(\.[a-z]+)$/i;
 const LIDARR_COVER =
@@ -24,11 +32,63 @@ const WIKIMEDIA_WIDTHS = [250, 500, 960];
 const AURRAL_COVER =
   /\/api\/(?:playlists\/(?:artwork\/[^/?#]+|flow-templates\/[^/?#]+\/cover)|discover\/playlists\/[^/?#]+\/[^/?#]+\/cover)(?:\?|$)/;
 const AURRAL_COVER_WIDTH = 1000;
+const LIBRARY_COVER =
+  /\/api\/(?:library\/(?:(?:albums|artists)\/[^/?#]+\/cover|artwork\/[^/?#]+\/[^/?#]+)|playlists\/track-artwork\/[^/?#]+)(?:\?|$)/;
+export const LIBRARY_COVER_WIDTH = 512;
+
+const sizedAurralCover = (url: string, fullWidth: number): ImageSize[] => [
+  ...RESIZED_IMAGE_WIDTHS.filter((width) => width < fullWidth).map((width) => ({
+    url: `${url}${url.includes("?") ? "&" : "?"}w=${width}`,
+    width,
+  })),
+  { url, width: fullWidth },
+];
+
+function parseCaaRelease(url: string) {
+  const match = url.match(CAA_RELEASE) ?? url.match(CAA_CDN_RELEASE);
+  const path = match?.[1];
+  const ext = match?.[3];
+  if (!path || !ext) return null;
+  return {
+    path: path.toLowerCase(),
+    size: match[2] ?? null,
+    ext: ext.toLowerCase(),
+    fromOrigin: CAA_RELEASE.test(url),
+  };
+}
+
+function caaImageSizes(url: string): ImageSize[] | null {
+  const caaRelease = parseCaaRelease(url);
+  if (caaRelease?.size) {
+    const base = `${CAA_CDN_ORIGIN}${caaRelease.path}`;
+    return COVER_ARCHIVE_WIDTHS.map((width) => ({
+      url: `${base}-${width}${caaRelease.ext}`,
+      width,
+    }));
+  }
+  const archiveCover = url.match(CAA_COVER) ?? url.match(LIDARR_COVER);
+  if (!archiveCover) return null;
+  return COVER_ARCHIVE_WIDTHS.map((width) => ({
+    url: `${archiveCover[1]}-${width}${archiveCover[2]}`,
+    width,
+  }));
+}
+
+export function preferredImage(url: string) {
+  const release = parseCaaRelease(url);
+  if (!release?.fromOrigin) return url;
+  const suffix = release.size ? `-${release.size}` : "";
+  return `${CAA_CDN_ORIGIN}${release.path}${suffix}${release.ext}`;
+}
 
 export function originalImage(url: string) {
   const deezer = url.match(DEEZER);
   if (deezer && Number(deezer[2]) < DEEZER_MAX_WIDTH) {
     return `${deezer[1]}${DEEZER_MAX_WIDTH}x${DEEZER_MAX_WIDTH}${deezer[3]}`;
+  }
+  const caaRelease = parseCaaRelease(url);
+  if (caaRelease && !caaRelease.fromOrigin) {
+    return `https://coverartarchive.org/release/${caaRelease.path}${caaRelease.ext}`;
   }
   return url.replace(CAA_COVER, "$1$2").replace(LIDARR_COVER, "$1$2");
 }
@@ -48,13 +108,15 @@ export function imageSizes(url: string): ImageSize[] {
       width,
     }));
   }
-  const archiveCover = url.match(CAA_COVER) ?? url.match(LIDARR_COVER);
-  if (archiveCover) {
-    return COVER_ARCHIVE_WIDTHS.map((width) => ({
-      url: `${archiveCover[1]}-${width}${archiveCover[2]}`,
+  const apple = url.match(APPLE_COVER);
+  if (apple) {
+    return APPLE_COVER_WIDTHS.map((width) => ({
+      url: `${apple[1]}${width}x${width}${apple[2]}`,
       width,
     }));
   }
+  const archiveSizes = caaImageSizes(url);
+  if (archiveSizes) return archiveSizes;
   if (ARTIST_PHOTO.test(url)) {
     return [
       { url: `${url}/small`, width: 240 },
@@ -70,13 +132,10 @@ export function imageSizes(url: string): ImageSize[] {
     }));
   }
   if (AURRAL_COVER.test(url)) {
-    return [
-      ...RESIZED_IMAGE_WIDTHS.map((width) => ({
-        url: `${url}${url.includes("?") ? "&" : "?"}w=${width}`,
-        width,
-      })),
-      { url, width: AURRAL_COVER_WIDTH },
-    ];
+    return sizedAurralCover(url, AURRAL_COVER_WIDTH);
+  }
+  if (LIBRARY_COVER.test(url)) {
+    return sizedAurralCover(url, LIBRARY_COVER_WIDTH);
   }
   return [];
 }

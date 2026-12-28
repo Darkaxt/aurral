@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { db } from "../../config/db-sqlite.ts";
+import { db, isDatabaseBusy } from "../../config/db-sqlite.ts";
 import type { JobsRow } from "../../db/rows.ts";
 import type { WorkerGroup } from "./groups.ts";
 
@@ -79,7 +79,8 @@ function payloadKind(queue: string, payload: object) {
   return typeof kind === "string" && kind ? kind : queue;
 }
 
-const FENCE = "id = @id AND worker_id = @workerId AND attempts = @attempts AND state = 'running'";
+const FENCE =
+  "id = @id AND worker_id = @workerId AND claim_generation = @claimGeneration AND state = 'running' AND lease_until > @now";
 const SETTLED = `CASE WHEN cancel_requested = 1 THEN 'cancelled'
   WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END`;
 
@@ -112,24 +113,30 @@ const statements = {
   `),
   claim: db.prepare<{ queue: string; workerId: string; now: number; leaseUntil: number }, JobRow>(`
     UPDATE jobs SET state = 'running', worker_id = @workerId, lease_until = @leaseUntil,
-      attempts = attempts + 1, started_at = @now
+      attempts = attempts + 1, claim_generation = claim_generation + 1, started_at = @now
     WHERE id = (
       SELECT id FROM jobs WHERE queue = @queue AND state = 'pending' AND run_at <= @now
       ORDER BY priority DESC, run_at, id LIMIT 1
     )
     RETURNING *
   `),
-  ack: db.prepare<{ id: number; workerId: string; attempts: number; now: number }>(
+  ack: db.prepare<{ id: number; workerId: string; claimGeneration: number; now: number }>(
     `UPDATE jobs SET state = 'done', lease_until = NULL, finished_at = @now WHERE ${FENCE}`,
   ),
-  fail: db.prepare<{ id: number; workerId: string; attempts: number; now: number; error: string }>(
+  fail: db.prepare<{
+    id: number;
+    workerId: string;
+    claimGeneration: number;
+    now: number;
+    error: string;
+  }>(
     `UPDATE jobs SET state = 'failed', lease_until = NULL, finished_at = @now, last_error = @error
      WHERE ${FENCE}`,
   ),
   retry: db.prepare<{
     id: number;
     workerId: string;
-    attempts: number;
+    claimGeneration: number;
     now: number;
     runAt: number;
     error: string;
@@ -143,7 +150,7 @@ const statements = {
   requeue: db.prepare<{
     id: number;
     workerId: string;
-    attempts: number;
+    claimGeneration: number;
     now: number;
     refund: number;
   }>(`
@@ -154,11 +161,15 @@ const statements = {
       attempts = MAX(0, attempts - @refund)
     WHERE ${FENCE}
   `),
-  adjustAttempts: db.prepare<{ id: number; workerId: string; attempts: number; delta: number }>(
-    `UPDATE jobs SET attempts = MAX(0, attempts + @delta) WHERE ${FENCE}`,
-  ),
+  adjustAttempts: db.prepare<{
+    id: number;
+    workerId: string;
+    claimGeneration: number;
+    now: number;
+    delta: number;
+  }>(`UPDATE jobs SET attempts = MAX(0, attempts + @delta) WHERE ${FENCE}`),
   heartbeat: db.prepare<
-    { id: number; workerId: string; attempts: number; leaseUntil: number },
+    { id: number; workerId: string; claimGeneration: number; now: number; leaseUntil: number },
     Pick<JobRow, "cancel_requested">
   >(`UPDATE jobs SET lease_until = @leaseUntil WHERE ${FENCE} RETURNING cancel_requested`),
   cancel: db.prepare<{ id: number; queue: string; now: number }>(`
@@ -181,9 +192,12 @@ const statements = {
   readyCount: db.prepare<[string, number], { count: number }>(
     "SELECT COUNT(*) AS count FROM jobs WHERE queue = ? AND state = 'pending' AND run_at <= ?",
   ),
+  // Two SELECTs, not one with OR: each half reads its own partial index
+  // (jobs_ready, jobs_leases). With OR, SQLite reads every row of jobs.
   queuesWithWork: db.prepare<{ now: number }, Pick<JobRow, "queue">>(`
-    SELECT DISTINCT queue FROM jobs
-    WHERE (state = 'pending' AND run_at <= @now) OR (state = 'running' AND lease_until <= @now)
+    SELECT queue FROM jobs WHERE state = 'pending' AND run_at <= @now
+    UNION
+    SELECT queue FROM jobs WHERE state = 'running' AND lease_until <= @now
   `),
   nextDue: db.prepare<{ queue: string; now: number }, { due: number | null }>(`
     SELECT MIN(due) AS due FROM (
@@ -234,7 +248,7 @@ function claimedJob<Payload>(
   state = { attempts: row.attempts },
 ): ClaimedJob<Payload> {
   const workerId = row.worker_id ?? WORKER_ID;
-  const fence = () => ({ id: row.id, workerId, attempts: state.attempts });
+  const fence = () => ({ id: row.id, workerId, claimGeneration: row.claim_generation });
   return {
     id: row.id,
     queue: row.queue,
@@ -270,13 +284,15 @@ function claimedJob<Payload>(
       return changed;
     },
     adjustAttempts: (delta) => {
-      const changed = statements.adjustAttempts.run({ ...fence(), delta }).changes > 0;
+      const changed =
+        statements.adjustAttempts.run({ ...fence(), now: Date.now(), delta }).changes > 0;
       if (changed) state.attempts = Math.max(0, state.attempts + delta);
       return changed;
     },
     heartbeat: () => {
+      const now = Date.now();
       const leaseMs = queues.get(row.queue)?.leaseMs ?? 60_000;
-      const held = statements.heartbeat.get({ ...fence(), leaseUntil: Date.now() + leaseMs });
+      const held = statements.heartbeat.get({ ...fence(), now, leaseUntil: now + leaseMs });
       if (!held) return "lost";
       return held.cancel_requested ? "cancelled" : "held";
     },
@@ -291,20 +307,30 @@ const queues = new Map<string, AnyQueue>();
 export function defineQueue<Payload extends object>(config: QueueConfig<Payload>) {
   const { name, leaseMs, maxAttempts, priority } = config;
 
+  const tryMergeWaiting = (
+    kind: string,
+    options: EnqueueOptions<Payload>,
+    runAt: number,
+    now: number,
+  ) => {
+    if (!options.mergeInto) return null;
+    for (const waiting of statements.waitingOfKind.all(name, kind)) {
+      const current = parseJobPayload(waiting.payload);
+      const merged = current && options.mergeInto(current);
+      if (!merged) continue;
+      const mergeRunAt = options.mergeDelayMs == null ? runAt : now + options.mergeDelayMs;
+      statements.merge.run(JSON.stringify(merged), mergeRunAt, waiting.id);
+      return waiting.id;
+    }
+    return null;
+  };
+
   const enqueueTx = db.transaction(
     (payload: Payload, options: EnqueueOptions<Payload>, now: number) => {
       const runAt = options.runAt ?? now + Math.max(0, options.delayMs ?? 0);
       const kind = payloadKind(name, payload);
-      if (options.mergeInto) {
-        for (const waiting of statements.waitingOfKind.all(name, kind)) {
-          const current = parseJobPayload(waiting.payload);
-          const merged = current && options.mergeInto(current);
-          if (!merged) continue;
-          const mergeRunAt = options.mergeDelayMs == null ? runAt : now + options.mergeDelayMs;
-          statements.merge.run(JSON.stringify(merged), mergeRunAt, waiting.id);
-          return waiting.id;
-        }
-      }
+      const mergedId = tryMergeWaiting(kind, options, runAt, now);
+      if (mergedId !== null) return mergedId;
       const dedupeKey = options.dedupeKey ?? null;
       const inserted = statements.insert.get(
         name,
@@ -317,7 +343,9 @@ export function defineQueue<Payload extends object>(config: QueueConfig<Payload>
         now,
       );
       if (inserted) return inserted.id;
-      return statements.activeByKey.get(name, dedupeKey ?? "")!.id;
+      const existing = statements.activeByKey.get(name, dedupeKey ?? "");
+      if (!existing) throw new Error(`Deduplicated job disappeared for ${name}`);
+      return existing.id;
     },
   );
 
@@ -495,6 +523,83 @@ export function ownsLock(name: string, owner: string) {
 }
 
 const inProcessLockTails = new Map<string, Promise<void>>();
+const lockWaiters = new Map<string, Set<() => void>>();
+
+function notifyLockWaiters(name: string) {
+  for (const wake of lockWaiters.get(name) ?? []) wake();
+}
+
+function waitForLockChange(name: string, delayMs: number) {
+  return new Promise<void>((resolve) => {
+    const waiters = lockWaiters.get(name) ?? new Set();
+    lockWaiters.set(name, waiters);
+    const finish = () => {
+      clearTimeout(timer);
+      waiters.delete(finish);
+      if (waiters.size === 0) lockWaiters.delete(name);
+      resolve();
+    };
+    const timer = setTimeout(finish, delayMs);
+    waiters.add(finish);
+  });
+}
+
+function sharedLockRange(name: string) {
+  const encoded = encodeURIComponent(name);
+  return {
+    start: `shared-lock:${encoded}:`,
+    end: `shared-lock:${encoded};`,
+  };
+}
+
+const insertSharedLockStatement = db.prepare<{ name: string; owner: string; expiresAt: number }>(
+  "INSERT INTO job_locks (name, owner, expires_at) VALUES (@name, @owner, @expiresAt)",
+);
+const hasSharedLockStatement = db.prepare<
+  { start: string; end: string; now: number },
+  { found: number }
+>(
+  "SELECT 1 AS found FROM job_locks WHERE name >= @start AND name < @end AND expires_at > @now LIMIT 1",
+);
+
+const trySharedLockTx = db.transaction(
+  (exclusiveName: string, sharedName: string, owner: string, ttlMs: number) => {
+    const now = Date.now();
+    if (statements.lockHeld.get(exclusiveName, now)) return false;
+    insertSharedLockStatement.run({ name: sharedName, owner, expiresAt: now + ttlMs });
+    return true;
+  },
+);
+
+function hasSharedLocks(name: string) {
+  const { start, end } = sharedLockRange(name);
+  return Boolean(hasSharedLockStatement.get({ start, end, now: Date.now() }));
+}
+
+function startLockHeartbeat(lockName: string, ttlMs: number) {
+  const heartbeat = setInterval(
+    () => {
+      try {
+        renewLock(lockName, WORKER_ID, ttlMs);
+      } catch (error) {
+        if (isDatabaseBusy(error)) return;
+        throw error;
+      }
+    },
+    Math.max(1000, Math.floor(ttlMs / 3)),
+  );
+  heartbeat.unref();
+  return heartbeat;
+}
+
+function releaseLockSafely(lockName: string) {
+  try {
+    releaseLock(lockName, WORKER_ID);
+  } catch (error) {
+    if (isDatabaseBusy(error)) return;
+    throw error;
+  }
+}
 
 export async function withLock<T>(
   name: string,
@@ -517,28 +622,66 @@ export async function withLock<T>(
       previousTail.then(() => true),
       new Promise<boolean>((resolve) => {
         timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now()));
-        timer.unref?.();
+        timer.unref();
       }),
     ]).finally(() => clearTimeout(timer));
     if (!gateAcquired) throw timedOut();
 
     while (!tryLock(name, WORKER_ID, ttlMs)) {
       if (Date.now() >= deadline) throw timedOut();
-      await new Promise((resolve) => setTimeout(resolve, Math.max(50, retryDelayMs)));
+      await waitForLockChange(name, Math.max(50, retryDelayMs));
     }
 
-    const heartbeat = setInterval(
-      () => renewLock(name, WORKER_ID, ttlMs),
-      Math.max(1000, Math.floor(ttlMs / 3)),
-    );
+    const heartbeat = startLockHeartbeat(name, ttlMs);
     try {
       return await fn();
     } finally {
       clearInterval(heartbeat);
-      releaseLock(name, WORKER_ID);
+      releaseLockSafely(name);
+      notifyLockWaiters(name);
     }
   } finally {
     releaseGate();
     if (inProcessLockTails.get(name) === tail) inProcessLockTails.delete(name);
   }
+}
+
+export async function withSharedLock<T>(
+  name: string,
+  fn: () => T,
+  { ttlMs = 120_000, waitTimeoutMs = 300_000, retryDelayMs = 250 } = {},
+) {
+  const deadline = Date.now() + Math.max(0, waitTimeoutMs);
+  const sharedName = `${sharedLockRange(name).start}${randomUUID()}`;
+  while (!trySharedLockTx.immediate(name, sharedName, WORKER_ID, ttlMs)) {
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for lock: ${name}`);
+    await waitForLockChange(name, Math.max(50, retryDelayMs));
+  }
+  const heartbeat = startLockHeartbeat(sharedName, ttlMs);
+  try {
+    return await fn();
+  } finally {
+    clearInterval(heartbeat);
+    releaseLockSafely(sharedName);
+    notifyLockWaiters(name);
+  }
+}
+
+export async function withExclusiveLock<T>(
+  name: string,
+  fn: () => T,
+  { ttlMs = 120_000, waitTimeoutMs = 300_000, retryDelayMs = 250 } = {},
+) {
+  const deadline = Date.now() + Math.max(0, waitTimeoutMs);
+  return withLock(
+    name,
+    async () => {
+      while (hasSharedLocks(name)) {
+        if (Date.now() >= deadline) throw new Error(`Timed out waiting for lock: ${name}`);
+        await waitForLockChange(name, Math.max(50, retryDelayMs));
+      }
+      return await fn();
+    },
+    { ttlMs, waitTimeoutMs, retryDelayMs },
+  );
 }

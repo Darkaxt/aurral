@@ -47,30 +47,23 @@ const selectCalendarArtist = db.prepare(`
   SELECT 1 FROM library_artists WHERE mbid IS NOT NULL AND TRIM(mbid) != '' LIMIT 1
 `);
 
-const ownedReleaseGroupCondition = (releaseGroupMbid: string) => `EXISTS (
-  SELECT 1
+const ownedAlbum = `(
+  SELECT owned_album.id
   FROM library_albums AS owned_album
   JOIN library_album_tracks AS owned_relation ON owned_relation.album_id = owned_album.id
   JOIN library_media_files AS owned_media
     ON owned_media.track_id = owned_relation.track_id
     AND (owned_media.album_id = owned_relation.album_id OR owned_media.album_id IS NULL)
   WHERE (
-      owned_album.release_group_mbid = ${releaseGroupMbid}
-      OR owned_album.mbid = ${releaseGroupMbid}
+      owned_album.release_group_mbid = calendar.release_group_mbid
+      OR owned_album.mbid = calendar.release_group_mbid
     )
     AND owned_media.available = 1
+  ORDER BY owned_album.id
+  LIMIT 1
 )`;
 
-export function upsertReleaseCalendarEntry({
-  releaseGroupMbid,
-  artistId,
-  title,
-  releaseDate,
-  releaseType = null,
-  secondaryTypes = [],
-  releaseStatuses = [],
-  refreshedAt = Date.now(),
-}: {
+export function upsertReleaseCalendarEntry(entry: {
   releaseGroupMbid: string;
   artistId: number;
   title: string;
@@ -80,15 +73,15 @@ export function upsertReleaseCalendarEntry({
   releaseStatuses?: string[];
   refreshedAt?: number;
 }) {
-  const timestamp = Number(refreshedAt) || Date.now();
+  const timestamp = Number(entry.refreshedAt) || Date.now();
   upsertRelease.run(
-    String(releaseGroupMbid || "").trim(),
-    Number(artistId),
-    String(title || "Unknown Album").trim() || "Unknown Album",
-    String(releaseDate || "").trim(),
-    releaseType ? String(releaseType).trim() : null,
-    JSON.stringify(Array.isArray(secondaryTypes) ? secondaryTypes : []),
-    JSON.stringify(Array.isArray(releaseStatuses) ? releaseStatuses : []),
+    String(entry.releaseGroupMbid || "").trim(),
+    Number(entry.artistId),
+    String(entry.title || "Unknown Album").trim() || "Unknown Album",
+    String(entry.releaseDate || "").trim(),
+    entry.releaseType ? String(entry.releaseType).trim() : null,
+    JSON.stringify(Array.isArray(entry.secondaryTypes) ? entry.secondaryTypes : []),
+    JSON.stringify(Array.isArray(entry.releaseStatuses) ? entry.releaseStatuses : []),
     timestamp,
     timestamp,
     timestamp,
@@ -157,20 +150,22 @@ export function replaceReleaseFeed(
   }[],
   at: number,
 ) {
-  clearFeed.run();
-  for (const release of releases) {
-    for (const artistMbid of release.artistMbids) {
-      insertFeedRelease.run(
-        artistMbid,
-        release.releaseGroupMbid,
-        release.title,
-        release.releaseDate,
-        release.type,
-        release.coverUrl,
-        at,
-      );
+  db.transaction(() => {
+    clearFeed.run();
+    for (const release of releases) {
+      for (const artistMbid of release.artistMbids) {
+        insertFeedRelease.run(
+          artistMbid,
+          release.releaseGroupMbid,
+          release.title,
+          release.releaseDate,
+          release.type,
+          release.coverUrl,
+          at,
+        );
+      }
     }
-  }
+  })();
 }
 
 export function projectReleaseFeed({ from, to, at }: { from: string; to: string; at: number }) {
@@ -180,46 +175,41 @@ export function projectReleaseFeed({ from, to, at }: { from: string; to: string;
   };
 }
 
-export function getReleaseCalendarEntries({
-  from,
-  to = null,
-  limit = 100,
-  artistIds = [],
-  soonestFirst = false,
-}: {
-  from?: string;
-  to?: string | null;
-  limit?: number;
-  artistIds?: unknown[];
-  soonestFirst?: boolean;
-} = {}) {
-  const fromDate = String(from || "").trim();
-  const toDate = String(to || "").trim();
-  if (!fromDate) return [];
-  const conditions = [
-    "calendar.present = 1",
-    "calendar.release_date >= ?",
-    `NOT ${ownedReleaseGroupCondition("calendar.release_group_mbid")}`,
-  ];
-  const parameters: (string | number)[] = [fromDate];
-  if (toDate) {
-    conditions.push("calendar.release_date <= ?");
-    parameters.push(toDate);
-  }
-  const normalizedArtistIds = [
+function normalizeCalendarArtistIds(artistIds: unknown[] | undefined) {
+  if (!Array.isArray(artistIds) || artistIds.length === 0) return null;
+  return [
     ...new Set(
-      (Array.isArray(artistIds) ? artistIds : [])
+      artistIds
         .map((value) => Number(value))
         .filter((value) => Number.isSafeInteger(value) && value > 0),
     ),
   ];
-  if (Array.isArray(artistIds) && artistIds.length > 0) {
+}
+
+export function getReleaseCalendarEntries(options: {
+  from: string;
+  to: string | null;
+  limit: number;
+  artistIds?: unknown[];
+  soonestFirst?: boolean;
+  includeOwned: boolean;
+}) {
+  const { from, to, limit } = options;
+  const conditions = ["calendar.present = 1", "calendar.release_date >= ?"];
+  if (!options.includeOwned) conditions.push(`${ownedAlbum} IS NULL`);
+  const parameters: (string | number)[] = [from];
+  if (to) {
+    conditions.push("calendar.release_date <= ?");
+    parameters.push(to);
+  }
+  const normalizedArtistIds = normalizeCalendarArtistIds(options.artistIds);
+  if (normalizedArtistIds) {
     if (normalizedArtistIds.length === 0) return [];
     conditions.push("calendar.artist_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))");
     parameters.push(JSON.stringify(normalizedArtistIds));
   }
-  parameters.push(Math.min(1000, Math.max(1, Number.parseInt(String(limit), 10) || 100)));
-  const order = soonestFirst ? "ASC" : "DESC";
+  parameters.push(Math.min(1000, limit));
+  const order = options.soonestFirst ? "ASC" : "DESC";
 
   const rows = db
     .prepare<(string | number)[], CalendarEntryRow>(`
@@ -244,7 +234,7 @@ export function getReleaseCalendarEntries({
         calendar.artist_id,
         album.id AS album_id
       FROM calendar_page AS calendar
-      LEFT JOIN library_albums AS album ON album.id = (
+      LEFT JOIN library_albums AS album ON album.id = COALESCE(${options.includeOwned ? ownedAlbum : "NULL"}, (
         SELECT candidate.id
         FROM library_albums AS candidate
         WHERE candidate.artist_id = calendar.artist_id
@@ -254,7 +244,7 @@ export function getReleaseCalendarEntries({
           )
         ORDER BY candidate.id
         LIMIT 1
-      )
+      ))
     )
     SELECT
       calendar.*,
@@ -303,7 +293,8 @@ export function getReleaseCalendarEntries({
       albumType: row.release_type || null,
       secondaryTypes: parseStringList(row.secondary_types_json),
       releaseStatuses: parseStringList(row.release_statuses_json),
-      available: false,
+      available: availableTrackCount > 0,
+      libraryAlbumId: availableTrackCount > 0 ? row.album_id : undefined,
       requested: row.requested === 1,
       trackCount,
       availableTrackCount,
@@ -311,7 +302,7 @@ export function getReleaseCalendarEntries({
         trackCount,
         trackFileCount: availableTrackCount,
         sizeOnDisk: Number(row.size_on_disk || 0),
-        percentOfTracks: 0,
+        percentOfTracks: trackCount ? (availableTrackCount / trackCount) * 100 : 0,
       },
     };
   });

@@ -1,34 +1,39 @@
+import { TrackDownloadStatus } from "../components/TrackDownloadStatus";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { parseResponse, type InferResponseType } from "hono/client";
-import { ArrowDown, ArrowUp, Check, Pause, Play, Plus } from "../components/icons";
-import ArtworkImage from "../components/ArtworkImage";
-import { useCollectionTint } from "../components/CollectionHeader";
+import { ArrowDown, ArrowUp, Music } from "../components/icons";
+import { ReleaseCoverImage } from "../components/ReleaseCoverImage";
+import { useCollectionTint } from "../hooks/useCollectionTint.ts";
 import { DiscoverRail } from "../components/DiscoverRail";
-import { DotLoader } from "../components/DotLoader";
 import RouteLink from "../components/RouteLink";
 import { Select, type SelectOption } from "../components/Select";
 import { SkeletonRail, SkeletonStatus } from "../components/Skeletons";
 import Tooltip from "../components/Tooltip";
 import { useAuth } from "../contexts/AuthContext";
 import { useToast } from "../contexts/ToastContext";
-import { useAudioQueue } from "../contexts/audioQueueContext.ts";
+import { useTrackPlayback } from "../hooks/useTrackPlayback";
+import { playlistQueue } from "../utils/trackAvailability";
 import { useDocumentTitle } from "../hooks/useDocumentTitle";
-import { playlistPath } from "../navigation/playlistPaths";
+import { PlaylistSyncAction } from "./PlaylistSync";
 import { resolveAlbumPath, resolveArtistPath } from "../navigation/resolveLinks.ts";
-import { queryClient, queryKeys } from "../queryClient.ts";
+import { queryClient } from "../queryClient.ts";
 import { trendingChartsQueryOptions } from "../queryOptions.ts";
 import { discoveryClient } from "../utils/api/clients/discovery.ts";
 import { normalizePlaylistQueueTrack } from "../utils/audioQueue.ts";
-import { formatRelativeTime } from "../utils/dateTime.ts";
-import { DiscoverPlaylistSection } from "./DiscoverPlaylistSection";
 import { browsePlaylistPath } from "../navigation/playlistPaths.ts";
+import type { TrackPlayback } from "../components/playbackAction";
+import { CollectionPlayButtons } from "../components/CollectionHeader";
 import { mapPreviewTracks } from "./deezerPreviewTracks.ts";
 import { getApiErrorMessage } from "../utils/api/errors.ts";
 import { TrendingArtistsRail } from "./TrendingArtistsRail";
-import { usePlaylistShelf } from "./usePlaylistShelf";
-import { useTrackSaveActions } from "../hooks/useTrackSaveActions";
-import { artworkHoverTint } from "../utils/imageColors.ts";
+import { TrackList, type TrackListRow } from "../components/TrackList";
+import { useSongMenu, useSongSelectionMenu } from "../components/TrackActions";
+import { useTrackFavorites } from "../hooks/useTrackFavorites";
+import { MusicItemMenu } from "../components/MusicItemMenu";
+import { formatDuration } from "./library/libraryShared";
+import { MusicCard } from "../components/MusicCard";
+import { ChartAlbumsRail } from "./ChartCards";
 import "./TrendingPage.css";
 import StatePanel from "../components/StatePanel";
 import {
@@ -40,9 +45,9 @@ import {
 type TrendingCharts = InferResponseType<typeof discoveryClient.trending.$get, 200>;
 type Songs = NonNullable<TrendingCharts["songs"]>;
 type Spotlight = NonNullable<Songs["spotlight"]>;
-type GenreShare = NonNullable<TrendingCharts["genreShare"]>;
 
 const SONG_GRID_END = 10;
+
 const SPARK_WIDTH = 220;
 const SPARK_HEIGHT = 56;
 const SPARK_PAD = 6;
@@ -125,7 +130,8 @@ function RankSparkline({ ranks }: { ranks: Spotlight["ranks"] }) {
   );
 }
 
-function GenreBars({ share }: { share: GenreShare }) {
+function GenreBars({ share }: { share: TrendingCharts["genreShare"] }) {
+  if (!share?.genres.length) return null;
   const top = share.genres[0]?.count || 1;
   return (
     <section className="trending-genres" aria-labelledby="trending-genres-title">
@@ -167,16 +173,375 @@ function TrendingSkeleton() {
   );
 }
 
+type PreviewTracks = ReturnType<typeof mapPreviewTracks>;
+
+function queueSong(track?: PreviewTracks[number]) {
+  return track?.streamUrl ? normalizePlaylistQueueTrack(track) : null;
+}
+
+function TrendingSpotlightSection({
+  lead,
+  leadTrack,
+  leadArtwork,
+  playback,
+  spotlight,
+  favorite,
+  menu,
+}: {
+  lead: Songs["items"][number];
+  leadTrack: PreviewTracks[number];
+  leadArtwork: string | null | undefined;
+  playback: TrackPlayback;
+  spotlight: Spotlight | null;
+  favorite: TrackListRow["favorite"];
+  menu: ReturnType<ReturnType<typeof useSongMenu>>;
+}) {
+  const leadAlbumPath = resolveAlbumPath({
+    artistName: lead.artistName,
+    albumName: lead.albumName,
+    deezerAlbumId: lead.deezerAlbumId,
+    trackName: lead.trackName,
+  });
+  const leadArtistPath = resolveArtistPath({ name: lead.artistName });
+  const showAlbum = Boolean(lead.albumName && lead.albumName !== lead.trackName);
+
+  return (
+    <section className="trending-spotlight" aria-label="No. 1 song">
+      <ReleaseCoverImage
+        src={leadArtwork}
+        alt=""
+        className="trending-spotlight__cover"
+        loading="eager"
+        placeholder={
+          <span className="trending-spotlight__cover trending-cover-placeholder">
+            <Music aria-hidden="true" />
+          </span>
+        }
+      />
+      <div className="trending-spotlight__main">
+        <h2 className="trending-spotlight__title">{lead.trackName}</h2>
+        <p className="trending-spotlight__by">
+          No. 1 ·{" "}
+          {leadArtistPath ? (
+            <RouteLink to={leadArtistPath}>{lead.artistName}</RouteLink>
+          ) : (
+            lead.artistName
+          )}
+          {showAlbum ? (
+            <>
+              {" · "}
+              {leadAlbumPath ? (
+                <RouteLink to={leadAlbumPath}>{lead.albumName}</RouteLink>
+              ) : (
+                lead.albumName
+              )}
+            </>
+          ) : null}
+          <TrackDownloadStatus status={menu.downloadStatus} />
+        </p>
+        <div className="trending-spotlight__actions">
+          <CollectionPlayButtons
+            label={lead.trackName}
+            previewOnly={leadTrack.isPreview}
+            isPlaying={!!playback.playing}
+            onPlay={playback.onPlay ?? undefined}
+            disabled={!playback.onPlay}
+          />
+          <MusicItemMenu label={lead.trackName} favorite={favorite} {...menu.menu} />
+        </div>
+      </div>
+      {spotlight ? (
+        <div className="trending-spotlight__trend">
+          <p className="trending-spotlight__stat">
+            {spotlight.daysAtTop} {spotlight.daysAtTop === 1 ? "day" : "days"}
+            <span>at No. 1</span>
+          </p>
+          <RankSparkline ranks={spotlight.ranks} />
+          <p className="trending-spotlight__caption">Rank, last 14 days</p>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function TrendingTopSongsSection({
+  songs,
+  tracks,
+  playback,
+  favoriteFor,
+  menuFor,
+}: {
+  songs: Songs;
+  tracks: PreviewTracks;
+  playback: ReturnType<typeof useTrackPlayback>["playback"];
+  favoriteFor: ReturnType<typeof useTrackFavorites>;
+  menuFor: ReturnType<typeof useSongMenu>;
+}) {
+  const [showAllSongs, setShowAllSongs] = useState(false);
+  const selectSongs = useSongSelectionMenu();
+  if (songs.items.length <= 1) return null;
+  const isDeezerPlaylist = /^\d+$/.test(songs.playlistId);
+  const visibleItems = showAllSongs ? songs.items.slice(1) : songs.items.slice(1, SONG_GRID_END);
+  const picks = visibleItems.flatMap((song, offset) => {
+    const index = offset + 1;
+    const track = tracks[index];
+    return track ? [{ song, track, queueTrack: queueSong(track) }] : [];
+  });
+  return (
+    <section className="trending-section" aria-labelledby="trending-songs-title">
+      <div className="artist-discover-rail__header">
+        <h2 id="trending-songs-title" className="artist-section-title--discover">
+          Top songs
+        </h2>
+        <div className="artist-discover-rail__actions">
+          {isDeezerPlaylist && (
+            <>
+              <PlaylistSyncAction
+                key={songs.playlistId}
+                provider="deezer"
+                playlistId={songs.playlistId}
+                playlist={{
+                  name: songs.playlistName,
+                  tracks: songs.items,
+                }}
+              />
+              <RouteLink
+                to={browsePlaylistPath("deezer", songs.playlistId)}
+                className="section-show-all"
+              >
+                Show all {songs.items.length}
+              </RouteLink>
+            </>
+          )}
+          {!isDeezerPlaylist && songs.items.length > SONG_GRID_END && (
+            <button
+              type="button"
+              className="section-show-all"
+              onClick={() => setShowAllSongs((prev) => !prev)}
+            >
+              {showAllSongs ? "Show top 10" : `Show all ${songs.items.length}`}
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="trending-songs">
+        <TrackList
+          variant="compact"
+          label="Top songs"
+          rows={picks.map(({ song, track, queueTrack }) => ({
+            key: song.key,
+            number: song.position,
+            title: song.trackName,
+            subtitle: song.artistName,
+            cover: { src: track.artworkUrl, label: track.albumName || track.trackName },
+            previewOnly: track.isPreview,
+            time: formatDuration(track.durationMs),
+            ...playback(queueTrack),
+            trailing: <Movement value={song.movement} />,
+            favorite: favoriteFor({
+              libraryTrackId: track.libraryTrackId,
+              title: track.trackName,
+            }),
+            ...menuFor(track, queueTrack),
+          }))}
+          selectionMenu={selectSongs(
+            picks.map(({ song, track, queueTrack }) => ({
+              key: song.key,
+              song: track,
+              queueTrack,
+            })),
+          )}
+        />
+      </div>
+    </section>
+  );
+}
+
+function TrendingGenreChartsRail({ genres }: { genres: TrendingCharts["genres"] }) {
+  if (!genres.length) return null;
+  return (
+    <DiscoverRail title="Charts by genre">
+      {genres.map((genre) => (
+        <MusicCard
+          key={genre.id}
+          kind="playlist"
+          name={`Top ${genre.name}`}
+          link={{ to: `/discover/trending/genres/${genre.id}` }}
+          detail={genre.artists.length > 0 ? `${genre.artists.join(", ")} and more` : null}
+          artwork={
+            <div className="trending-genre-card__cover">
+              {genre.covers.map((cover) => (
+                <ReleaseCoverImage
+                  placeholder={<span />}
+                  key={cover}
+                  src={cover}
+                  alt=""
+                  loading="lazy"
+                />
+              ))}
+            </div>
+          }
+        />
+      ))}
+    </DiscoverRail>
+  );
+}
+
+function TrendingHeader({
+  data,
+  pendingRegion,
+  onSelectRegion,
+}: {
+  data: TrendingCharts | undefined;
+  pendingRegion?: TrendingRegionChoice;
+  onSelectRegion?: (choice: TrendingRegionChoice) => void;
+}) {
+  const region = regionName(data?.region ?? null);
+  const pendingLabel = REGION_OPTIONS.find((option) => option.value === pendingRegion)?.label;
+  return (
+    <header className="trending-page__header">
+      <h1 className="page-title">Trending</h1>
+      {onSelectRegion ? (
+        <Select
+          className="trending-page__region"
+          aria-label="Chart country"
+          value={data?.regionChoice ?? "auto"}
+          options={REGION_OPTIONS}
+          triggerLabel={pendingLabel ?? region ?? "Automatic"}
+          disabled={Boolean(pendingRegion)}
+          onChange={onSelectRegion}
+          searchable
+        />
+      ) : (
+        region && <span className="trending-page__region">{region}</span>
+      )}
+    </header>
+  );
+}
+
+function TrendingUnavailableState({
+  error,
+  isFetching,
+  onRetry,
+}: {
+  error: Error | null;
+  isFetching: boolean;
+  onRetry: () => void;
+}) {
+  return (
+    <StatePanel
+      role={error ? "alert" : "status"}
+      title={error ? "Charts didn’t load" : "Charts are on the way"}
+      message={
+        error
+          ? getApiErrorMessage(error, "Aurral couldn't load the charts. Try again.")
+          : "Aurral fetches the charts from Apple Music and AurralBrainz a few minutes after it starts."
+      }
+      onRetry={onRetry}
+      retrying={isFetching}
+    />
+  );
+}
+
+function TrendingChartsBody({
+  data,
+  error,
+  isPending,
+  isFetching,
+  songs,
+  tracks,
+  leadArtwork,
+  playback,
+  onRetry,
+}: {
+  data: TrendingCharts | undefined;
+  error: Error | null;
+  isPending: boolean;
+  isFetching: boolean;
+  songs: Songs | null;
+  tracks: PreviewTracks;
+  leadArtwork: string | null | undefined;
+  playback: ReturnType<typeof useTrackPlayback>["playback"];
+  onRetry: () => void;
+}) {
+  const favoriteFor = useTrackFavorites(tracks);
+  const menuFor = useSongMenu();
+  if (isPending) return <TrendingSkeleton />;
+  if (error || !data || !hasAnyTrendingCharts(data)) {
+    return <TrendingUnavailableState error={error} isFetching={isFetching} onRetry={onRetry} />;
+  }
+  const lead = songs?.items.at(0);
+  const leadTrack = tracks.at(0);
+  const leadSong = queueSong(leadTrack);
+
+  return (
+    <>
+      {songs && lead && leadTrack ? (
+        <TrendingSpotlightSection
+          lead={lead}
+          leadTrack={leadTrack}
+          leadArtwork={leadArtwork}
+          playback={playback(leadSong)}
+          spotlight={songs.spotlight}
+          favorite={favoriteFor({
+            libraryTrackId: leadTrack.libraryTrackId,
+            title: leadTrack.trackName,
+          })}
+          menu={menuFor(leadTrack, leadSong)}
+        />
+      ) : null}
+      {songs ? (
+        <TrendingTopSongsSection
+          songs={songs}
+          tracks={tracks}
+          playback={playback}
+          favoriteFor={favoriteFor}
+          menuFor={menuFor}
+        />
+      ) : null}
+      {data.albums ? <ChartAlbumsRail albums={data.albums} /> : null}
+      {data.artists ? <TrendingArtistsRail title="Top artists" artists={data.artists} /> : null}
+      <TrendingGenreChartsRail genres={data.genres} />
+      <GenreBars share={data.genreShare} />
+    </>
+  );
+}
+
+function useTrendingPlayback(songs: Songs | null) {
+  const tracks = useMemo(
+    () => mapPreviewTracks(songs?.items, songs?.playlistId ?? "trending"),
+    [songs],
+  );
+  const playbackSource = useMemo(
+    () => ({
+      type: "trending-songs",
+      id: songs?.playlistId ?? "trending",
+      label: songs?.playlistName ?? "Top songs",
+      recordHistory: true,
+    }),
+    [songs?.playlistId, songs?.playlistName],
+  );
+  const { playback } = useTrackPlayback(playbackSource, () =>
+    playlistQueue(tracks).map((track) => normalizePlaylistQueueTrack(track)),
+  );
+  return { tracks, playback };
+}
+
+function resolveLeadArtwork(songs: Songs | null) {
+  const lead = songs?.items.at(0);
+  return lead?.largeArtworkUrl || lead?.artworkUrl;
+}
+
+function hasAnyTrendingCharts(data: TrendingCharts) {
+  return Boolean(data.songs || data.albums || data.artists || data.genres.length > 0);
+}
+
 export default function TrendingPage() {
   useDocumentTitle("Trending");
-  const { user, hasPermission } = useAuth();
-  const { showSuccess, showError } = useToast();
+  const { user } = useAuth();
+  const { showError } = useToast();
   const chartsQuery = trendingChartsQueryOptions(user?.id);
   const { data, error, isPending, isFetching, refetch } = useQuery(chartsQuery);
-  const { data: shelf } = usePlaylistShelf("featured");
-  const trackSaveActions = useTrackSaveActions();
-  const { playQueue, togglePlayPause, currentTrack, isPlaying, matchesSource } = useAudioQueue();
-  const [savingPlaylist, setSavingPlaylist] = useState(false);
   const regionMutation = useMutation({
     mutationFn: (region: TrendingRegionChoice) =>
       parseResponse(discoveryClient.trending.region.$put({ json: { region } })),
@@ -188,384 +553,27 @@ export default function TrendingPage() {
   });
 
   const songs = data?.songs ?? null;
-  const lead = songs?.items[0];
-  const leadArtwork = lead?.largeArtworkUrl || lead?.artworkUrl;
+  const leadArtwork = resolveLeadArtwork(songs);
   const tint = useCollectionTint(leadArtwork);
-  const tracks = useMemo(
-    () => mapPreviewTracks(songs?.items, songs?.playlistId ?? "trending"),
-    [songs],
-  );
-  const playbackSource = useMemo(
-    () => ({
-      type: "trending-songs",
-      id: songs?.playlistId ?? "trending",
-      label: songs?.playlistName ?? "Top songs",
-      recordHistory: false,
-    }),
-    [songs?.playlistId, songs?.playlistName],
-  );
-  const queueTracks = useMemo(
-    () =>
-      tracks
-        .filter((track) => track.streamUrl)
-        .map((track) => normalizePlaylistQueueTrack(track, { recordHistory: false })),
-    [tracks],
-  );
-  const currentId = matchesSource(playbackSource) ? String(currentTrack?.id ?? "") : "";
-  const isTrackPlaying = (index: number) => currentId === tracks[index]?.id && isPlaying;
-  const playFrom = (index: number) => {
-    const track = tracks[index];
-    if (!track?.streamUrl) return;
-    if (currentId === track.id) {
-      togglePlayPause();
-      return;
-    }
-    playQueue(queueTracks, { startTrackId: track.id, source: playbackSource });
-  };
-
-  const savePlaylist = async () => {
-    if (!songs) return;
-    setSavingPlaylist(true);
-    try {
-      const result = await parseResponse(
-        discoveryClient.playlists[":provider"][":playlistId"].library.$post({
-          param: { provider: "deezer", playlistId: encodeURIComponent(songs.playlistId) },
-        }),
-      );
-      queryClient.setQueryData(chartsQuery.queryKey, (current) =>
-        current?.songs
-          ? { ...current, songs: { ...current.songs, libraryPlaylistId: result.playlistId } }
-          : current,
-      );
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.browsePlaylist(user?.id, "deezer", songs.playlistId),
-      });
-      showSuccess(
-        result.alreadyAdded
-          ? `${result.name} is already in your playlists`
-          : `Added ${result.name} to your playlists. It syncs with Deezer daily.`,
-      );
-    } catch (err) {
-      showError(getApiErrorMessage(err, "Couldn't save this chart. Nothing was added. Try again."));
-    } finally {
-      setSavingPlaylist(false);
-    }
-  };
-
-  const region = regionName(data?.region ?? null);
-  const updated = data?.updatedAt ? formatRelativeTime(new Date(data.updatedAt)) : null;
-  const canPickRegion = user?.role === "admin";
-  const pendingRegion = regionMutation.isPending
-    ? REGION_OPTIONS.find((option) => option.value === regionMutation.variables)?.label
-    : null;
-  const status = pendingRegion ? "updating" : updated ? `updated ${updated}` : null;
-  const popularPlaylists =
-    shelf?.categories.find((category) => category.id === "genre-0")?.playlists ?? [];
-  const hasCharts = Boolean(
-    data && (data.songs || data.albums || data.artists || data.genres.length > 0),
-  );
-
-  const renderCharts = () => {
-    if (isPending) return <TrendingSkeleton />;
-    if (error || !hasCharts) {
-      return (
-        <StatePanel
-          role={error ? "alert" : "status"}
-          title={error ? "Charts didn’t load" : "Charts are on the way"}
-          message={
-            error
-              ? getApiErrorMessage(error, "Aurral couldn't load the charts. Try again.")
-              : "Aurral fetches the charts from Deezer and Apple Music a few minutes after it starts."
-          }
-          onRetry={() => refetch()}
-          retrying={isFetching}
-        />
-      );
-    }
-    const leadTrack = tracks[0];
-    const leadPlaying = isTrackPlaying(0);
-    const leadAlbumPath = lead
-      ? resolveAlbumPath({
-          artistName: lead.artistName,
-          albumName: lead.albumName,
-          deezerAlbumId: lead.deezerAlbumId,
-          trackName: lead.trackName,
-        })
-      : null;
-    const leadArtistPath = lead ? resolveArtistPath({ name: lead.artistName }) : null;
-    const canSavePlaylist = hasPermission("accessPlaylists");
-
-    return (
-      <>
-        {lead && leadTrack ? (
-          <section className="trending-spotlight" aria-label="No. 1 song">
-            {leadArtwork ? (
-              <ArtworkImage
-                src={leadArtwork}
-                alt=""
-                className="trending-spotlight__cover"
-                loading="eager"
-              />
-            ) : (
-              <span className="trending-spotlight__cover" />
-            )}
-            <div className="trending-spotlight__main">
-              <h2 className="trending-spotlight__title">{lead.trackName}</h2>
-              <p className="trending-spotlight__by">
-                No. 1 ·{" "}
-                {leadArtistPath ? (
-                  <RouteLink to={leadArtistPath}>{lead.artistName}</RouteLink>
-                ) : (
-                  lead.artistName
-                )}
-                {lead.albumName && lead.albumName !== lead.trackName ? (
-                  <>
-                    {" · "}
-                    {leadAlbumPath ? (
-                      <RouteLink to={leadAlbumPath}>{lead.albumName}</RouteLink>
-                    ) : (
-                      lead.albumName
-                    )}
-                  </>
-                ) : null}
-              </p>
-              <div className="trending-spotlight__actions">
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => playFrom(0)}
-                  disabled={!leadTrack.streamUrl}
-                >
-                  {leadPlaying ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
-                  {leadPlaying ? "Pause" : "Preview"}
-                </button>
-                {trackSaveActions.onAddTrackToLibrary ? (
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={() => trackSaveActions.onAddTrackToLibrary?.(leadTrack)}
-                    disabled={Boolean(trackSaveActions.libraryTrackSavingKey)}
-                  >
-                    {trackSaveActions.libraryTrackSavingKey === leadTrack.id ? (
-                      <DotLoader size="sm" label={null} />
-                    ) : (
-                      <Plus aria-hidden="true" />
-                    )}
-                    Add to Library
-                  </button>
-                ) : null}
-              </div>
-            </div>
-            {songs?.spotlight ? (
-              <div className="trending-spotlight__trend">
-                <p className="trending-spotlight__stat">
-                  {songs.spotlight.daysAtTop} {songs.spotlight.daysAtTop === 1 ? "day" : "days"}
-                  <span>at No. 1</span>
-                </p>
-                <RankSparkline ranks={songs.spotlight.ranks} />
-                <p className="trending-spotlight__caption">Rank, last 14 days</p>
-              </div>
-            ) : null}
-          </section>
-        ) : null}
-
-        {songs && songs.items.length > 1 ? (
-          <section className="trending-section" aria-labelledby="trending-songs-title">
-            <div className="artist-discover-rail__header">
-              <h2 id="trending-songs-title" className="artist-section-title--discover">
-                Top songs
-              </h2>
-              <div className="artist-discover-rail__actions">
-                {canSavePlaylist && songs.libraryPlaylistId ? (
-                  <RouteLink
-                    to={playlistPath(songs.libraryPlaylistId)}
-                    className="section-show-all trending-section__saved"
-                  >
-                    <Check aria-hidden="true" />
-                    Saved as playlist
-                  </RouteLink>
-                ) : canSavePlaylist ? (
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={savePlaylist}
-                    disabled={savingPlaylist}
-                  >
-                    {savingPlaylist ? <DotLoader size="sm" label={null} /> : null}
-                    Save as playlist
-                  </button>
-                ) : null}
-                <RouteLink
-                  to={browsePlaylistPath("deezer", songs.playlistId)}
-                  className="section-show-all"
-                >
-                  Show all {songs.items.length}
-                </RouteLink>
-              </div>
-            </div>
-            <ol className="trending-songs">
-              {songs.items.slice(1, SONG_GRID_END).map((song, offset) => {
-                const index = offset + 1;
-                const playing = isTrackPlaying(index);
-                return (
-                  <li key={song.key}>
-                    <button
-                      type="button"
-                      className={`trending-song${currentId === tracks[index]?.id ? " is-current" : ""}`}
-                      onClick={() => playFrom(index)}
-                      disabled={!song.preview_url}
-                      aria-label={`${playing ? "Pause" : "Play"} ${song.trackName} by ${song.artistName}`}
-                    >
-                      <span className="trending-song__rank">{song.position}</span>
-                      <span className="trending-song__art">
-                        {song.artworkUrl ? (
-                          <ArtworkImage src={song.artworkUrl} alt="" loading="lazy" />
-                        ) : null}
-                        <span className="trending-song__play">
-                          {playing ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
-                        </span>
-                      </span>
-                      <span className="trending-song__text">
-                        <span className="trending-song__title">{song.trackName}</span>
-                        <span className="trending-song__artist">{song.artistName}</span>
-                      </span>
-                      <Movement value={song.movement} />
-                    </button>
-                  </li>
-                );
-              })}
-            </ol>
-          </section>
-        ) : null}
-
-        {data?.albums?.length ? (
-          <DiscoverRail title="Top albums">
-            {data.albums.map((album) => {
-              const label = `No. ${album.position}, ${album.name} by ${album.artistName}`;
-              const text = (
-                <>
-                  <div className="artist-card-title-row--discover">
-                    <Tooltip content={album.name}>
-                      <span className="artist-card-title--discover">{album.name}</span>
-                    </Tooltip>
-                  </div>
-                  <p className="artist-card-meta--discover">{album.artistName}</p>
-                </>
-              );
-              const to = resolveAlbumPath({ artistName: album.artistName, albumName: album.name });
-              return (
-                <div key={album.key} className="artist-discover-shelf-card">
-                  <div
-                    className="artist-discover-card artist-discover-card--album"
-                    data-artwork-scope
-                    {...artworkHoverTint}
-                  >
-                    <div className="artist-discover-card__cover" data-artwork>
-                      {album.artworkUrl ? (
-                        <ArtworkImage
-                          src={album.artworkUrl}
-                          alt=""
-                          className="artist-discover-card__image"
-                          loading="lazy"
-                        />
-                      ) : null}
-                      <span className="trending-album__rank" aria-hidden="true">
-                        {album.position}
-                      </span>
-                    </div>
-                    <div className="artist-discover-card__content">
-                      {to ? (
-                        <RouteLink
-                          to={to}
-                          className="artist-discover-card__text card-link"
-                          aria-label={label}
-                        >
-                          {text}
-                        </RouteLink>
-                      ) : (
-                        <div className="artist-discover-card__text">{text}</div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </DiscoverRail>
-        ) : null}
-
-        {data?.artists ? <TrendingArtistsRail title="Top artists" artists={data.artists} /> : null}
-
-        {data && data.genres.length > 0 ? (
-          <DiscoverRail title="Charts by genre">
-            {data.genres.map((genre) => (
-              <div key={genre.id} className="artist-discover-shelf-card">
-                <div className="artist-discover-card artist-discover-card--playlist">
-                  <div className="artist-discover-card__cover trending-genre-card__cover">
-                    {genre.covers.map((cover) => (
-                      <ArtworkImage key={cover} src={cover} alt="" loading="lazy" />
-                    ))}
-                  </div>
-                  <div className="artist-discover-card__content">
-                    <RouteLink
-                      to={`/discover/trending/genres/${genre.id}`}
-                      className="artist-discover-card__text card-link"
-                      aria-label={`Open Top ${genre.name}`}
-                    >
-                      <div className="artist-card-title-row--discover">
-                        <span className="artist-card-title--discover">Top {genre.name}</span>
-                      </div>
-                      <p className="artist-card-meta--discover">
-                        {genre.artists.length > 0 ? `${genre.artists.join(", ")} and more` : null}
-                      </p>
-                    </RouteLink>
-                  </div>
-                </div>
-              </div>
-            ))}
-          </DiscoverRail>
-        ) : null}
-
-        {data?.genreShare?.genres.length || popularPlaylists.length > 0 ? (
-          <div className="trending-pair">
-            {data?.genreShare?.genres.length ? <GenreBars share={data.genreShare} /> : null}
-            <DiscoverPlaylistSection
-              title="Popular playlists"
-              playlists={popularPlaylists}
-              viewAllTo="/discover/playlists"
-            />
-          </div>
-        ) : null}
-      </>
-    );
-  };
-
+  const { tracks, playback } = useTrendingPlayback(songs);
   return (
     <div className="trending-page" style={tint ? { "--collection-tint": tint } : undefined}>
-      <header className="trending-page__header">
-        <h1 className="page-title">Trending</h1>
-        {canPickRegion || region || status ? (
-          <p className="trending-page__meta">
-            {canPickRegion ? (
-              <Select
-                className="trending-page__region"
-                aria-label="Chart country"
-                value={data?.regionChoice ?? "auto"}
-                options={REGION_OPTIONS}
-                triggerLabel={pendingRegion ?? region ?? "Automatic"}
-                onChange={(choice) => {
-                  if (!regionMutation.isPending) regionMutation.mutate(choice);
-                }}
-                searchable
-              />
-            ) : (
-              region
-            )}
-            {(canPickRegion || region) && status ? " · " : null}
-            {status}
-          </p>
-        ) : null}
-      </header>
-      {renderCharts()}
+      <TrendingHeader
+        data={data}
+        pendingRegion={regionMutation.isPending ? regionMutation.variables : undefined}
+        onSelectRegion={user?.role === "admin" ? regionMutation.mutate : undefined}
+      />
+      <TrendingChartsBody
+        data={data}
+        error={error}
+        isPending={isPending}
+        isFetching={isFetching}
+        songs={songs}
+        tracks={tracks}
+        leadArtwork={leadArtwork}
+        playback={playback}
+        onRetry={() => void refetch()}
+      />
     </div>
   );
 }

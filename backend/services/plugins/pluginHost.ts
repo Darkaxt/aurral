@@ -3,9 +3,10 @@ import { mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import type { Readable } from "node:stream";
-import { fileURLToPath } from "node:url";
 import * as v from "valibot";
+import { isDatabaseBusy } from "../../config/db-sqlite.ts";
 import { logger } from "../logger.ts";
+import { resolveRuntimeEntry } from "../runtimeEntry.ts";
 import { PLUGIN_MAIN, pluginDataFolder, pluginFolder } from "./pluginManifest.ts";
 import {
   clearBrokenCalls,
@@ -15,9 +16,9 @@ import {
   type InstalledPlugin,
 } from "./pluginStore.ts";
 
-const RUNNER = fileURLToPath(new URL("./pluginRunner.ts", import.meta.url));
+const RUNNER = resolveRuntimeEntry(import.meta.url, "./pluginRunner.ts");
 const START_TIMEOUT_MS = 30_000;
-const IDLE_MS = 5 * 60_000;
+const IDLE_MS = 60_000;
 const HEAP_MB = 256;
 const MAX_BROKEN_IN_A_ROW = 3;
 const MAX_LOG_LINE = 2000;
@@ -56,6 +57,18 @@ const running = new Map<string, Running>();
 let nextCallId = 1;
 
 const logCategory = (id: string) => `plugin:${id}`;
+
+function whenDatabaseFree(plugin: InstalledPlugin, write: () => void) {
+  try {
+    write();
+  } catch (error) {
+    if (!isDatabaseBusy(error)) throw error;
+    logger.info(
+      logCategory(plugin.id),
+      "Could not save the plugin's status, the database was busy",
+    );
+  }
+}
 
 function pluginEnv() {
   return Object.fromEntries(
@@ -105,7 +118,7 @@ function start(plugin: InstalledPlugin, code: string): Running {
   const child = fork(RUNNER, [path.join(pluginFolder(plugin.id), PLUGIN_MAIN)], {
     cwd: pluginFolder(plugin.id),
     env: pluginEnv(),
-    execArgv: [`--max-old-space-size=${HEAP_MB}`],
+    execArgv: ["--max-semi-space-size=1", "--optimize-for-size", `--max-old-space-size=${HEAP_MB}`],
     silent: true,
   });
   forwardLines(plugin.id, child.stdout, "info");
@@ -198,25 +211,54 @@ function runningPlugin(plugin: InstalledPlugin) {
   return state;
 }
 
-async function send(plugin: InstalledPlugin, request: PluginRequest, timeoutMs: number) {
+async function send(
+  plugin: InstalledPlugin,
+  request: PluginRequest,
+  timeoutMs: number,
+  stopOnTimeout: boolean,
+  signal?: AbortSignal,
+) {
+  if (signal?.aborted) throw new PluginError("cancelled");
   const state = runningPlugin(plugin);
   if (state.idle) clearTimeout(state.idle);
   const id = nextCallId++;
   try {
     const exports = await state.ready;
+    if (signal?.aborted) throw new PluginError("cancelled");
     if (!exports.includes(request.path))
       throw new BrokenPlugin(`${PLUGIN_MAIN} doesn't export ${request.path}`);
     return await new Promise<unknown>((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const onAbort = () => {
+        state.pending.delete(id);
+        cleanup();
+        reject(new PluginError("cancelled"));
+      };
       const timer = setTimeout(() => {
         state.pending.delete(id);
+        signal?.removeEventListener("abort", onAbort);
         reject(new BrokenPlugin(`didn't answer within ${Math.round(timeoutMs / 1000)} seconds`));
-        stopPlugin(plugin.id);
+        if (stopOnTimeout) stopPlugin(plugin.id);
       }, timeoutMs);
-      state.pending.set(id, { resolve, reject, timer });
+      signal?.addEventListener("abort", onAbort, { once: true });
+      state.pending.set(id, {
+        resolve: (value) => {
+          cleanup();
+          resolve(value);
+        },
+        reject: (error) => {
+          cleanup();
+          reject(error);
+        },
+        timer,
+      });
       state.child.send({ type: "call", id, ...request }, (error) => {
         if (!error) return;
         state.pending.delete(id);
-        clearTimeout(timer);
+        cleanup();
         reject(new BrokenPlugin(`couldn't receive the request: ${error.message}`));
       });
     });
@@ -228,7 +270,11 @@ async function send(plugin: InstalledPlugin, request: PluginRequest, timeoutMs: 
 function recordFailure(
   plugin: InstalledPlugin,
   error: unknown,
-  { countFailures, logFailures }: { countFailures: boolean; logFailures: boolean },
+  {
+    countFailures,
+    logFailures,
+    recordError,
+  }: { countFailures: boolean; logFailures: boolean; recordError: boolean },
 ) {
   const broken = error instanceof BrokenPlugin;
   const thrown = error instanceof Error && !broken;
@@ -239,14 +285,18 @@ function recordFailure(
       version: plugin.manifest.version,
     });
   }
-  recordPluginError(plugin.id, message);
-  if (!broken || !countFailures) return new PluginError(message);
-  const count = countBrokenCall(plugin.id);
-  if (count >= MAX_BROKEN_IN_A_ROW) {
-    stopPlugin(plugin.id);
-    disablePlugin(plugin.id, `${message}. Turned off after ${count} failures in a row.`);
-    logger.error(logCategory(plugin.id), `${plugin.manifest.name} was turned off`, {
-      reason: message,
+  if (recordError || (broken && countFailures)) {
+    whenDatabaseFree(plugin, () => {
+      if (recordError) recordPluginError(plugin.id, message);
+      if (!broken || !countFailures) return;
+      const count = countBrokenCall(plugin.id);
+      if (count >= MAX_BROKEN_IN_A_ROW) {
+        stopPlugin(plugin.id);
+        disablePlugin(plugin.id, `${message}. Turned off after ${count} failures in a row.`);
+        logger.error(logCategory(plugin.id), `${plugin.manifest.name} was turned off`, {
+          reason: message,
+        });
+      }
     });
   }
   return new PluginError(message);
@@ -259,10 +309,22 @@ export async function callPlugin<Schema extends v.GenericSchema>(
   request: PluginRequest,
   output: Schema,
   timeoutMs: number,
-  { countFailures = true, logFailures = true } = {},
+  {
+    countFailures = true,
+    logFailures = true,
+    recordError = true,
+    stopOnTimeout = true,
+    signal,
+  }: {
+    countFailures?: boolean;
+    logFailures?: boolean;
+    recordError?: boolean;
+    stopOnTimeout?: boolean;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<v.InferOutput<Schema>> {
   try {
-    const value = await send(plugin, request, timeoutMs);
+    const value = await send(plugin, request, timeoutMs, stopOnTimeout, signal);
     const parsed = v.safeParse(output, value);
     if (!parsed.success) {
       const [issue] = parsed.issues;
@@ -271,10 +333,13 @@ export async function callPlugin<Schema extends v.GenericSchema>(
         `returned something Aurral can't read${at ? ` at ${at}` : ""}: ${issue.message}`,
       );
     }
-    clearBrokenCalls(plugin.id);
-    if (plugin.lastError) recordPluginError(plugin.id, null);
+    whenDatabaseFree(plugin, () => {
+      clearBrokenCalls(plugin.id);
+      if (plugin.lastError) recordPluginError(plugin.id, null);
+    });
     return parsed.output;
   } catch (error) {
-    throw recordFailure(plugin, error, { countFailures, logFailures });
+    if (signal?.aborted) throw new PluginError("cancelled");
+    throw recordFailure(plugin, error, { countFailures, logFailures, recordError });
   }
 }

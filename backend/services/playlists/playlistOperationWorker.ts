@@ -5,6 +5,7 @@ import { setPlaylistOperationWorkerState } from "./playlistOperationQueue.ts";
 import { logger } from "../logger.ts";
 import { asAppError } from "../../../lib/errors.ts";
 import { getBulkOperation, saveBulkOperation } from "./bulkOperationStore.ts";
+import { registerLocalPlaylistOperationStatus } from "../downloadJobs/downloadOwnerClient.ts";
 
 type PlaylistOperation = Record<string, unknown>;
 
@@ -12,12 +13,15 @@ let currentLabel: string | null = null;
 let flowRunLabel: string | null = null;
 
 const isPlaylistImport = (payload: PlaylistOperation) =>
-  payload.kind === "static-playlist-create" && payload.importSource != null;
+  payload.kind === "static-playlist-create" &&
+  (payload.importSource != null || typeof payload.importProvider === "string");
 
-const importProvider = ({ importSource }: PlaylistOperation) =>
-  typeof importSource === "object" && importSource !== null && "provider" in importSource
-    ? importSource.provider || null
-    : null;
+const importProvider = ({ importSource, importProvider: provider }: PlaylistOperation) => {
+  if (typeof importSource === "object" && importSource !== null && "provider" in importSource) {
+    return importSource.provider || null;
+  }
+  return typeof provider === "string" && provider ? provider : null;
+};
 
 const importContext = (payload: PlaylistOperation, job: Pick<TypedJob<unknown>, "id">) => ({
   provider: importProvider(payload),
@@ -148,3 +152,5 @@ export function getPlaylistOperationWorkerStatus() {
     currentLabel: flowRunLabel ?? currentLabel,
   };
 }
+
+registerLocalPlaylistOperationStatus(getPlaylistOperationWorkerStatus);

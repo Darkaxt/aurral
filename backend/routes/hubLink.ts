@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import * as v from "valibot";
-import { requireAuth, requireUserAccount } from "../middleware/guards.ts";
+import { requireAuth, requireRecentAuth, requireUserAccount } from "../middleware/guards.ts";
 import type { AppEnv } from "../middleware/requestUser.ts";
 import { validate } from "../middleware/validate.ts";
 import { getCommunityProfile } from "../services/discovery/browsePlaylists.ts";
@@ -13,7 +13,13 @@ import {
   removeFriend,
   shareListening,
 } from "../services/hubFriends.ts";
-import { forgetHubLink, HubLinkError, hubLinkStatus, startHubLink } from "../services/hubLink.ts";
+import {
+  forgetHubLink,
+  HubLinkError,
+  hubLinkStatus,
+  setHubLinkSignIn,
+  startHubLink,
+} from "../services/hubLink.ts";
 import {
   makePlaylistPrivate,
   makePlaylistPublic,
@@ -21,13 +27,15 @@ import {
   publicPlaylistState,
 } from "../services/publicPlaylists.ts";
 import { imageSizes } from "../../lib/imageSizes.ts";
-import { sendImageFile } from "./shared/sendImageFile.ts";
+import { sendFile } from "../services/fileResponses.ts";
+import { sendViaNode } from "./shared/sendViaNode.ts";
 
 const name = v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(500));
 const artQuery = v.object({
   artist: name,
   album: v.optional(name),
   mbid: v.optional(name),
+  track: v.optional(name),
   w: v.optional(v.string()),
 });
 
@@ -35,18 +43,45 @@ export default new Hono<AppEnv>()
   .basePath("/hub-link")
   .use(requireAuth, requireUserAccount)
   .get("/", async (c) => c.json(await hubLinkStatus(c.var.user.id)))
-  .post("/", async (c) => {
+  .post("/", requireRecentAuth(), async (c) => {
     try {
       return c.json(await startHubLink(c.var.user));
     } catch (error) {
-      if (error instanceof HubLinkError) return c.json({ error: error.message }, 502);
+      if (error instanceof HubLinkError) {
+        return c.json({ error: error.code || error.message, message: error.message }, error.status);
+      }
       throw error;
     }
   })
   .delete("/", async (c) => {
-    forgetHubLink(c.var.user.id);
-    return c.json(await hubLinkStatus(c.var.user.id));
+    try {
+      forgetHubLink(c.var.user.id);
+      return c.json(await hubLinkStatus(c.var.user.id));
+    } catch (error) {
+      if (error instanceof HubLinkError) {
+        return c.json({ error: error.code || error.message, message: error.message }, error.status);
+      }
+      throw error;
+    }
   })
+  .put(
+    "/sign-in",
+    requireRecentAuth(),
+    validate("json", v.object({ allowSignIn: v.boolean() })),
+    async (c) => {
+      try {
+        return c.json(await setHubLinkSignIn(c.var.user.id, c.req.valid("json").allowSignIn));
+      } catch (error) {
+        if (error instanceof HubLinkError) {
+          return c.json(
+            { error: error.code || error.message, message: error.message },
+            error.status,
+          );
+        }
+        throw error;
+      }
+    },
+  )
   .get("/friends", async (c) => {
     try {
       return c.json(await friendLists(c.var.user.id));
@@ -56,16 +91,16 @@ export default new Hono<AppEnv>()
     }
   })
   .get("/friends/art", validate("query", artQuery), async (c) => {
-    const { artist, album, mbid, w } = c.req.valid("query");
+    const { w, ...query } = c.req.valid("query");
     const width = Number(w) || 0;
-    const art = await friendArt(artist, album, mbid);
+    const art = await friendArt(query, width);
     const missing = () => {
       c.header("Cache-Control", "private, max-age=3600");
       return c.json({ error: "Artwork not found" }, 404);
     };
     if ("file" in art && art.file) {
       c.header("Cache-Control", "private, max-age=86400");
-      const sent = await sendImageFile(c, art.file.filePath, width, {
+      const sent = await sendViaNode(c, sendFile, art.file.filePath, {
         contentType: art.file.contentType,
         dotfiles: "deny",
       });

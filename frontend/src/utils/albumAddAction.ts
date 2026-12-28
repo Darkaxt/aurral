@@ -19,7 +19,7 @@ type AlbumRequestResult = {
 };
 
 export const buildAlbumAddAction = (releaseDate?: string | null) => ({
-  label: isUnreleased(releaseDate) ? "Download when it's out" : "Download album",
+  label: isUnreleased(releaseDate) ? "Download when it's out" : "Add to Library",
   icon: Download,
 });
 
@@ -61,30 +61,40 @@ export const countReleaseTracks = <T extends ReleaseLibraryInfo>(
   };
 };
 
+const describeUnreleasedAlbumMessage = (
+  title: string | null | undefined,
+  rawReleaseDate: string | null | undefined,
+) => {
+  const releaseDate = formatCalendarDate(rawReleaseDate);
+  return releaseDate
+    ? `${title} comes out ${releaseDate}. Aurral will download it then.`
+    : `${title} isn't out yet. Aurral will download it when it comes out.`;
+};
+
 export const describeAlbumRequestResult = (
   result: AlbumRequestResult | null | undefined,
   title: string | null | undefined,
 ) => {
-  if (result?.status === "blocked" || result?.albumStatus?.status === "blocked") {
+  if (!result) return { kind: "success", message: `Added ${title} to your Library` };
+  const status = result.status;
+  const albumStatus = result.albumStatus?.status;
+  if (status === "blocked" || albumStatus === "blocked") {
     return {
       kind: "info",
-      message: `${title} is in your library, but nothing is downloading. Open the album to see why.`,
+      message: `${title} is in your Library, but nothing is downloading. Open the album to see why.`,
     };
   }
-  if (result?.albumStatus?.status === "unreleased") {
-    const releaseDate = formatCalendarDate(result.album?.releaseDate);
+  if (albumStatus === "unreleased") {
     return {
       kind: "success",
-      message: releaseDate
-        ? `${title} comes out ${releaseDate}. Aurral will download it then.`
-        : `${title} isn't out yet. Aurral will download it when it comes out.`,
+      message: describeUnreleasedAlbumMessage(title, result.album?.releaseDate),
     };
   }
-  if (result?.queued || result?.status === "queued") {
+  if (result.queued || status === "queued") {
     return { kind: "success", message: `Downloading ${title}` };
   }
-  if (result?.triggeredSearch || result?.status === "searching") {
+  if (result.triggeredSearch || status === "searching") {
     return { kind: "success", message: `Searching for ${title}` };
   }
-  return { kind: "success", message: `Added ${title} to your library` };
+  return { kind: "success", message: `Added ${title} to your Library` };
 };

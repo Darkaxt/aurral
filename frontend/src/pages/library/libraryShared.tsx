@@ -1,10 +1,11 @@
-import { useMemo, useState } from "react";
-import { parseResponse } from "hono/client";
+import { useMemo, useState, type ReactNode } from "react";
+import { parseResponse, type InferResponseType } from "hono/client";
 import ArtworkImage from "../../components/ArtworkImage";
+import { friendLibrariesQueryKeys } from "../../hooks/useFriendLibraries.ts";
 import { useWebSocketChannel } from "../../hooks/useWebSocket";
-import { queryClient, queryKeys } from "../../queryClient.ts";
+import { queryClient } from "../../queryClient.ts";
 import { libraryClient } from "../../utils/api/clients/library.ts";
-import { clearLibraryPageCache } from "../../utils/api/endpoints/library.ts";
+import { invalidateLibraryViews } from "../../utils/api/endpoints/library.ts";
 import { EMPTY_LIBRARY } from "../../utils/libraryPageData.ts";
 import { libraryPreviewData, libraryPreviewFavorites } from "../../utils/libraryPreviewData";
 import type { LibraryViewData } from "../../utils/libraryViewQuery.ts";
@@ -16,7 +17,7 @@ export type LibraryPageTrack = LibraryTrack & {
   albumName?: string | null;
 };
 
-export type LibraryEntityByKind = {
+type LibraryEntityByKind = {
   artist: LibraryArtist;
   album: LibraryAlbum;
   track: LibraryPageTrack;
@@ -28,26 +29,22 @@ export type LibraryTarget = {
 
 export type LibraryRemoval = LibraryTarget;
 
-export type TrackDownloadState = { jobId: string | null; status: string };
-
 export const text = (value: unknown) => String(value || "").trim();
 
 export const isAlbumArtistCredit = (
   track: LibraryTrack,
   artist: LibraryArtist | null | undefined,
 ) =>
-  !text(track?.artistName) ||
+  !text(track.artistName) ||
   text(track.artistName).toLowerCase() === text(artist?.name).toLowerCase();
 
 export const trackDurationMs = (track: LibraryPageTrack) => {
-  const fileDurationMs = (track?.files || []).find(
-    (file) => Number(file?.durationMs) > 0,
-  )?.durationMs;
+  const fileDurationMs = track.files.find((file) => Number(file.durationMs) > 0)?.durationMs;
   if (fileDurationMs != null) return fileDurationMs;
-  if (Number(track?.durationMs) > 0) return track.durationMs;
-  const metadataDurationMs = Number(track?.metadata?.durationMs);
+  if (Number(track.durationMs) > 0) return track.durationMs;
+  const metadataDurationMs = Number(track.metadata?.durationMs);
   if (metadataDurationMs > 0) return metadataDurationMs;
-  const metadataDurationSeconds = Number(track?.metadata?.duration);
+  const metadataDurationSeconds = Number(track.metadata?.duration);
   return metadataDurationSeconds > 0 ? Math.round(metadataDurationSeconds * 1000) : null;
 };
 
@@ -57,61 +54,40 @@ export const formatDuration = (durationMs: number | null | undefined) => {
   return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
 };
 
-export const TRACK_DOWNLOAD_ACTIVE_STATUSES = new Set([
-  "submitting",
-  "pending",
-  "processing",
-  "searching",
-  "downloading",
-  "moving",
-  "blocked",
-  "completed",
-]);
-
-export const activityDownloadStatus = (
-  request: { status?: string; statusLabel?: unknown } | null | undefined,
-) => {
-  if (request?.status === "failed") return "failed";
-  if (request?.status === "cancelled") return "cancelled";
-  if (request?.status === "completed" || request?.status === "unchanged") return "completed";
-  if (request?.status === "blocked") return "blocked";
-  const label = text(request?.statusLabel).toLocaleLowerCase();
-  if (label.includes("download")) return "downloading";
-  if (label.includes("moving")) return "moving";
-  if (request?.status === "pending") return "pending";
-  return "searching";
-};
-
-export const trackDownloadIdentity = (track: LibraryPageTrack, fallbackTitle = "") =>
-  String(track?.id || track?.mbid || track?.title || fallbackTitle);
-
-export const sameTrackText = (left: unknown, right: unknown) => {
-  const first = text(left).toLocaleLowerCase();
-  const second = text(right).toLocaleLowerCase();
-  return Boolean(first) && Boolean(second) && first === second;
+export const formatAlbumDuration = (durationMs: number) => {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return "";
+  const totalSeconds = Math.floor(durationMs / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  if (hours > 0) return `${hours} hr ${minutes} min`;
+  return `${minutes} min`;
 };
 
 export const hasMbid = (
   artist: LibraryArtist | null | undefined,
 ): artist is LibraryArtist & { mbid: string } => Boolean(artist?.mbid);
 
-export function Cover({
-  src,
-  label,
-  round = false,
-  compact = false,
-  thumbnail = true,
-  onError,
-  onOpen,
-}: {
+const COVER_DEFAULTS = {
+  round: false,
+  compact: false,
+  thumbnail: true,
+  loading: "lazy" as "eager" | "lazy",
+};
+
+export function Cover(rawProps: {
   src?: string | null;
   label?: string | null;
   round?: boolean;
   compact?: boolean;
   thumbnail?: boolean;
+  loading?: "eager" | "lazy";
   onError?: () => void;
   onOpen?: () => void;
 }) {
+  const { src, label, round, compact, thumbnail, loading, onError, onOpen } = {
+    ...COVER_DEFAULTS,
+    ...rawProps,
+  };
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   if (src && src !== failedSrc) {
     const image = (
@@ -119,7 +95,8 @@ export function Cover({
         src={src}
         thumbnail={thumbnail}
         alt=""
-        loading="lazy"
+        loading={loading}
+        fetchPriority={loading === "eager" ? "high" : undefined}
         decoding="async"
         onError={() => {
           setFailedSrc(src);
@@ -155,7 +132,7 @@ export function Cover({
   );
 }
 
-export function EmptyState({ title, message }: { title: string; message: string }) {
+export function EmptyState({ title, message }: { title: string; message: ReactNode }) {
   return (
     <div className="native-library-state">
       <strong>{title}</strong>
@@ -164,30 +141,28 @@ export function EmptyState({ title, message }: { title: string; message: string 
   );
 }
 
-export const invalidateLibraryViews = () => {
-  clearLibraryPageCache();
-  void queryClient.invalidateQueries({
-    queryKey: queryKeys.libraryAlbumTracksPrefix,
-    refetchType: "none",
-  });
-  return Promise.all([
-    queryClient.invalidateQueries({ queryKey: queryKeys.libraryPagePrefix }),
-    queryClient.invalidateQueries({ queryKey: queryKeys.libraryViewPrefix }),
-  ]);
-};
-
 const wait = (durationMs: number) => new Promise((resolve) => setTimeout(resolve, durationMs));
 
 const ACTIVE_SCAN: (string | undefined)[] = ["queued", "running"];
 
 // A request made while a scan runs is scanned by the scan that follows it.
-export async function waitForLibraryScan(jobId: number, isCurrent = () => true) {
+export type LibraryScanStatus = InferResponseType<
+  (typeof libraryClient.refresh)[":jobId"]["$get"],
+  200
+>;
+
+export async function waitForLibraryScan(
+  jobId: number,
+  isCurrent = () => true,
+  onStatus: (status: LibraryScanStatus) => void = () => {},
+) {
   let current = jobId;
-  while (true) {
+  for (;;) {
     const status = await parseResponse(
       libraryClient.refresh[":jobId"].$get({ param: { jobId: encodeURIComponent(current) } }),
     );
     if (!isCurrent()) return false;
+    onStatus(status);
     if (status.status === "failed") throw new Error(status.error || "Library refresh failed");
     if (status.status === "completed") {
       const next = await parseResponse(libraryClient.refresh.$get());
@@ -203,15 +178,17 @@ export async function waitForLibraryScan(jobId: number, isCurrent = () => true) 
   }
 }
 
-const handleLibraryScanMessage = (message: WebSocketChannelMessage) => {
-  if (message?.type === "library_scan_completed") void invalidateLibraryViews();
+const handleFriendLibrariesMessage = (message: WebSocketChannelMessage) => {
+  if (message.type !== "friend_libraries_updated") return;
+  void invalidateLibraryViews();
+  void queryClient.invalidateQueries({ queryKey: friendLibrariesQueryKeys.all });
 };
 
-export const useLibraryScanRefresh = () => useWebSocketChannel("library", handleLibraryScanMessage);
+export const useFriendLibrariesRefresh = () =>
+  useWebSocketChannel("library", handleFriendLibrariesMessage);
 
-export function useLibraryViewData(data: LibraryViewData | undefined, forcePreview: boolean) {
-  const isPreviewLibrary = forcePreview || data?.isPreview === true;
-  const library = data?.library || (forcePreview ? libraryPreviewData : EMPTY_LIBRARY);
+export function useLibraryViewData(data: LibraryViewData | undefined, isPreviewLibrary: boolean) {
+  const library = data?.library || (isPreviewLibrary ? libraryPreviewData : EMPTY_LIBRARY);
   const favoriteIds = useMemo(
     () =>
       data?.favoriteIds ||

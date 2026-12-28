@@ -64,16 +64,18 @@ const getRateLimitWaitMs = (error: unknown) => {
   return Math.min(seconds, LISTENBRAINZ_MAX_RATE_LIMIT_WAIT_SECONDS) * 1000 + 250;
 };
 
-const normalizeListenbrainzBaseUrl = (baseUrl: string | null | undefined) => {
+export const normalizeListenbrainzBaseUrl = (baseUrl: string | null | undefined) => {
   const candidate =
     String(baseUrl || "")
       .trim()
       .replace(/\/+$/, "") || LISTENBRAINZ_API;
   try {
     const parsed = new URL(candidate);
-    return ["http:", "https:"].includes(parsed.protocol) && parsed.host
-      ? candidate
-      : LISTENBRAINZ_API;
+    if (!["http:", "https:"].includes(parsed.protocol) || !parsed.host) return LISTENBRAINZ_API;
+    parsed.pathname = parsed.pathname.replace(/\/1\/?$/, "").replace(/\/+$/, "");
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString().replace(/\/+$/, "");
   } catch {
     return LISTENBRAINZ_API;
   }
@@ -124,6 +126,42 @@ export const listenbrainzValidateToken = async (
 const mbid = (value: string | null | undefined) =>
   value && MBID_PATTERN.test(value) ? value : undefined;
 
+export const submitRecordingFeedback = async ({
+  token,
+  baseUrl,
+  recordingMbid,
+  score,
+}: {
+  token: string;
+  baseUrl?: string | null;
+  recordingMbid: string | null | undefined;
+  score: 0 | 1;
+}) => {
+  const recording_mbid = mbid(recordingMbid);
+  if (!recording_mbid) return;
+  return listenbrainzWrite(
+    normalizeListenbrainzBaseUrl(baseUrl),
+    "/1/feedback/recording-feedback",
+    {
+      token,
+      data: { recording_mbid, score },
+    },
+  );
+};
+
+const buildListenbrainzAdditionalInfo = (event: ListenbrainzSubmitEvent) => {
+  const artistMbids = (event.artistMbids ?? []).flatMap((id) => mbid(id) ?? []);
+  return {
+    submission_client: "Aurral",
+    duration_ms: event.durationMs || undefined,
+    recording_mbid: mbid(event.trackMbid),
+    release_mbid: mbid(event.releaseMbid),
+    release_group_mbid: mbid(event.albumMbid),
+    artist_mbids: artistMbids.length ? artistMbids : undefined,
+    artist_names: event.artistNames?.length ? event.artistNames : undefined,
+  };
+};
+
 export const listenbrainzSubmit = async ({
   token,
   baseUrl = LISTENBRAINZ_API,
@@ -139,7 +177,6 @@ export const listenbrainzSubmit = async ({
   if (listenedAt !== undefined && !(Number.isFinite(listenedAt) && listenedAt > 0)) {
     throw new Error("listenbrainzSubmit requires a numeric playedAt timestamp");
   }
-  const artistMbids = (event.artistMbids ?? []).flatMap((id) => mbid(id) ?? []);
   const payload = {
     listen_type: event.listenType ?? "single",
     payload: [
@@ -149,15 +186,7 @@ export const listenbrainzSubmit = async ({
           artist_name: event.artist,
           track_name: event.title,
           ...(event.album && { release_name: event.album }),
-          additional_info: {
-            submission_client: "Aurral",
-            duration_ms: event.durationMs || undefined,
-            recording_mbid: mbid(event.trackMbid),
-            release_mbid: mbid(event.releaseMbid),
-            release_group_mbid: mbid(event.albumMbid),
-            artist_mbids: artistMbids.length ? artistMbids : undefined,
-            artist_names: event.artistNames?.length ? event.artistNames : undefined,
-          },
+          additional_info: buildListenbrainzAdditionalInfo(event),
         },
       },
     ],
@@ -168,111 +197,164 @@ export const listenbrainzSubmit = async ({
   });
 };
 
+const isRetryableListenbrainzError = (error: unknown) => {
+  const status = asAppError(error)?.response?.status;
+  return (
+    isTransientNetworkError(error) ||
+    (status !== undefined && [408, 425, 500, 502, 503, 504].includes(status))
+  );
+};
+
+const extractListenbrainzErrorPayload = (responseData: unknown): unknown => {
+  if (typeof responseData !== "object" || responseData === null) return null;
+  return Reflect.get(responseData, "error") || Reflect.get(responseData, "message") || null;
+};
+
+const buildListenbrainzErrorDetails = (
+  path: string,
+  failure: ReturnType<typeof asAppError>,
+): ListenbrainzErrorDetails => ({
+  path,
+  status: failure?.response?.status || null,
+  code: failure?.code || null,
+  message: failure?.message || "Unknown ListenBrainz error",
+  error: extractListenbrainzErrorPayload(failure?.response?.data),
+});
+
+const logListenbrainzFailure = (path: string, lastError: unknown) => {
+  const failure = asAppError(lastError);
+  if (failure?.code === "PAUSED") return;
+  const details = buildListenbrainzErrorDetails(path, failure);
+  const key = `${details.path}:${details.status || "none"}:${details.code || "none"}`;
+  const now = Date.now();
+  if (now - (listenbrainzErrorLogAt.get(key) || 0) < 15000) return;
+  listenbrainzErrorLogAt.set(key, now);
+  logger.warn("listenbrainz", "ListenBrainz request failed", details);
+};
+
+async function executeListenbrainzRequest({
+  root,
+  path,
+  params,
+  data,
+  authHeader,
+  timeoutMs,
+  priority,
+  pause,
+}: {
+  root: string;
+  path: string;
+  params: HttpOptions["query"];
+  data: unknown;
+  authHeader: string | null;
+  timeoutMs: number;
+  priority: number;
+  pause: ReturnType<typeof listenbrainzPause>;
+}) {
+  let lastError: unknown = null;
+  for (let retryCount = 0; retryCount <= LISTENBRAINZ_MAX_RETRIES; retryCount++) {
+    try {
+      const response = await listenbrainzLimiter.schedule(
+        () => {
+          const config: HttpOptions = {
+            query: params,
+            headers: {
+              "User-Agent": LISTENBRAINZ_USER_AGENT,
+              ...(authHeader && { Authorization: authHeader }),
+            },
+            timeoutMs,
+          };
+          return pause.run(() =>
+            data ? http.post(`${root}${path}`, data, config) : http.get(`${root}${path}`, config),
+          );
+        },
+        { priority },
+      );
+      if (response.status === 204) return null;
+      if (response.data === null || typeof response.data !== "object") {
+        pause.start();
+        throw new Error("ListenBrainz returned an invalid JSON response");
+      }
+      return response.data;
+    } catch (error) {
+      lastError = error;
+      const rateLimitWaitMs = getRateLimitWaitMs(error);
+      if (rateLimitWaitMs !== null) listenbrainzLimiter.pauseFor(rateLimitWaitMs);
+      if (retryCount < LISTENBRAINZ_MAX_RETRIES && rateLimitWaitMs !== null) continue;
+      if (retryCount < LISTENBRAINZ_MAX_RETRIES && isRetryableListenbrainzError(error)) {
+        await waitBeforeRetry(retryCount);
+        continue;
+      }
+      break;
+    }
+  }
+  logListenbrainzFailure(path, lastError);
+  throw lastError;
+}
+
+const buildListenbrainzCacheKey = (
+  root: string,
+  path: string,
+  params: HttpOptions["query"],
+  data: unknown,
+  authHeader: string | null,
+  cache: boolean | undefined,
+) => {
+  if (authHeader || cache === false) return null;
+  return `lb:${root}:${path}:${JSON.stringify(params)}${data ? `:${JSON.stringify(data)}` : ""}`;
+};
+
+const getCachedOrInflightListenbrainz = (cacheKey: string | null) => {
+  if (!cacheKey) return { hit: false as const };
+  const cached = listenbrainzCache.get(cacheKey);
+  if (cached !== undefined) return { hit: true as const, value: Promise.resolve(cached) };
+  const inflight = listenbrainzInflightRequests.get(cacheKey);
+  if (inflight) return { hit: true as const, value: inflight };
+  return { hit: false as const };
+};
+
 export async function listenbrainzRequest(
   path: string,
-  params = {},
-  {
-    token = null,
-    baseUrl = LISTENBRAINZ_API,
-    timeoutMs = LISTENBRAINZ_TIMEOUT_MS,
-    data,
-    priority = 0,
-    cache = true,
-  }: {
+  params: HttpOptions["query"] = {},
+  options: {
     token?: string | null;
     baseUrl?: string;
     timeoutMs?: number;
     data?: unknown;
     priority?: number;
     cache?: boolean;
+    ttlSeconds?: number;
   } = {},
 ): Promise<unknown> {
-  const root = normalizeListenbrainzBaseUrl(baseUrl);
-  const isAuthenticated = Boolean(String(token || "").trim());
-  const cacheKey =
-    isAuthenticated || !cache
-      ? null
-      : `lb:${root}:${path}:${JSON.stringify(params)}${data ? `:${JSON.stringify(data)}` : ""}`;
-  if (cacheKey) {
-    const cached = listenbrainzCache.get(cacheKey);
-    if (cached !== undefined) return cached;
-    const inflight = listenbrainzInflightRequests.get(cacheKey);
-    if (inflight) return inflight;
-  }
+  const root = normalizeListenbrainzBaseUrl(options.baseUrl ?? LISTENBRAINZ_API);
+  const trimmedToken = String(options.token || "").trim();
+  const authHeader = trimmedToken ? `Token ${trimmedToken}` : null;
+  const cacheKey = buildListenbrainzCacheKey(
+    root,
+    path,
+    params,
+    options.data,
+    authHeader,
+    options.cache,
+  );
+  const existing = getCachedOrInflightListenbrainz(cacheKey);
+  if (existing.hit) return existing.value;
 
   const pause = listenbrainzPause(root);
   pause.check();
-  const requestPromise = (async () => {
-    const isRetryable = (error: unknown) => {
-      const status = asAppError(error)?.response?.status;
-      return (
-        isTransientNetworkError(error) ||
-        (status !== undefined && [408, 425, 500, 502, 503, 504].includes(status))
-      );
-    };
-    const getLogKey = (details: ListenbrainzErrorDetails) =>
-      `${details.path}:${details.status || "none"}:${details.code || "none"}`;
-    const logFailure = (details: ListenbrainzErrorDetails) => {
-      const key = getLogKey(details);
-      const now = Date.now();
-      const last = listenbrainzErrorLogAt.get(key) || 0;
-      if (now - last < 15000) return;
-      listenbrainzErrorLogAt.set(key, now);
-      logger.warn("listenbrainz", "ListenBrainz request failed", details);
-    };
-
-    let lastError: unknown = null;
-    for (let retryCount = 0; retryCount <= LISTENBRAINZ_MAX_RETRIES; retryCount++) {
-      try {
-        const response = await listenbrainzLimiter.schedule(
-          () => {
-            const config: HttpOptions = {
-              query: params,
-              headers: {
-                "User-Agent": LISTENBRAINZ_USER_AGENT,
-                ...(isAuthenticated && { Authorization: `Token ${String(token).trim()}` }),
-              },
-              timeoutMs,
-            };
-            return pause.run(() =>
-              data ? http.post(`${root}${path}`, data, config) : http.get(`${root}${path}`, config),
-            );
-          },
-          { priority },
-        );
-        const payload = response.status === 204 ? null : response.data;
-        if (cacheKey) listenbrainzCache.set(cacheKey, payload);
-        return payload;
-      } catch (error) {
-        lastError = error;
-        const rateLimitWaitMs = getRateLimitWaitMs(error);
-        if (rateLimitWaitMs !== null) listenbrainzLimiter.pauseFor(rateLimitWaitMs);
-        if (retryCount < LISTENBRAINZ_MAX_RETRIES && rateLimitWaitMs !== null) continue;
-        if (retryCount < LISTENBRAINZ_MAX_RETRIES && isRetryable(error)) {
-          await waitBeforeRetry(retryCount);
-          continue;
-        }
-        break;
-      }
-    }
-
-    const failure = asAppError(lastError);
-    const responseData: unknown = failure?.response?.data;
-    const payloadError: unknown =
-      (typeof responseData === "object" &&
-        responseData !== null &&
-        (Reflect.get(responseData, "error") || Reflect.get(responseData, "message"))) ||
-      null;
-    const details = {
-      path,
-      status: failure?.response?.status || null,
-      code: failure?.code || null,
-      message: failure?.message || "Unknown ListenBrainz error",
-      error: payloadError,
-    };
-    if (details.code !== "PAUSED") logFailure(details);
-    throw lastError;
-  })();
+  const requestPromise = executeListenbrainzRequest({
+    root,
+    path,
+    params,
+    data: options.data,
+    authHeader,
+    timeoutMs: options.timeoutMs ?? LISTENBRAINZ_TIMEOUT_MS,
+    priority: options.priority ?? 0,
+    pause,
+  }).then((payload) => {
+    if (cacheKey) listenbrainzCache.set(cacheKey, payload, options.ttlSeconds);
+    return payload;
+  });
 
   if (cacheKey) listenbrainzInflightRequests.set(cacheKey, requestPromise);
   try {
@@ -306,5 +388,73 @@ export const listenbrainzTopArtistsSchema = v.fallback(
   }),
   {},
 );
+
+const listenbrainzLookupSchema = v.fallback(
+  v.looseObject({
+    artist_credit_name: lenientText,
+    artist_mbids: listenbrainzMbids,
+    recording_mbid: lenient(v.nullable(v.string())),
+    recording_name: lenientText,
+    release_mbid: lenient(v.nullable(v.string())),
+    release_name: lenientText,
+  }),
+  {},
+);
+
+export type ListenBrainzRecordingLookup = {
+  recordingMbid: string | null;
+  releaseMbid: string | null;
+  artistMbids: string[];
+  recordingName: string | null;
+  artistName: string | null;
+  releaseName: string | null;
+};
+
+function parseListenBrainzLookup(payload: unknown): ListenBrainzRecordingLookup | null {
+  const parsed = v.parse(listenbrainzLookupSchema, payload);
+  const recordingMbid = mbid(parsed.recording_mbid) ?? null;
+  const releaseMbid = mbid(parsed.release_mbid) ?? null;
+  if (!recordingMbid && !releaseMbid) return null;
+  return {
+    recordingMbid,
+    releaseMbid,
+    artistMbids: (parsed.artist_mbids ?? []).flatMap((id) => mbid(id) ?? []),
+    recordingName: parsed.recording_name || null,
+    artistName: parsed.artist_credit_name || null,
+    releaseName: parsed.release_name || null,
+  };
+}
+
+export async function listenbrainzLookupRecording(
+  {
+    artistName,
+    recordingName,
+    releaseName,
+  }: {
+    artistName: string;
+    recordingName: string;
+    releaseName?: string | null;
+  },
+  options: { baseUrl?: string; timeoutMs?: number } = {},
+): Promise<ListenBrainzRecordingLookup | null> {
+  const artist = String(artistName || "").trim();
+  const recording = String(recordingName || "").trim();
+  if (!artist || !recording) return null;
+  const release = String(releaseName || "").trim();
+  const payload = await listenbrainzRequest(
+    "/1/metadata/lookup/",
+    {
+      artist_name: artist,
+      recording_name: recording,
+      ...(release && { release_name: release }),
+    },
+    {
+      baseUrl: options.baseUrl,
+      timeoutMs: options.timeoutMs ?? LISTENBRAINZ_TIMEOUT_MS,
+      priority: 1,
+    },
+  );
+  return parseListenBrainzLookup(payload);
+}
 
 export { listenbrainzCache };

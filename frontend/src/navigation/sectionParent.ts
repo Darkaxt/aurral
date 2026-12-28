@@ -1,20 +1,25 @@
-export type SectionId = "discover" | "library" | "activity" | "shows";
+import { isPlaylistsPath } from "./playlistPaths.ts";
+
+export type SectionId = "favorites" | "discover" | "library" | "shows";
+
+function isDiscoverPath(pathname: string) {
+  return (
+    pathname === "/" ||
+    pathname === "/discover/bridge" ||
+    pathname.startsWith("/discover/explore") ||
+    /^\/discover\/playlists(\/[^/]+)?$/.test(pathname) ||
+    pathname === "/discover/releases" ||
+    pathname.startsWith("/discover/trending")
+  );
+}
 
 function sectionOf(pathname: string): SectionId | "none" | "parent" {
-  if (
-    pathname === "/" ||
-    /^\/discover\/playlists(\/[^/]+)?$/.test(pathname) ||
-    pathname === "/discover/news" ||
-    pathname === "/discover/releases" ||
-    pathname.startsWith("/discover/trending") ||
-    pathname.startsWith("/discover/recommended")
-  ) {
-    return "discover";
-  }
+  if (isDiscoverPath(pathname)) return "discover";
+  if (pathname === "/favorites") return "favorites";
+  if (isPlaylistsPath(pathname)) return "none";
   if (/^\/library(\/[^/]+)?$/.test(pathname)) return "library";
-  if (pathname.startsWith("/activity/")) return "activity";
   if (pathname.startsWith("/shows")) return "shows";
-  if (pathname.startsWith("/flows")) return "none";
+  if (pathname.startsWith("/flows") || pathname.startsWith("/activity")) return "none";
   return "parent";
 }
 

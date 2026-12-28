@@ -18,8 +18,6 @@ import { getApiErrorMessage, getApiErrorText } from "../../../utils/api/errors.t
 type ArtistDetailsData = ReturnType<typeof useArtistDetails>;
 export type ArtistDetailsLibrary = ReturnType<typeof useArtistDetailsLibrary>;
 type ToastFn = ReturnType<typeof useToast>["showSuccess"];
-export type LibraryAlbumId = string | number;
-export type LibraryAlbum = ArtistDetailsData["libraryAlbums"][number];
 
 type ArtistDetailsLibraryOptions = Pick<
   ArtistDetailsData,
@@ -75,15 +73,14 @@ export function useArtistDetailsLibrary({
   });
 
   const reloadLibraryState = async () => {
-    const mbid = artist?.id || libraryArtist?.mbid;
-    if (mbid) await invalidateLibraryQueries(mbid);
+    await invalidateLibraryQueries(artist?.id ?? libraryArtist?.mbid);
   };
 
   const handleRequestAlbum = async (albumId: string, title: string) => {
     if (requestingAlbum) return;
     setRequestingAlbum(albumId);
     try {
-      if (!artist?.id || !artist?.name) {
+      if (!artist?.id || !artist.name) {
         throw new Error("Artist information not available");
       }
       const result = await requestAlbumMutation.mutateAsync({
@@ -92,7 +89,7 @@ export function useArtistDetailsLibrary({
         artistMbid: artist.id,
         artistName: artist.name,
       });
-      if (!result?.artist?.id || !result?.album?.id) {
+      if (!result.artist.id || !result.album.id) {
         throw new Error("The album request did not complete");
       }
       await refreshLibrary();
@@ -127,12 +124,12 @@ export function useArtistDetailsLibrary({
   );
 
   const missingDownloads = libraryAlbums.filter((album) => {
-    const albumId = String(album.id ?? "");
+    const albumId = String(album.id);
     if (!albumId || albumId.startsWith("pending-")) return false;
     if (!album.managed) return false;
     if (isLibraryAlbumComplete(album)) return false;
     if (ownedByKey.has(album.releaseGroupMbid || "")) return false;
-    if (isAwaitingRelease({ ...album, trackFileCount: album.statistics?.trackFileCount })) {
+    if (isAwaitingRelease({ ...album, trackFileCount: album.statistics.trackFileCount })) {
       return false;
     }
     return album.monitored && !isAlbumDownloading(album.releaseGroupMbid);
@@ -162,7 +159,7 @@ export function useArtistDetailsLibrary({
         ),
       );
       const blockedAlbums = results.filter(
-        (result) => result.status === "blocked" || result.albumStatus?.status === "blocked",
+        (result) => result.status === "blocked" || result.albumStatus.status === "blocked",
       );
       const searched = eligibleAlbums.length - blockedAlbums.length;
       if (searched === 0) {
@@ -189,18 +186,27 @@ export function useArtistDetailsLibrary({
       return {
         status: "available",
         label: "Complete",
-        partial: (album.statistics?.percentOfTracks ?? 0) < 100,
-        trackCount: album.statistics?.trackCount ?? 0,
-        trackFileCount: album.statistics?.trackFileCount ?? 0,
+        libraryId: album.libraryId,
+        coverUrl: owned?.coverUrl,
+        partial: album.statistics.percentOfTracks < 100,
+        trackCount: album.statistics.trackCount,
+        trackFileCount: album.statistics.trackFileCount,
       };
     }
-    if (owned) return { status: "available", label: "Complete", partial: owned.partial };
+    if (owned)
+      return {
+        status: "available",
+        label: "Complete",
+        partial: owned.partial,
+        libraryId: owned.libraryId,
+        coverUrl: owned.coverUrl,
+      };
     if (!album) return null;
-    if (isAwaitingRelease({ ...album, trackFileCount: album.statistics?.trackFileCount })) {
+    if (isAwaitingRelease({ ...album, trackFileCount: album.statistics.trackFileCount })) {
       return { status: "waiting", label: formatReleaseWait(album.releaseDate) };
     }
-    if (album.monitored) return { status: "monitored", label: "Monitored" };
-    return { status: "unmonitored", label: "Not monitored" };
+    if (album.monitored) return { status: "monitored", label: "Watching" };
+    return { status: "unmonitored", label: "Not watching" };
   };
 
   return {

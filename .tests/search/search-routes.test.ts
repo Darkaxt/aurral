@@ -1,13 +1,13 @@
+import "../helpers/unpacedMetadata.ts";
 import * as v from "valibot";
 import { requireFixture } from "../playlists/fixtures.ts";
+import { poolIndex } from "../helpers/playlistPools.ts";
 import { listeningAddress } from "../helpers/backendTestHarness.ts";
 import assert from "node:assert/strict";
 import { test, beforeAll, beforeEach, afterAll, vi } from "vite-plus/test";
 import { listen, signedInAs } from "../helpers/honoApp.ts";
-import {
-  buildTrackPlaylistPayload,
-  type SearchSuggestionTrack,
-} from "../../frontend/src/utils/globalSearchUtils.ts";
+import { searchTrackPayload } from "../../frontend/src/pages/searchPageUtils.ts";
+import type { TrackSearchResult } from "../../backend/services/unifiedSearchService.ts";
 import {
   cleanupIsolatedState,
   createMockHttpServer,
@@ -65,7 +65,8 @@ beforeAll(async () => {
   resetDatabase(db);
   metadataServer = await createMockHttpServer((request, response) => {
     metadataRequests.push({ url: request.url, response });
-    metadataHandler?.(request, response);
+    if (metadataHandler) metadataHandler(request, response);
+    else response.writeHead(404).end();
   });
   const settings = dbOps.getSettings();
   dbOps.updateSettings({
@@ -126,8 +127,22 @@ function seedLibraryAlbum() {
 }
 
 test("library search answers from the local library without calling the metadata server", async () => {
-  const { artist, album } = seedLibraryAlbum();
+  const { artist, album, track } = seedLibraryAlbum();
 
+  const other = requireFixture(userOps.createUser("other-searcher", "unused", "user"));
+  for (const userId of [user.id, other.id]) {
+    db.prepare(`INSERT INTO play_events(user_id,track_id,title,artist,album,played_at,source,created_at)
+      VALUES (?,?,?,?,?,?,?,?)`).run(
+      userId,
+      String(track.id),
+      track.title,
+      artist.name,
+      album.title,
+      100,
+      "aurral",
+      100,
+    );
+  }
   const response = await fetch(`${app.url}/api/search/library?q=harbor&limit=5`);
   assert.equal(response.status, 200);
   const body: Record<"artists" | "albums" | "tracks", SearchItem[]> = await response.json();
@@ -143,6 +158,10 @@ test("library search answers from the local library without calling the metadata
   assert.deepEqual(
     body.tracks.map((item) => [item.title, item.libraryAlbumId, item.albumMbid]),
     [["Lantern Song", String(album.id), "search-routes-release-group"]],
+  );
+  assert.deepEqual(
+    [body.artists[0]?.recentPlays, body.albums[0]?.recentPlays, body.tracks[0]?.recentPlays],
+    [1, 1, 1],
   );
   assert.equal(metadataRequests.length, 0);
 });
@@ -306,6 +325,55 @@ test("library search finds the user's playlists by name, then by tracklist", asy
   );
 });
 
+test("native playlist search ranks editions with public matches without opening either source", async () => {
+  const realFetch = globalThis.fetch;
+  const sources: string[] = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+    const url = new URL(String(input));
+    if (url.origin === app.url || url.origin === metadataServer.url) return realFetch(input, init);
+    sources.push(url.pathname);
+    return Promise.resolve(
+      Response.json({
+        playlists: [
+          {
+            id: "blue",
+            title: "Jazz before sunrise",
+            handle: "mia",
+            trackCount: 16,
+            publishedAt: 1,
+          },
+        ],
+      }),
+    );
+  });
+  metadataHandler = (request, response) => {
+    if (request.url === "/v1/editorial") {
+      response.writeHead(404, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: "Not found" }));
+      return;
+    }
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify(poolIndex));
+  };
+  const response = await fetch(`${app.url}/api/search/playlists?catalog=aurral&q=jazz`);
+  assert.equal(response.status, 200);
+  const { playlists }: { playlists: SearchItem[] } = await response.json();
+  assert.ok(playlists.some(({ source, id }) => source === "discovery" && id === "1960s-jazz"));
+  assert.ok(
+    playlists.some(
+      ({ source, id, curator }) => source === "community" && id === "blue" && curator === "@mia",
+    ),
+  );
+  assert.deepEqual(
+    metadataRequests.map(({ url }) => url),
+    ["/v1/editorial", "/v1/playlists"],
+  );
+  assert.deepEqual(sources, ["/v1/playlists"]);
+  const era = await fetch(`${app.url}/api/search/playlists?catalog=aurral&q=1960s+jazz`);
+  const results: { playlists: SearchItem[] } = await era.json();
+  assert.equal(results.playlists[0]?.id, "1960s-jazz");
+});
+
 test("playlist search lists matching editor playlists before full user playlists", async () => {
   const realFetch = globalThis.fetch;
   vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
@@ -463,10 +531,10 @@ test("unified search marks catalog songs the Library already has", async () => {
 
   const body = await unifiedSearch("lantern song");
   assert.deepEqual(
-    body.tracks.map((track) => [track.artistName, track.inLibrary]),
+    body.tracks.map((track) => [track.artistName, track.inLibrary, Boolean(track.streamPath)]),
     [
-      ["Harbor Collective", true],
-      ["Another Harbor", false],
+      ["Harbor Collective", true, true],
+      ["Another Harbor", false, false],
     ],
   );
 });
@@ -585,9 +653,9 @@ test("adding library search results to a new static playlist keeps their MusicBr
 
   const search = await fetch(`${app.url}/api/search/library?q=beacon&limit=5`);
   assert.equal(search.status, 200);
-  const { tracks: results }: { tracks: SearchSuggestionTrack[] } = await search.json();
+  const { tracks: results }: { tracks: TrackSearchResult[] } = await search.json();
   const payloads = ["Beacon Light", "Beacon Reprise"].map((title) =>
-    buildTrackPlaylistPayload(requireFixture(results.find((result) => result.title === title))),
+    searchTrackPayload(requireFixture(results.find((result) => result.title === title))),
   );
   const created = await fetch(`${app.url}/api/playlists/static-playlists`, {
     method: "POST",
@@ -645,4 +713,496 @@ test("adding library search results to a new static playlist keeps their MusicBr
     String(a[0]).localeCompare(String(b[0]));
   assert.deepEqual(playlist.tracks.map(identity).sort(byName), expected);
   assert.deepEqual(jobs.map(identity).sort(byName), expected);
+});
+
+test("library search and track pages return a compilation track's own artist, MBID, and library artist ID", async () => {
+  const vaMbid = "89ad4ac3-39f7-470e-963a-56509c546377";
+  const cartiMbid = "2baf3276-ed6a-4349-8d2e-f4601e7b2167";
+  const va = libraryStore.upsertLibraryArtist({
+    identityKey: `mbid:${vaMbid}`,
+    mbid: vaMbid,
+    name: "Various Artists",
+  });
+  const carti = libraryStore.upsertLibraryArtist({
+    identityKey: `mbid:${cartiMbid}`,
+    mbid: cartiMbid,
+    name: "Playboi Carti",
+  });
+  const album = libraryStore.upsertLibraryAlbum({
+    identityKey: "release-group:33333333-3333-4333-8333-333333333333",
+    releaseGroupMbid: "33333333-3333-4333-8333-333333333333",
+    artistId: va.id,
+    title: "Soundtrack Compilation",
+    albumArtist: "Various Artists",
+  });
+  const track = libraryStore.upsertLibraryTrack({
+    identityKey: "recording:44444444-4444-4444-8444-444444444444",
+    mbid: "44444444-4444-4444-8444-444444444444",
+    title: "AHH YEA",
+    artistName: "Playboi Carti",
+    artistMbids: [cartiMbid],
+  });
+  libraryStore.linkLibraryAlbumTrack({ albumId: album.id, trackId: track.id, trackNumber: 1 });
+  libraryStore.upsertLibraryMediaFile({
+    trackId: track.id,
+    albumId: album.id,
+    source: "aurral",
+    path: "/library/Various Artists/Soundtrack Compilation/01 - AHH YEA.flac",
+    format: "flac",
+    available: true,
+  });
+
+  const searchRes = await fetch(`${app.url}/api/search/library?q=Playboi+Carti`);
+  assert.equal(searchRes.status, 200);
+  const searchBody = (await searchRes.json()) as {
+    tracks: {
+      title: string;
+      artistName: string;
+      artistMbid: string | null;
+      artistMbids?: string[];
+      libraryArtistId?: string | null;
+    }[];
+  };
+  const foundTrack = searchBody.tracks.find((entry) => entry.title === "AHH YEA");
+  assert.ok(foundTrack != null);
+  assert.equal(foundTrack.artistName, "Playboi Carti");
+  assert.equal(foundTrack.artistMbid, cartiMbid);
+  assert.deepEqual(foundTrack.artistMbids, [cartiMbid]);
+  assert.equal(foundTrack.libraryArtistId, String(carti.id));
+
+  const pageRes = await fetch(`${app.url}/api/library?kind=tracks&pageSize=20&query=AHH+YEA`);
+  assert.equal(pageRes.status, 200);
+  const pageBody = (await pageRes.json()) as {
+    tracks: {
+      title: string;
+      artistName: string | null;
+      artistMbid?: string | null;
+      artistMbids?: string[];
+      libraryArtistId?: number | null;
+    }[];
+  };
+  const pageTrack = pageBody.tracks.find((entry) => entry.title === "AHH YEA");
+  assert.ok(pageTrack != null);
+  assert.equal(pageTrack.artistName, "Playboi Carti");
+  assert.equal(pageTrack.artistMbid, cartiMbid);
+  assert.deepEqual(pageTrack.artistMbids, [cartiMbid]);
+  assert.equal(pageTrack.libraryArtistId, carti.id);
+});
+
+test("unified and scoped search report inLibrary and album status from the Library (#2467)", async () => {
+  const artistMbid = "8f6bd1e4-fbe1-4f50-aa9b-94c450ec0f11";
+  const ownedAlbumMbid = "48140466-cff6-3222-bd55-63c27e43190d";
+  const partialAlbumMbid = "9a222222-2222-4222-8222-222222222222";
+  const missingAlbumMbid = "9a333333-3333-4333-8333-333333333333";
+
+  const artist = libraryStore.upsertLibraryArtist({
+    identityKey: `mbid:${artistMbid}`,
+    mbid: artistMbid,
+    name: "Portishead",
+  });
+  const ownedAlbum = libraryStore.upsertLibraryAlbum({
+    identityKey: `rg:${ownedAlbumMbid}`,
+    artistId: artist.id,
+    releaseGroupMbid: ownedAlbumMbid,
+    title: "Dummy",
+  });
+  const ownedTrack = libraryStore.upsertLibraryTrack({
+    identityKey: "portishead:mysterons",
+    artistName: "Portishead",
+    title: "Mysterons",
+  });
+  libraryStore.linkLibraryAlbumTrack({ albumId: ownedAlbum.id, trackId: ownedTrack.id });
+  libraryStore.upsertLibraryMediaFile({
+    trackId: ownedTrack.id,
+    albumId: ownedAlbum.id,
+    source: "aurral",
+    path: "/library/Portishead/Dummy/01 - Mysterons.flac",
+    format: "flac",
+    available: true,
+  });
+
+  const partialAlbum = libraryStore.upsertLibraryAlbum({
+    identityKey: `rg:${partialAlbumMbid}`,
+    artistId: artist.id,
+    releaseGroupMbid: partialAlbumMbid,
+    title: "Third",
+  });
+  const presentTrack = libraryStore.upsertLibraryTrack({
+    identityKey: "portishead:silence",
+    artistName: "Portishead",
+    title: "Silence",
+  });
+  const missingTrack = libraryStore.upsertLibraryTrack({
+    identityKey: "portishead:hunter",
+    artistName: "Portishead",
+    title: "Hunter",
+  });
+  libraryStore.linkLibraryAlbumTrack({ albumId: partialAlbum.id, trackId: presentTrack.id });
+  libraryStore.linkLibraryAlbumTrack({ albumId: partialAlbum.id, trackId: missingTrack.id });
+  libraryStore.upsertLibraryMediaFile({
+    trackId: presentTrack.id,
+    albumId: partialAlbum.id,
+    source: "aurral",
+    path: "/library/Portishead/Third/01 - Silence.flac",
+    format: "flac",
+    available: true,
+  });
+
+  serveCatalogSearch({
+    artists: [{ id: artistMbid, name: "Portishead", listeners: 50000 }],
+    albums: [
+      {
+        id: ownedAlbumMbid,
+        title: "Dummy",
+        type: "Album",
+        artistName: "Portishead",
+        listeners: 40000,
+      },
+      {
+        id: partialAlbumMbid,
+        title: "Third",
+        type: "Album",
+        artistName: "Portishead",
+        listeners: 30000,
+      },
+      {
+        id: missingAlbumMbid,
+        title: "Roseland",
+        type: "Album",
+        artistName: "Portishead",
+        listeners: 20000,
+      },
+    ],
+  });
+
+  const unifiedRes = await fetch(`${app.url}/api/search/unified?q=Portishead+Dummy`);
+  assert.equal(unifiedRes.status, 200);
+  const unifiedBody = (await unifiedRes.json()) as {
+    albums: { id: string; inLibrary: boolean }[];
+  };
+  assert.deepEqual(
+    unifiedBody.albums.map((album) => [album.id, album.inLibrary]),
+    [
+      [ownedAlbumMbid, true],
+      [partialAlbumMbid, true],
+      [missingAlbumMbid, false],
+    ],
+  );
+
+  const albumRes = await fetch(`${app.url}/api/search?q=Portishead&scope=album`);
+  assert.equal(albumRes.status, 200);
+  const albumBody = (await albumRes.json()) as {
+    items: { id: string; inLibrary: boolean; status: string }[];
+  };
+  assert.deepEqual(
+    albumBody.items.map((album) => [album.id, album.inLibrary, album.status]),
+    [
+      [ownedAlbumMbid, true, "available"],
+      [partialAlbumMbid, true, "partial"],
+      [missingAlbumMbid, false, "missing"],
+    ],
+  );
+
+  const artistRes = await fetch(`${app.url}/api/search?q=Portishead&scope=artist`);
+  assert.equal(artistRes.status, 200);
+  const artistBody = (await artistRes.json()) as {
+    items: { id: string; inLibrary: boolean }[];
+  };
+  assert.deepEqual(
+    artistBody.items.map((entry) => [entry.id, entry.inLibrary]),
+    [[artistMbid, true]],
+  );
+});
+
+test("unified search merges MusicBrainz recordings and release groups without duplicating AurralBrainz hits (#2580)", async () => {
+  const mainRec = "384b0bb5-0487-4f42-8f7a-111111111111";
+  const remixRec = "a2860000-0000-4000-8000-222222222222";
+  const editRec = "e1430000-0000-4000-8000-333333333333";
+  const scoreAlbum = "11111111-1111-4111-8111-111111111111";
+  const soundtrackAlbum = "581b136d-5e67-3113-9643-7ead267a9ad6";
+  const mbCalls: string[] = [];
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const rawUrl = input instanceof Request ? input.url : String(input);
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname === "musicbrainz.org") {
+      mbCalls.push(`${parsed.pathname}?${parsed.searchParams.get("query") ?? ""}`);
+      if (parsed.pathname === "/ws/2/recording") {
+        const q = (parsed.searchParams.get("query") ?? "").toLowerCase();
+        if (q.includes("sinden")) {
+          return Response.json({
+            recordings: [
+              {
+                id: remixRec,
+                score: 100,
+                title: "More Is Enough (Sinden remix)",
+                length: 220_000,
+                "artist-credit": [
+                  {
+                    name: "Plan B",
+                    joinphrase: " feat. ",
+                    artist: { id: "plan-b", name: "Plan B" },
+                  },
+                  {
+                    name: "Epic Man",
+                    joinphrase: "",
+                    artist: { id: "epic-man", name: "Epic Man" },
+                  },
+                ],
+                releases: [
+                  {
+                    id: "rel-ep",
+                    title: "Epic Man Remixes",
+                    status: "Official",
+                    date: "2006-05-01",
+                    "release-group": {
+                      id: "rg-epic-man",
+                      title: "Epic Man Remixes",
+                      "primary-type": "EP",
+                      "secondary-types": ["Remix"],
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        return Response.json({
+          recordings: [
+            {
+              id: mainRec,
+              score: 100,
+              title: "More Is Enough",
+              length: 242_000,
+              "artist-credit": [{ name: "Plan B", artist: { id: "plan-b", name: "Plan B" } }],
+              releases: [
+                {
+                  id: "rel-main",
+                  title: "Who Needs Actions When You Got Words",
+                  status: "Official",
+                  date: "2006-06-26",
+                  "release-group": {
+                    id: "rg-main",
+                    title: "Who Needs Actions When You Got Words",
+                    "primary-type": "Album",
+                    "secondary-types": [],
+                  },
+                },
+              ],
+            },
+            {
+              id: remixRec,
+              score: 100,
+              title: "More Is Enough (Sinden remix)",
+              length: 220_000,
+              "artist-credit": [
+                { name: "Plan B", joinphrase: " feat. ", artist: { id: "plan-b", name: "Plan B" } },
+                { name: "Epic Man", joinphrase: "", artist: { id: "epic-man", name: "Epic Man" } },
+              ],
+              releases: [
+                {
+                  id: "rel-bootleg",
+                  title: "Bootleg Mix",
+                  status: "Bootleg",
+                  date: "2006-01-01",
+                  "release-group": {
+                    id: "rg-bootleg",
+                    title: "Bootleg Mix",
+                    "primary-type": "Album",
+                    "secondary-types": ["Compilation"],
+                  },
+                },
+                {
+                  id: "rel-ep",
+                  title: "Epic Man Remixes",
+                  status: "Official",
+                  date: "2006-05-01",
+                  "release-group": {
+                    id: "rg-epic-man",
+                    title: "Epic Man Remixes",
+                    "primary-type": "EP",
+                    "secondary-types": ["Remix"],
+                  },
+                },
+              ],
+            },
+            {
+              id: editRec,
+              score: 80,
+              title: "More Is Enough",
+              length: 103_000,
+              "artist-credit": [{ name: "Plan B", artist: { id: "plan-b", name: "Plan B" } }],
+              releases: [
+                {
+                  id: "rel-main",
+                  title: "Who Needs Actions When You Got Words",
+                  status: "Official",
+                  date: "2006-06-26",
+                  "release-group": {
+                    id: "rg-main",
+                    title: "Who Needs Actions When You Got Words",
+                    "primary-type": "Album",
+                    "secondary-types": [],
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === "/ws/2/release-group") {
+        return Response.json({
+          "release-groups": [
+            {
+              id: scoreAlbum,
+              score: 100,
+              title: "Need for Speed: ProStreet (Original Video Game Score)",
+              "primary-type": "Album",
+              "secondary-types": ["Soundtrack"],
+              "first-release-date": "2007-11-13",
+              "artist-credit": [{ name: "Junkie XL", artist: { id: "jxl", name: "Junkie XL" } }],
+            },
+            {
+              id: soundtrackAlbum,
+              score: 100,
+              title: "Need for Speed: ProStreet",
+              "primary-type": "Album",
+              "secondary-types": ["Soundtrack", "Compilation"],
+              "first-release-date": "2007-11-13",
+              "artist-credit": [
+                { name: "Various Artists", artist: { id: "va-mbid", name: "Various Artists" } },
+              ],
+            },
+          ],
+        });
+      }
+    }
+    return originalFetch(input, init);
+  };
+
+  try {
+    serveCatalogSearch({
+      tracks: [
+        {
+          recordingId: mainRec,
+          title: "More Is Enough",
+          artistId: "plan-b",
+          artistName: "Plan B",
+          albumId: "rg-main",
+          albumTitle: "Who Needs Actions When You Got Words",
+          cover: "https://cdn.test/plan-b.jpg",
+          listeners: 4500,
+        },
+      ],
+    });
+
+    const fastRes = await originalFetch(`${app.url}/api/search/unified?q=More+Is+Enough&limit=20`);
+    assert.equal(fastRes.status, 200);
+    assert.equal(mbCalls.length, 0);
+
+    const expandedRes = await originalFetch(
+      `${app.url}/api/search/unified?q=More+Is+Enough&limit=20&musicbrainz=tracks`,
+    );
+    assert.equal(expandedRes.status, 200);
+    const expanded = (await expandedRes.json()) as {
+      top: { trackMbid: string };
+      tracks: {
+        trackMbid: string;
+        title: string;
+        artistName: string;
+        albumMbid: string | null;
+        coverUrl: string | null;
+      }[];
+    };
+    assert.equal(expanded.top.trackMbid, mainRec);
+    assert.deepEqual(
+      expanded.tracks.map((track) => track.trackMbid),
+      [mainRec, editRec, remixRec],
+    );
+    assert.equal(expanded.tracks[0]?.coverUrl, "https://cdn.test/plan-b.jpg");
+    assert.equal(expanded.tracks[2]?.artistName, "Plan B feat. Epic Man");
+    assert.equal(expanded.tracks[2]?.albumMbid, "rg-epic-man");
+
+    const callsAfterCold = mbCalls.length;
+    const warmRes = await originalFetch(
+      `${app.url}/api/search/unified?q=More+Is+Enough&limit=20&musicbrainz=tracks`,
+    );
+    assert.equal(warmRes.status, 200);
+    assert.equal(mbCalls.length, callsAfterCold);
+
+    serveCatalogSearch({ tracks: [] });
+    const sindenRes = await originalFetch(
+      `${app.url}/api/search/unified?q=More+Is+Enough+Sinden&limit=20&musicbrainz=all`,
+    );
+    assert.equal(sindenRes.status, 200);
+    const sinden = (await sindenRes.json()) as {
+      tracks: { trackMbid: string; title: string }[];
+    };
+    assert.deepEqual(
+      sinden.tracks.map((track) => track.trackMbid),
+      [remixRec],
+    );
+
+    serveCatalogSearch({
+      albums: [
+        {
+          id: scoreAlbum,
+          title: "Need for Speed: ProStreet (Original Video Game Score)",
+          type: "Album",
+          artistName: "Junkie XL",
+          listeners: 500,
+        },
+      ],
+    });
+    const nfsRes = await originalFetch(
+      `${app.url}/api/search/unified?q=Need+for+Speed+ProStreet&limit=20&musicbrainz=albums`,
+    );
+    assert.equal(nfsRes.status, 200);
+    const nfs = (await nfsRes.json()) as {
+      albums: { id: string; title: string; artistName: string }[];
+    };
+    assert.deepEqual(
+      nfs.albums.map((album) => album.id),
+      [soundtrackAlbum, scoreAlbum],
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("unified search keeps AurralBrainz results when MusicBrainz returns 503 (#2580)", async () => {
+  const mainRec = "384b0bb5-0487-4f42-8f7a-999999999999";
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const rawUrl = input instanceof Request ? input.url : String(input);
+    if (new URL(rawUrl).hostname === "musicbrainz.org") {
+      return new Response("busy", { status: 503 });
+    }
+    return originalFetch(input, init);
+  };
+  try {
+    serveCatalogSearch({
+      tracks: [
+        {
+          recordingId: mainRec,
+          title: "Fallback Resilient Song",
+          artistName: "Plan B",
+          listeners: 1000,
+        },
+      ],
+    });
+    const res = await originalFetch(
+      `${app.url}/api/search/unified?q=Fallback+Resilient+Song&limit=20&musicbrainz=all`,
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { status: string; tracks: { trackMbid: string }[] };
+    assert.equal(body.status, "ok");
+    assert.deepEqual(
+      body.tracks.map((track) => track.trackMbid),
+      [mainRec],
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

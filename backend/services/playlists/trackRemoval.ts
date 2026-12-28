@@ -10,13 +10,22 @@ import type { StaticPlaylistSelection } from "./bulkOperationStore.ts";
 
 function playlistsWithMissingDownloads() {
   invalidateFlowPlaylistConfigCache();
-  const jobIds = new Set(downloadTracker.getAll().map((job) => job.id));
-  return flowPlaylistConfig
-    .getStaticPlaylists()
+  const playlists = flowPlaylistConfig.getStaticPlaylists();
+  const referencedIds = [
+    ...new Set(
+      playlists.flatMap((playlist) =>
+        playlist.tracks
+          .map((track) => track.canonicalJobId)
+          .filter((id): id is string => typeof id === "string" && id.length > 0),
+      ),
+    ),
+  ];
+  const existing = downloadTracker.getJobs(referencedIds);
+  return playlists
     .map((playlist) => ({
       playlist,
       tracks: playlist.tracks.filter(
-        (track) => !track.canonicalJobId || jobIds.has(track.canonicalJobId),
+        (track) => !track.canonicalJobId || existing.has(track.canonicalJobId),
       ),
     }))
     .filter(({ playlist, tracks }) => tracks.length < playlist.tracks.length);
@@ -42,12 +51,14 @@ export function captureStaticPlaylistSelection(
   playlist: StaticPlaylist,
   jobId: string,
 ): StaticPlaylistSelection | null {
-  const job = downloadTracker.getJob(jobId);
-  const track = playlist.tracks.find((entry) => entry.canonicalJobId === jobId);
-  if (!job || !track) return null;
+  const track = playlist.tracks.find(
+    (entry) => (entry.canonicalJobId || entry.membershipId) === jobId,
+  );
+  if (!track) return null;
+  if (track.canonicalJobId && !downloadTracker.getJob(track.canonicalJobId)) return null;
   return {
     jobId,
-    membershipId: track?.membershipId || null,
+    membershipId: track.membershipId || null,
   };
 }
 
@@ -57,10 +68,11 @@ export function isStaticPlaylistSelectionCurrent(
   job: DownloadJob | null | undefined,
 ) {
   return Boolean(
-    job &&
     playlist.tracks.some(
       (track) =>
-        track.canonicalJobId === job.id &&
+        (track.canonicalJobId
+          ? job && track.canonicalJobId === job.id
+          : track.membershipId === selection.jobId) &&
         (!selection.membershipId || track.membershipId === selection.membershipId),
     ),
   );

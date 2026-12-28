@@ -16,6 +16,7 @@ const MAX_TRACKS = 5000;
 const optionalText = v.nullish(v.pipe(v.string(), v.maxLength(500)));
 export const playlistResult = v.object({
   name: v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(200)),
+  canonicalUrl: v.optional(v.pipe(v.string(), v.maxLength(2048), v.url())),
   artworkUrl: v.nullish(v.pipe(v.string(), v.url(), v.regex(/^https?:\/\//i))),
   tracks: v.pipe(
     v.array(
@@ -31,7 +32,7 @@ export const playlistResult = v.object({
   ),
 });
 
-export class PluginImportError extends Error {
+class PluginImportError extends Error {
   declare statusCode: 400 | 404 | 502;
   constructor(message: string, statusCode: PluginImportError["statusCode"] = 502) {
     super(message);
@@ -41,6 +42,25 @@ export class PluginImportError extends Error {
 
 const hostMatches = (host: string, allowed: string) =>
   host === allowed || host.endsWith(`.${allowed}`);
+
+function acceptsUrl(hosts: string[], url: string) {
+  const link = URL.parse(url);
+  return (
+    link?.protocol === "https:" &&
+    !link.username &&
+    !link.password &&
+    hosts.some((host) => hostMatches(link.hostname, host))
+  );
+}
+
+export function pluginAcceptsImportUrl(
+  plugin: { manifest: { importList?: { hosts: string[] } | null }; disabled: string[] },
+  url: string,
+) {
+  const importList = plugin.manifest.importList;
+  if (!importList || plugin.disabled.includes("importList")) return false;
+  return acceptsUrl(importList.hosts, url);
+}
 
 export function listPluginImportLists() {
   return activePlugins()
@@ -62,11 +82,9 @@ export function pluginImportList(provider: string): ImportList | null {
     label: importList.label,
     sync: importList.sync,
     fetch: async ({ externalId: url }) => {
-      const link = URL.parse(url);
-      const host = link?.protocol === "https:" ? link.hostname.toLowerCase() : "";
-      if (!importList.hosts.some((allowed) => hostMatches(host, allowed)))
+      if (!acceptsUrl(importList.hosts, url))
         throw new PluginImportError(
-          `${plugin.manifest.name} doesn't import links from ${host || "there"}`,
+          `${plugin.manifest.name} doesn't import links from ${URL.parse(url)?.hostname || "there"}`,
           400,
         );
       try {
@@ -76,9 +94,13 @@ export function pluginImportList(provider: string): ImportList | null {
           playlistResult,
           FETCH_TIMEOUT_MS,
         );
+        if (playlist.canonicalUrl && !acceptsUrl(importList.hosts, playlist.canonicalUrl))
+          throw new PluginImportError(
+            `${plugin.manifest.name} returned a playlist link outside its hosts`,
+          );
         const tracks = playlist.tracks.flatMap((track) => normalizePlaylistTrack(track) ?? []);
         return {
-          id: url,
+          id: playlist.canonicalUrl ?? url,
           name: playlist.name,
           artworkUrl: playlist.artworkUrl ?? null,
           tracks,

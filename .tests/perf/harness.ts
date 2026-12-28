@@ -1,8 +1,9 @@
 import { blockedHosts } from "../offline-guard.ts";
 import { performance } from "node:perf_hooks";
 import type { Server } from "node:http";
-import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { mkdir, stat, writeFile, readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { delimiter, dirname, join } from "node:path";
 import type Database from "better-sqlite3";
 import {
   applyIsolatedBackendEnv,
@@ -16,10 +17,39 @@ import {
   seedPerfListening,
   seedPerfNeighbor,
   seedPerfPlaylistJobs,
+  uuid,
 } from "./seed.ts";
 import type { PerfContext, Scenario } from "./scenarios.ts";
+import { DISCOVER_ARTIST, PERF_LABEL } from "./scenarios.ts";
+import { poolIndex, sixties, version } from "../helpers/playlistPools.ts";
 
 const SUBSONIC_AUTH = { u: "test", p: "password", v: "1.16.1", c: "perf", f: "json" };
+// Pin the perf clock off December so Wrapped season does not shift app shell bytes across calendar boundaries.
+const PERF_CLOCK_START_MS = Date.UTC(2026, 6, 1);
+
+function pinPerfClock() {
+  const RealDate = globalThis.Date;
+  const startedAt = RealDate.now();
+  const now = () => PERF_CLOCK_START_MS + (RealDate.now() - startedAt);
+  globalThis.Date = new Proxy(RealDate, {
+    construct(target, args, newTarget) {
+      const value: unknown = Reflect.construct(target, args.length ? args : [now()], newTarget);
+      if (value instanceof RealDate) return value;
+      throw new TypeError("Expected Date instance");
+    },
+    apply() {
+      return new RealDate(now()).toString();
+    },
+    get(target, prop, receiver) {
+      if (prop === "now") return now;
+      const value: unknown = Reflect.get(target, prop, receiver);
+      return value;
+    },
+  });
+  return () => {
+    globalThis.Date = RealDate;
+  };
+}
 
 const LARGE_TABLES = new Set([
   "library_artists",
@@ -87,45 +117,220 @@ export type ScenarioResult = {
   ms: number;
 };
 
+const PERF_LABEL_ALBUM = "90000000-0000-4000-8000-000000000021";
+
+const editorialPerfIndex = {
+  version: 2,
+  channels: [
+    { key: "jazz", name: "Jazz" },
+    { key: "rock", name: "Rock" },
+  ],
+  moods: ["nocturnal", "warm"],
+  moments: ["late-night", "morning"],
+  playlists: [
+    {
+      id: "1960s-jazz",
+      version,
+      name: "60s Jazz",
+      description: "Golden-era hard bop and modal sessions from the 1960s.",
+      archetype: "decade",
+      tier: 2,
+      coverStyle: "era",
+      image: null,
+      channels: ["jazz"],
+      genres: ["jazz"],
+      moods: ["warm"],
+      moments: [],
+      decade: 1960,
+      era: [1960, 1969],
+      sigArtists: [],
+      trackCount: 30,
+    },
+    {
+      id: "essentials-rock",
+      version,
+      name: "Rock Essentials",
+      description: "Foundational rock songs across the decades.",
+      archetype: "essentials",
+      tier: 3,
+      coverStyle: "essentials",
+      image: null,
+      channels: ["rock"],
+      genres: ["rock"],
+      moods: [],
+      moments: [],
+      sigArtists: [],
+      trackCount: 30,
+    },
+    {
+      id: "late-night-jazz",
+      version,
+      name: "Midnight Velvet Jazz",
+      description: "Quiet brass and brushed drums for after hours.",
+      archetype: "mood",
+      tier: 1,
+      coverStyle: "mood",
+      image: null,
+      channels: ["jazz"],
+      genres: ["jazz"],
+      moods: ["nocturnal"],
+      moments: ["late-night"],
+      sigArtists: [],
+      trackCount: 30,
+    },
+    {
+      id: "scene-tokyo-jazz",
+      version,
+      name: "Tokyo Vinyl Kissa",
+      description: "Late-night jazz listening bars and deep Tokyo cuts.",
+      archetype: "scene",
+      tier: 1,
+      coverStyle: "scene",
+      image: null,
+      channels: ["jazz"],
+      genres: ["jazz"],
+      moods: ["nocturnal"],
+      moments: ["late-night"],
+      region: "Tokyo",
+      sigArtists: [],
+      trackCount: 30,
+    },
+    {
+      id: "label-blue-note",
+      version,
+      name: "Sound of Blue Note",
+      description: "Classic hard bop and soulful grooves from Blue Note.",
+      archetype: "label",
+      tier: 1,
+      coverStyle: "label",
+      image: null,
+      channels: ["jazz"],
+      genres: ["jazz"],
+      moods: ["warm"],
+      moments: [],
+      sigArtists: [],
+      trackCount: 30,
+    },
+  ],
+};
+
+function fakeEditorialBody(pathname: string) {
+  if (pathname === "/v1/editorial") return editorialPerfIndex;
+  if (pathname.startsWith("/v1/editorial-artists/")) {
+    return { artists: { [DISCOVER_ARTIST]: { "essentials-rock": version } } };
+  }
+  const match = /^\/v1\/editorial\/([^/]+)\/0$/.exec(pathname);
+  if (match) {
+    const entry = editorialPerfIndex.playlists.find((p) => p.id === match[1]);
+    if (entry) {
+      return {
+        id: entry.id,
+        version,
+        name: entry.name,
+        description: entry.description,
+        relatedIds: ["late-night-jazz", "scene-tokyo-jazz"],
+        tracks: sixties.tracks,
+      };
+    }
+  }
+  if (pathname === `/v1/label/${PERF_LABEL}`) {
+    return {
+      id: PERF_LABEL,
+      name: "Perf Records",
+      releases: [
+        {
+          id: PERF_LABEL_ALBUM,
+          title: "Perf Label Album",
+          artistId: DISCOVER_ARTIST,
+          artistName: "Perf Metadata Artist",
+          secondaryTypes: [],
+          cover: null,
+        },
+      ],
+    };
+  }
+  if (pathname === `/v1/album/${PERF_LABEL_ALBUM}`) {
+    return {
+      id: PERF_LABEL_ALBUM,
+      title: "Perf Label Album",
+      artistId: DISCOVER_ARTIST,
+      artists: [{ id: DISCOVER_ARTIST, name: "Perf Metadata Artist" }],
+      genres: ["Rock"],
+      releases: [
+        {
+          id: "perf-rel-1",
+          tracks: [
+            {
+              recordingId: "90000000-0000-4000-8000-000000000031",
+              title: "Perf Label Song",
+              popular: true,
+              durationMs: 210_000,
+            },
+          ],
+        },
+      ],
+    };
+  }
+  return null;
+}
+
 async function startFakeMetadata() {
   let calls = 0;
+  const discography = Array.from({ length: 65 }, (_, index) => ({
+    id: `80000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+    title: index === 0 ? "Perf Studio Album" : `Perf Live Album ${index}`,
+    type: "Album",
+    secondaryTypes: index === 0 ? [] : ["Live"],
+    releaseStatuses: ["Official"],
+    firstReleaseDate: "2000-01-01",
+  }));
   const server = await createMockHttpServer((request, response) => {
     calls += 1;
     const pathname = new URL(request.url ?? "/", "http://metadata").pathname;
     const [, kind, id] = /^\/v1\/(artist|album|genre)\/([^/]+)$/.exec(pathname) ?? [];
+    const editorialBody = fakeEditorialBody(pathname);
     const body =
-      pathname === "/v1/search"
-        ? { artists: [], albums: [], tracks: [] }
-        : pathname === "/v1/search/artist"
-          ? { artists: [] }
-          : pathname === "/v1/search/album"
-            ? { albums: [] }
-            : pathname === "/v1/search/track"
-              ? { tracks: [] }
-              : pathname.startsWith("/search/")
-                ? []
-                : kind === "artist" && id
-                  ? {
-                      id,
-                      name: "Perf Metadata Artist",
-                      genres: ["Rock"],
-                      albums: [],
-                      appearsOn: [],
-                      topTracks: [],
-                      similar: [
-                        {
-                          id: "90000000-0000-4000-8000-000000000010",
-                          name: "Perf Similar Artist",
-                          score: 1.2,
-                          image: null,
-                        },
-                      ],
-                    }
-                  : kind === "album" && id
-                    ? { id, title: "Perf Metadata Album", releases: [] }
-                    : kind === "genre" && id
-                      ? { name: id, artists: [] }
-                      : null;
+      editorialBody ??
+      (pathname === "/v1/playlists"
+        ? poolIndex
+        : pathname.startsWith("/v1/playlist-artists/")
+          ? { artists: { [DISCOVER_ARTIST]: { "essentials-rock": version } } }
+          : /^\/v1\/playlists\/(?:1960s-|essentials-)(?:jazz|rock|bebop)\/0$/.test(pathname)
+            ? sixties
+            : pathname === "/v1/search"
+              ? { artists: [], albums: [], tracks: [] }
+              : pathname === "/v1/search/artist"
+                ? { artists: [] }
+                : pathname === "/v1/search/album"
+                  ? { albums: [] }
+                  : pathname === "/v1/search/track"
+                    ? { tracks: [] }
+                    : pathname.startsWith("/search/")
+                      ? []
+                      : kind === "artist" && id
+                        ? {
+                            id,
+                            name: "Perf Metadata Artist",
+                            genres: ["Rock"],
+                            albums: id === DISCOVER_ARTIST ? discography : [],
+                            appearsOn: [],
+                            topTracks: [],
+                            similar: [
+                              {
+                                id: "90000000-0000-4000-8000-000000000010",
+                                name: "Perf Similar Artist",
+                                score: 1.2,
+                                image: null,
+                              },
+                            ],
+                          }
+                        : kind === "album" && id
+                          ? { id, title: "Perf Metadata Album", releases: [] }
+                          : kind === "genre" && id
+                            ? { name: id, artists: [] }
+                            : pathname === "/v1/shows"
+                              ? { shows: [] }
+                              : null);
     response.statusCode = body ? 200 : 404;
     response.setHeader("content-type", "application/json");
     response.end(JSON.stringify(body ?? { error: "Not found" }));
@@ -141,15 +346,67 @@ async function startFakeMetadata() {
   };
 }
 
+const perfMixId = "90000000-0000-4000-8000-000000000032";
+const perfSong = { creator: "Perf Artist 00001", title: "A new song" };
 const FAKE_ANSWERS = new Map<string, unknown>([
+  ["/1/user/perf/similar-users", { payload: [{ user_name: "neighbor", similarity: 0.7 }] }],
+  ["/1/stats/user/perf/artists", { payload: { artists: [{ artist_name: perfSong.creator }] } }],
+  [
+    "/1/stats/user/neighbor/recordings",
+    {
+      payload: { recordings: [{ artist_name: perfSong.creator, track_name: perfSong.title }] },
+    },
+  ],
+  [
+    "/1/user/perf/playlists/createdfor",
+    {
+      playlists: [
+        {
+          playlist: {
+            identifier: "https://listenbrainz.org/playlist/" + perfMixId,
+            extension: {
+              "https://musicbrainz.org/doc/jspf#playlist": {
+                additional_metadata: { algorithm_metadata: { source_patch: "weekly-jams" } },
+              },
+            },
+          },
+        },
+      ],
+    },
+  ],
+  ["/1/playlist/" + perfMixId, { playlist: { track: [perfSong] } }],
+  [
+    "/v1/playlists",
+    {
+      playlists: [
+        {
+          id: "perf",
+          title: "Late Jazz",
+          artist: "Perf Artist 00001",
+          artists: ["Perf Artist 00001"],
+          trackCount: 20,
+          handle: "mia_k",
+          publishedAt: 1,
+        },
+      ],
+    },
+  ],
   ["/v1/profiles/mia_k", { handle: "mia_k", playlists: [] }],
 ]);
 
-function fakeListenbrainz() {
+async function fakeExternalApis() {
+  const music = await readFile(
+    new URL("../download/youtube-music-search.fixtures.json", import.meta.url),
+    "utf8",
+  );
   const calls = new Map<string, number>();
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input);
+    if (url.hostname === "www.youtube.com" && url.pathname === "/youtubei/v1/search") {
+      calls.set(url.host, (calls.get(url.host) ?? 0) + 1);
+      return new Response(music, { headers: { "content-type": "application/json" } });
+    }
     if (!url.hostname.endsWith("listenbrainz.org") && url.hostname !== "aurral.org") {
       return realFetch(input, init);
     }
@@ -169,10 +426,10 @@ function fakeListenbrainz() {
   };
 }
 
-function takeCalls(metadata: { take(): number }, listenbrainz: { take(): Record<string, number> }) {
+function takeCalls(metadata: { take(): number }, outside: { take(): Record<string, number> }) {
   const calls: Record<string, number> = {
     ...Object.fromEntries(blockedHosts),
-    ...listenbrainz.take(),
+    ...outside.take(),
   };
   blockedHosts.clear();
   const metadataCalls = metadata.take();
@@ -180,140 +437,222 @@ function takeCalls(metadata: { take(): number }, listenbrainz: { take(): Record<
   return calls;
 }
 
-export type PerfApp = Awaited<ReturnType<typeof startPerfApp>>;
-
 export async function startPerfApp({ artists }: { artists: number }) {
-  const paths = await createIsolatedStateDir("perf");
-  applyIsolatedBackendEnv(paths);
-  process.env.AURRAL_LIVE_DOWNLOAD_READS = "1";
-  const { db } = await import("../../backend/config/db-sqlite.ts");
-  await import("../../backend/services/jobs/queues.ts");
-  const { listQueues } = await import("../../backend/services/jobs/queue.ts");
-  for (const queue of listQueues()) queue.start = () => Promise.resolve();
-  const { dbOps, userOps } = await import("../../backend/db/helpers/index.ts");
-  const { hashPassword } = await import("../../backend/services/passwordHash.ts");
-  const { createSession } = await import("../../backend/config/session-helpers.ts");
-  const { rebuildLibrarySearchIndex } =
-    await import("../../backend/services/librarySearchIndex.ts");
-  const { rebuildStoredLibraryGenreStats } =
-    await import("../../backend/config/library-search-index.ts");
+  const restoreClock = pinPerfClock();
+  const previousPath = process.env.PATH;
+  const standins = fileURLToPath(new URL("../../eden/standins/bin", import.meta.url));
+  process.env.PATH = `${standins}${delimiter}${previousPath ?? ""}`;
+  try {
+    const paths = await createIsolatedStateDir("perf");
+    applyIsolatedBackendEnv(paths);
+    const { db } = await import("../../backend/config/db-sqlite.ts");
+    await import("../../backend/services/jobs/queues.ts");
+    const { listQueues } = await import("../../backend/services/jobs/queue.ts");
+    for (const queue of listQueues()) queue.start = () => Promise.resolve();
+    const { dbOps, userOps } = await import("../../backend/db/helpers/index.ts");
+    const { hashPassword } = await import("../../backend/services/passwordHash.ts");
+    const { createSession } = await import("../../backend/config/session-helpers.ts");
+    const { rebuildLibrarySearchIndex } =
+      await import("../../backend/services/librarySearchIndex.ts");
+    const { rebuildLibraryGenreIndex } =
+      await import("../../backend/config/library-genre-index.ts");
+    const { rebuildStoredLibraryGenreStats } =
+      await import("../../backend/config/library-search-index.ts");
 
-  const seedStarted = performance.now();
-  const metadata = await startFakeMetadata();
-  const listenbrainz = fakeListenbrainz();
-  dbOps.updateSettings({
-    onboardingComplete: true,
-    integrations: {
-      general: { authUser: "test", authPassword: "password" },
-      metadata: { baseUrl: metadata.url },
-    },
-    security: { localNetworkBypass: { enabled: false } },
-  });
-  const user = userOps.createUser(
-    "test",
-    hashPassword("password"),
-    "admin",
-    null,
-    true,
-    false,
-    "password",
-  );
-  if (!user) throw new Error("Couldn't create the perf user");
-  const { token } = createSession(user.id);
-  const library = seedPerfLibrary(db, { artists, musicRoot: join(paths.baseDir, "music") });
-  seedPerfListening(db, user.id, library);
-  const neighbor = userOps.createUser("mia", hashPassword("password"));
-  if (!neighbor) throw new Error("Couldn't create the perf neighbor");
-  seedPerfNeighbor(db, neighbor.id, library);
-  rebuildLibrarySearchIndex();
-  rebuildStoredLibraryGenreStats(db);
-  const { playlists: playlistTracks, editSongs } = seedPerfPlaylistJobs(db, library);
-  const { flowPlaylistConfig } =
-    await import("../../backend/services/playlists/flowPlaylistConfig.ts");
-  let playlistId = "";
-  for (const [index, tracks] of playlistTracks.entries()) {
-    for (const { path } of tracks) {
+    const seedStarted = performance.now();
+    const metadata = await startFakeMetadata();
+    const outside = await fakeExternalApis();
+    dbOps.updateSettings({
+      onboardingComplete: true,
+      integrations: {
+        general: { authUser: "test", authPassword: "password" },
+        metadata: { baseUrl: metadata.url },
+      },
+      security: { localNetworkBypass: { enabled: false } },
+    });
+    const user = userOps.createUser(
+      "test",
+      hashPassword("password"),
+      "admin",
+      null,
+      true,
+      false,
+      "password",
+    );
+    if (!user) throw new Error("Couldn't create the perf user");
+    const { token } = createSession(user.id);
+    const library = seedPerfLibrary(db, { artists, musicRoot: join(paths.baseDir, "music") });
+    seedPerfListening(db, user.id, library);
+    const neighbor = userOps.createUser("mia", hashPassword("password"));
+    if (!neighbor) throw new Error("Couldn't create the perf neighbor");
+    seedPerfNeighbor(db, neighbor.id, library);
+    rebuildLibrarySearchIndex();
+    rebuildLibraryGenreIndex(db);
+    rebuildStoredLibraryGenreStats(db);
+    const { playlists: playlistTracks, editSongs } = seedPerfPlaylistJobs(db, library);
+    const { flowPlaylistConfig } =
+      await import("../../backend/services/playlists/flowPlaylistConfig.ts");
+    let playlistId = "";
+    for (const [index, tracks] of playlistTracks.entries()) {
+      for (const { path } of tracks) {
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(path, "perf");
+      }
+      const playlist = flowPlaylistConfig.createStaticPlaylist({
+        name: `Perf Playlist ${index}`,
+        ownerUserId: user.id,
+        tracks: tracks.map(({ path: _path, ...track }) => track),
+      });
+      playlistId = `shared:${playlist.id}`;
+    }
+    const repeatPath = playlistTracks[0]![0]!.path;
+    const file = await stat(repeatPath);
+    db.prepare(
+      "INSERT INTO smart_repeat_plans (path, size, mtime_ms, plan) VALUES (?, ?, ?, ?)",
+    ).run(
+      repeatPath,
+      file.size,
+      file.mtimeMs,
+      JSON.stringify({ plan: { overlap: 2, jumps: [{ exit: 120, enter: 30, score: 0.9 }] } }),
+    );
+    for (const { path } of editSongs.flat()) {
       await mkdir(dirname(path), { recursive: true });
       await writeFile(path, "perf");
     }
-    const playlist = flowPlaylistConfig.createStaticPlaylist({
-      name: `Perf Playlist ${index}`,
+    const editPlaylist = flowPlaylistConfig.createStaticPlaylist({
+      name: "Perf Edited Playlist",
       ownerUserId: user.id,
-      tracks: tracks.map(({ path: _path, ...track }) => track),
+      tracks: [],
     });
-    playlistId = `shared:${playlist.id}`;
-  }
-  for (const { path } of editSongs.flat()) {
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, "perf");
-  }
-  const editPlaylist = flowPlaylistConfig.createStaticPlaylist({
-    name: "Perf Edited Playlist",
-    ownerUserId: user.id,
-    tracks: [],
-  });
-  db.pragma("wal_checkpoint(TRUNCATE)");
-  const seedMs = performance.now() - seedStarted;
+    const missingTrackJobId = "perf-missing-track";
+    db.prepare(
+      `INSERT INTO download_jobs (id, artist_name, track_name, owner_id, owner_type, status, created_at)
+        VALUES (?, 'Perf Artist', 'Perf Track 001', 'library', 'library', 'failed', ?)`,
+    ).run(missingTrackJobId, Date.UTC(2026, 0, 1));
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    const seedMs = performance.now() - seedStarted;
 
-  const { app } = await import("../../backend/app.ts");
-  const { listen } = await import("../helpers/honoApp.ts");
-  const server: Server = await listen(app);
-  const baseUrl = `http://127.0.0.1:${listeningAddress(server).port}`;
-  const statements = recordStatements(db);
-  const context: PerfContext = {
-    artistId: Math.floor(artists / 2) + 1,
-    albumId: library.albumIds[Math.floor(library.albumIds.length / 2)]!,
-    trackId: library.trackRows
-      .slice(Math.floor(library.trackRows.length / 2))
-      .find((track) => track.path)!.id,
-    lastAlbumPage: Math.floor(library.albums / 100),
-    playlistId,
-    editPlaylist: {
-      id: `shared:${editPlaylist.id}`,
-      songIds: editSongs.map((songs) => songs.map((song) => song.id)),
-    },
-  };
-
-  async function request(path: string) {
-    const url = new URL(path, baseUrl);
-    const headers: Record<string, string> = { "accept-encoding": "gzip" };
-    if (url.pathname.startsWith("/rest/")) {
-      for (const [key, value] of Object.entries(SUBSONIC_AUTH)) url.searchParams.set(key, value);
-    } else {
-      headers.authorization = `Bearer ${token}`;
-    }
-    const response = await fetch(url, { headers });
-    const body = await response.text();
-    if (!response.ok || body.includes('"status":"failed"')) {
-      throw new Error(`${path} returned ${response.status}: ${body.slice(0, 300)}`);
-    }
-    return Buffer.byteLength(body);
-  }
-
-  async function run(scenario: Scenario): Promise<ScenarioResult> {
-    statements.take();
-    takeCalls(metadata, listenbrainz);
-    const started = performance.now();
-    const sizes = await Promise.all(scenario.requests(context).map(request));
-    const ms = performance.now() - started;
-    const { count, executed } = statements.take();
-    return {
-      queries: count,
-      bytes: sizes.reduce((total, size) => total + size, 0),
-      scans: scannedTables(db, executed),
-      calls: takeCalls(metadata, listenbrainz),
-      ms,
+    const { app } = await import("../../backend/app.ts");
+    const { listen } = await import("../helpers/honoApp.ts");
+    const server: Server = await listen(app);
+    const baseUrl = `http://127.0.0.1:${listeningAddress(server).port}`;
+    const statements = recordStatements(db);
+    const context: PerfContext = {
+      artistId: Math.floor(artists / 2) + 1,
+      albumId: library.albumIds[Math.floor(library.albumIds.length / 2)]!,
+      trackId: library.trackRows
+        .slice(Math.floor(library.trackRows.length / 2))
+        .find((track) => track.path)!.id,
+      lastAlbumPage: Math.floor(library.albums / 100),
+      playlistId,
+      missingTrackJobId,
+      editPlaylist: {
+        id: `shared:${editPlaylist.id}`,
+        songIds: editSongs.map((songs) => songs.map((song) => song.id)),
+      },
     };
-  }
 
-  return {
-    seed: { artists, albums: library.albums, tracks: library.tracks, seedMs },
-    run,
-    async close() {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      await metadata.close();
-      listenbrainz.restore();
-      await cleanupIsolatedState(paths);
-    },
-  };
+    async function request(path: string, scenario: Scenario) {
+      const url = new URL(path, baseUrl);
+      const headers: Record<string, string> = { "accept-encoding": "gzip" };
+      if (url.pathname.startsWith("/rest/")) {
+        for (const [key, value] of Object.entries(SUBSONIC_AUTH)) url.searchParams.set(key, value);
+      } else {
+        headers.authorization = `Bearer ${token}`;
+      }
+      if (scenario.json !== undefined) headers["content-type"] = "application/json";
+      const response = await fetch(url, {
+        headers,
+        method: scenario.method,
+        body: JSON.stringify(scenario.json),
+      });
+      const body = await response.text();
+      if (
+        (!response.ok && response.status !== scenario.expectedStatus) ||
+        (url.pathname.startsWith("/rest/") && body.includes('"status":"failed"'))
+      ) {
+        throw new Error(`${path} returned ${response.status}: ${body.slice(0, 300)}`);
+      }
+      return Buffer.byteLength(body.replaceAll(paths.baseDir, "/fixture"));
+    }
+
+    const insertActiveJob = db.prepare(
+      `INSERT INTO download_jobs
+        (id, artist_name, track_name, album_name, album_mbid, artist_mbid, track_mbid, request_group_id, owner_id, owner_type, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'library', 'library', ?, ?)`,
+    );
+    const seedActiveJobs = db.transaction((count: number) => {
+      for (let index = 0; index < count; index += 1) {
+        const album = Math.floor(index / 10);
+        insertActiveJob.run(
+          `perf-active-${index}`,
+          `Active Artist ${Math.floor(album / 2)}`,
+          `Active Song ${index}`,
+          `Active Album ${album}`,
+          uuid(7, album),
+          uuid(8, Math.floor(album / 2)),
+          uuid(6, index),
+          `perf-group-${album}`,
+          index % 50 === 0 ? "downloading" : "pending",
+          Date.UTC(2026, 0, 2) + index,
+        );
+      }
+    });
+
+    const run = async (scenario: Scenario): Promise<ScenarioResult> => {
+      if (scenario.activeJobs) seedActiveJobs(scenario.activeJobs);
+      if (scenario.listenBrainz)
+        db.prepare(
+          "INSERT INTO listen_history_sources (user_id, provider, account) VALUES (?, 'listenbrainz', 'perf')",
+        ).run(user.id);
+      try {
+        return await measure(scenario);
+      } finally {
+        if (scenario.listenBrainz)
+          db.prepare(
+            "DELETE FROM listen_history_sources WHERE user_id = ? AND provider = 'listenbrainz'",
+          ).run(user.id);
+        if (scenario.activeJobs)
+          db.prepare("DELETE FROM download_jobs WHERE id LIKE 'perf-active-%'").run();
+      }
+    };
+
+    async function measure(scenario: Scenario): Promise<ScenarioResult> {
+      statements.take();
+      takeCalls(metadata, outside);
+      const started = performance.now();
+      const sizes = await Promise.all(
+        scenario.requests(context).map((path) => request(path, scenario)),
+      );
+      const ms = performance.now() - started;
+      const { count, executed } = statements.take();
+      return {
+        queries: count,
+        bytes: sizes.reduce((total, size) => total + size, 0),
+        scans: scannedTables(db, executed),
+        calls: takeCalls(metadata, outside),
+        ms,
+      };
+    }
+
+    return {
+      seed: { artists, albums: library.albums, tracks: library.tracks, seedMs },
+      run,
+      async close() {
+        try {
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+          await metadata.close();
+          outside.restore();
+          await cleanupIsolatedState(paths);
+        } finally {
+          process.env.PATH = previousPath;
+          restoreClock();
+        }
+      },
+    };
+  } catch (error) {
+    process.env.PATH = previousPath;
+    restoreClock();
+    throw error;
+  }
 }

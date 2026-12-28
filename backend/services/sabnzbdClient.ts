@@ -3,63 +3,10 @@ import * as v from "valibot";
 import { dbOps } from "../db/helpers/index.ts";
 import { normalizeBaseUrl, normalizeInteger, sanitizeNzbName } from "./usenetClientCommon.ts";
 import { http } from "../../lib/http.ts";
-import { removeSabnzbdDownloadFolder } from "./sabnzbdCleanup.ts";
+import { removeSabnzbdDownloadFolder } from "./usenetCleanup.ts";
 import { asAppError } from "../../lib/errors.ts";
-import { lenient, readOne } from "./integrationData.ts";
-
-export const sabnzbdSettings = Object.freeze({
-  key: "sabnzbd",
-  label: "SABnzbd",
-  subtitle: "Usenet",
-  enabledDefault: false,
-  testRequiresEnabled: true,
-  fields: Object.freeze([
-    Object.freeze({ key: "enabled", label: "Enable SABnzbd", type: "toggle" }),
-    Object.freeze({
-      key: "url",
-      label: "Server URL",
-      type: "url",
-      required: true,
-      section: "Connection",
-      placeholder: "http://localhost:8080",
-    }),
-    Object.freeze({
-      key: "apiKey",
-      label: "API key",
-      type: "password",
-      required: true,
-      secret: true,
-      section: "Connection",
-    }),
-    Object.freeze({ key: "category", label: "Category", type: "text", section: "Downloads" }),
-    Object.freeze({
-      key: "priority",
-      label: "Track priority",
-      type: "number",
-      min: 1,
-      max: 1000,
-      advanced: true,
-    }),
-    Object.freeze({
-      key: "albumPriority",
-      label: "Album priority",
-      type: "number",
-      min: 1,
-      max: 1000,
-      advanced: true,
-      hint: "Empty uses track priority.",
-    }),
-  ]),
-  defaults: Object.freeze({
-    enabled: false,
-    url: "",
-    apiKey: "",
-    category: "aurral",
-    priority: 20,
-  }),
-  validation: Object.freeze({ required: ["url", "apiKey"], url: ["url"] }),
-  testConnection: true,
-});
+import { lenient, lenientCount, readOne } from "./integrationData.ts";
+import { wholePercent } from "./download/downloadSource.ts";
 
 const SABNZBD_API_CLIENTS = {
   sabnzbd: { name: "SABnzbd", apiPath: "/api" },
@@ -90,7 +37,11 @@ type SabnzbdConnection = {
 const slotSchema = v.looseObject({
   nzo_id: v.string(),
   storage: v.nullish(v.string()),
+  path: lenient(v.nullable(v.string())),
+  name: lenient(v.nullable(v.string())),
+  category: lenient(v.nullable(v.string())),
   status: v.optional(v.string()),
+  percentage: lenientCount,
 });
 const slotsSchema = v.optional(v.looseObject({ slots: v.optional(v.array(slotSchema)) }));
 const configEntrySchema = v.fallback(
@@ -116,6 +67,12 @@ const sabnzbdResponseSchema = v.looseObject({
 });
 
 type SabnzbdSlot = v.InferOutput<typeof slotSchema>;
+type SabnzbdJob = Partial<Pick<SabnzbdSlot, "nzo_id" | "storage">> & {
+  path?: string | null;
+  name?: string | null;
+  category?: string | null;
+  status?: string | null;
+};
 type NzbId = string | number | null | undefined;
 
 const connectionCache = new Map<
@@ -133,7 +90,7 @@ function normalizeStoragePath(value: unknown) {
 }
 
 function getSettings(key: SabnzbdApiClientKey, config: SabnzbdConfig | null = null) {
-  const sabnzbd: SabnzbdConfig = config || dbOps.getSettings()?.integrations?.[key] || {};
+  const sabnzbd: SabnzbdConfig = config || dbOps.getSettings().integrations[key] || {};
   return {
     enabled: sabnzbd.enabled === true,
     url: normalizeBaseUrl(sabnzbd.url),
@@ -184,7 +141,7 @@ function readCategoryDirectory(entries: ConfigSection, category: unknown) {
   const wanted = String(category || "")
     .trim()
     .toLowerCase();
-  if (!wanted) return "";
+  if (!wanted) return null;
   const categories = Array.isArray(entries)
     ? entries
     : Object.values(entries ?? {}).map((entry) => v.parse(configEntrySchema, entry));
@@ -194,8 +151,13 @@ function readCategoryDirectory(entries: ConfigSection, category: unknown) {
         .trim()
         .toLowerCase() === wanted,
   );
-  return String(match?.dir || "").trim();
+  return typeof match?.dir === "string" ? match.dir.trim() : null;
 }
+
+const sharesStorage = (item: SabnzbdJob, others: string[]) => {
+  const storage = normalizeStoragePath(item.storage);
+  return Boolean(storage) && others.some((other) => normalizeStoragePath(other) === storage);
+};
 
 export class SabnzbdClient {
   declare key: SabnzbdApiClientKey;
@@ -244,9 +206,13 @@ export class SabnzbdClient {
     { file = null }: { file?: ReturnType<typeof buildNzbUpload> | null } = {},
   ) {
     const base = this._apiUrl();
-    const query = Object.entries({ mode, ...params })
-      .filter(([, v]) => v != null && v !== "")
-      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+    const entries: [string, string | number | null | undefined][] = [
+      ["mode", mode],
+      ...Object.entries(params),
+    ];
+    const query = entries
+      .filter(([, value]) => value != null && value !== "")
+      .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`)
       .join("&");
     const response = file
       ? await http.post(`${base}&${query}`, file.body, {
@@ -282,9 +248,9 @@ export class SabnzbdClient {
       },
       { file: buildNzbUpload(nzbName, content) },
     );
-    if (!result?.nzo_ids || result.nzo_ids.length === 0) {
+    if (!result.nzo_ids || result.nzo_ids.length === 0) {
       throw new Error(
-        `${this.name} rejected the NZB${result?.error ? `: ${String(result.error)}` : ""}`,
+        `${this.name} rejected the NZB${result.error ? `: ${String(result.error)}` : ""}`,
       );
     }
     return {
@@ -297,15 +263,25 @@ export class SabnzbdClient {
     const id = String(nzoId || "").trim();
     if (!id) return null;
     const result = await this.api("queue", { nzo_ids: id });
-    const slots = result?.queue?.slots || [];
+    const slots = result.queue?.slots || [];
     return slots.find((s: SabnzbdSlot) => String(s.nzo_id) === id) || null;
+  }
+
+  async queued() {
+    const result = await this.api("queue");
+    return new Map(
+      (result.queue?.slots ?? []).map((slot) => [
+        String(slot.nzo_id),
+        wholePercent(Number(slot.percentage), 100),
+      ]),
+    );
   }
 
   async getHistoryItem(nzoId: NzbId) {
     const id = String(nzoId || "").trim();
     if (!id) return null;
     const result = await this.api("history", { nzo_ids: id });
-    const slots = result?.history?.slots || [];
+    const slots = result.history?.slots || [];
     return slots.find((s: SabnzbdSlot) => String(s.nzo_id) === id) || null;
   }
 
@@ -316,25 +292,28 @@ export class SabnzbdClient {
       historyItem = null,
     }: {
       deleteFiles?: boolean;
-      historyItem?: Partial<Pick<SabnzbdSlot, "nzo_id" | "storage">> | null;
+      historyItem?: SabnzbdJob | null;
     } = {},
   ) {
     const id = String(nzoId || "").trim();
     if (!id) return false;
     const removeHistory = async () => {
       const result = await this.api("history", { name: "delete", value: id, del_files: 1 });
-      return result?.status === true;
+      return result.status === true;
     };
     if (!deleteFiles) return removeHistory();
     const settings = this._getSettings();
     const cleanup = folderCleanup.then(async () => {
       const item = historyItem || (await this.getHistoryItem(id));
-      if (item && !(await this.sharesDownloadFolder(item))) {
+      const others = item && !this.deletesFailedFiles(item) ? await this.otherStorages(item) : null;
+      if (item && others && !sharesStorage(item, others)) {
+        const category = item.category || settings.category;
         await removeSabnzbdDownloadFolder(
           item,
-          await this.getDownloadDirectories(),
-          settings.category,
+          await this.getDownloadDirectories(category),
+          category,
           this,
+          others,
         );
       }
       return removeHistory();
@@ -347,26 +326,34 @@ export class SabnzbdClient {
     const id = String(nzoId || "").trim();
     if (!id) return false;
     const result = await this.api("queue", { name: "delete", value: id, del_files: 1 });
-    return result?.status === true;
+    return result.status === true;
   }
 
-  async sharesDownloadFolder(item: Partial<Pick<SabnzbdSlot, "nzo_id" | "storage">>) {
-    const id = String(item?.nzo_id || "").trim();
-    const storage = normalizeStoragePath(item?.storage);
-    if (!storage) return false;
+  deletesFailedFiles(item: SabnzbdJob) {
+    return (
+      this.key === "sabnzbd" &&
+      item.status === "Failed" &&
+      normalizeStoragePath(item.storage) === normalizeStoragePath(item.path)
+    );
+  }
+
+  async otherStorages(item: SabnzbdJob) {
+    const id = String(item.nzo_id || "").trim();
     const [queueResult, historyResult] = await Promise.all([
       this.api("queue"),
       this.api("history"),
     ]);
-    return [...(queueResult?.queue?.slots || []), ...(historyResult?.history?.slots || [])].some(
-      (entry) =>
-        String(entry?.nzo_id || "").trim() !== id &&
-        normalizeStoragePath(entry?.storage) === storage,
-    );
+    return [...(queueResult.queue?.slots || []), ...(historyResult.history?.slots || [])]
+      .filter((entry) => String(entry.nzo_id || "").trim() !== id)
+      .map((entry) => String(entry.storage || "").trim())
+      .filter(Boolean);
   }
 
-  async getDownloadDirectories() {
-    const settings = this._getSettings();
+  async sharesDownloadFolder(item: SabnzbdJob) {
+    return sharesStorage(item, await this.otherStorages(item));
+  }
+
+  async getDownloadDirectories(category = this._getSettings().category) {
     const [miscResult, categoryResult] = await Promise.all([
       this.api("get_config", { section: "misc" }).catch(() => null),
       this.api("get_config", { section: "categories" }).catch(() => null),
@@ -374,11 +361,39 @@ export class SabnzbdClient {
     const entries = miscResult?.config?.misc;
     return {
       completedPath: "",
-      categoryDestDir: readCategoryDirectory(categoryResult?.config?.categories, settings.category),
+      categoryDestDir: readCategoryDirectory(categoryResult?.config?.categories, category),
       destDir: readConfigValue(entries, "complete_dir"),
       interDir: "",
       mainDir: "",
     };
+  }
+
+  async _probeConnection(): Promise<SabnzbdConnection> {
+    try {
+      const [versionRes, directories] = await Promise.all([
+        http.get(`${this._apiUrl()}&mode=version`, { timeoutMs: 15000 }),
+        this.getDownloadDirectories(),
+      ]);
+      const version =
+        readOne(sabnzbdResponseSchema, versionRes.data, { service: this.name, endpoint: "version" })
+          .version || null;
+      return {
+        ok: true,
+        configured: true,
+        connected: true,
+        version,
+        downloadPath: directories.destDir || null,
+        directories,
+        message: `${this.name} is connected${version ? ` (v${version})` : ""}`,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        configured: true,
+        connected: false,
+        message: asAppError(error)?.message || `Failed to reach ${this.name}`,
+      };
+    }
   }
 
   async testConnection({ force = false } = {}) {
@@ -404,32 +419,7 @@ export class SabnzbdClient {
     if (!force && cached?.settingsKey === settingsKey && Date.now() - cached.checkedAt < 30000) {
       return cached.result;
     }
-    let result: SabnzbdConnection;
-    try {
-      const [versionRes, directories] = await Promise.all([
-        http.get(`${this._apiUrl()}&mode=version`, { timeoutMs: 15000 }),
-        this.getDownloadDirectories(),
-      ]);
-      const version =
-        readOne(sabnzbdResponseSchema, versionRes.data, { service: this.name, endpoint: "version" })
-          .version || null;
-      result = {
-        ok: true,
-        configured: true,
-        connected: true,
-        version,
-        downloadPath: directories.destDir || null,
-        directories,
-        message: `${this.name} is connected${version ? ` (v${version})` : ""}`,
-      };
-    } catch (error) {
-      result = {
-        ok: false,
-        configured: true,
-        connected: false,
-        message: asAppError(error)?.message || `Failed to reach ${this.name}`,
-      };
-    }
+    const result = await this._probeConnection();
     connectionCache.set(this.key, { checkedAt: Date.now(), result, settingsKey });
     return result;
   }

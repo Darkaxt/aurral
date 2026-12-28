@@ -439,6 +439,8 @@ export function createAurral3Schema(db: Database.Database) {
     mbid TEXT,
     title TEXT NOT NULL,
     artist_name TEXT,
+    artist_mbid TEXT,
+    artist_mbids_json TEXT,
     metadata_json TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
@@ -459,6 +461,7 @@ export function createAurral3Schema(db: Database.Database) {
     track_id INTEGER NOT NULL,
     disc_number INTEGER NOT NULL DEFAULT 1,
     track_number INTEGER NOT NULL DEFAULT 0,
+    monitored INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (album_id, track_id, disc_number, track_number),
     FOREIGN KEY (album_id) REFERENCES library_albums(id) ON DELETE CASCADE,
@@ -772,6 +775,15 @@ export function createAurral3Schema(db: Database.Database) {
     ON library_media_files (track_id, album_id, source, available);
   CREATE INDEX IF NOT EXISTS idx_library_media_files_track_album_source_available_created
     ON library_media_files (track_id, album_id, source, available, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_library_media_files_created_album
+    ON library_media_files (created_at DESC, album_id, source, available);
+  CREATE INDEX IF NOT EXISTS idx_download_jobs_library_name
+    ON download_jobs (lower(trim(coalesce(track_name, ''))))
+    WHERE owner_type = 'library' AND upgrade_for_job_id IS NULL;
+  CREATE INDEX IF NOT EXISTS idx_download_jobs_library_unicode_name
+    ON download_jobs (id)
+    WHERE owner_type = 'library' AND upgrade_for_job_id IS NULL
+      AND (track_name GLOB '*[^ -~]*' OR length(track_name) <> length(CAST(track_name AS BLOB)));
 `);
 
   tryAddColumn("ALTER TABLE download_jobs ADD COLUMN started_by_playlist TEXT");
@@ -902,4 +914,5 @@ export function createAurral3Schema(db: Database.Database) {
 
   migrateStaticPlaylistsToLibrary(db);
   renamePlaylistPermission(db);
+  tryAddColumn("ALTER TABLE plugin_dev_keys ADD COLUMN scope TEXT NOT NULL DEFAULT 'plugins'");
 }

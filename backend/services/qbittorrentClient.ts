@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as v from "valibot";
 import { http, type HttpOptions, type HttpResponse } from "../../lib/http.ts";
 import { db, dbHelpers } from "../config/db-sqlite.ts";
@@ -8,65 +9,12 @@ import { readMany } from "./integrationData.ts";
 import { prowlarrClient } from "./prowlarrClient.ts";
 import { normalizeBaseUrl } from "./usenetClientCommon.ts";
 
-export const qbittorrentSettings = Object.freeze({
-  key: "qbittorrent",
-  label: "qBittorrent",
-  subtitle: "Torrents",
-  enabledDefault: false,
-  testRequiresEnabled: true,
-  fields: Object.freeze([
-    Object.freeze({ key: "enabled", label: "Enable qBittorrent", type: "toggle" }),
-    Object.freeze({
-      key: "url",
-      label: "Server URL",
-      type: "url",
-      required: true,
-      section: "Connection",
-      placeholder: "http://localhost:8080",
-    }),
-    Object.freeze({ key: "username", label: "Username", type: "text", section: "Connection" }),
-    Object.freeze({
-      key: "password",
-      label: "Password",
-      type: "password",
-      secret: true,
-      section: "Connection",
-    }),
-    Object.freeze({ key: "category", label: "Category", type: "text", section: "Downloads" }),
-    Object.freeze({
-      key: "priority",
-      label: "Track priority",
-      type: "number",
-      min: 1,
-      max: 1000,
-      advanced: true,
-    }),
-    Object.freeze({
-      key: "albumPriority",
-      label: "Album priority",
-      type: "number",
-      min: 1,
-      max: 1000,
-      advanced: true,
-      hint: "Empty uses track priority.",
-    }),
-  ]),
-  defaults: Object.freeze({
-    enabled: false,
-    url: "",
-    username: "",
-    password: "",
-    category: "aurral",
-    priority: 30,
-  }),
-  validation: Object.freeze({ required: ["url"], url: ["url"] }),
-  testConnection: true,
-});
+export const IMPORTED_TAG = "aurral-imported";
 
 type QbittorrentConfig = Record<string, unknown> | null;
 
 function getSettings(config: QbittorrentConfig) {
-  const qbittorrent = config || dbOps.getSettings()?.integrations?.qbittorrent || {};
+  const qbittorrent = config || dbOps.getSettings().integrations.qbittorrent || {};
   return {
     enabled: qbittorrent.enabled === true,
     url: normalizeBaseUrl(qbittorrent.url),
@@ -83,8 +31,13 @@ const torrentSchema = v.looseObject({
   name: v.optional(v.string(), ""),
   state: v.optional(v.string(), ""),
   progress: v.optional(v.number(), 0),
+  downloaded: v.optional(v.number(), 0),
   tags: v.optional(v.string(), ""),
   save_path: v.optional(v.string(), ""),
+  time_active: v.optional(v.number(), 0),
+  last_activity: v.optional(v.number(), 0),
+  // qBittorrent 4.6 and older don't report this.
+  private: v.nullish(v.boolean()),
 });
 
 const fileSchema = v.looseObject({
@@ -104,6 +57,99 @@ const readSessionStmt = db.prepare<[string], Pick<SettingsRow, "value">>(
 const saveSessionStmt = db.prepare<[string, string]>(
   "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
 );
+
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function decodeBase32(input: string): Buffer | null {
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const char of input.toUpperCase()) {
+    const index = BASE32_ALPHABET.indexOf(char);
+    if (index === -1) return null;
+    value = (value << 5) | index;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((value >>> bits) & 0xff);
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+function magnetInfoHash(magnet: string): string | null {
+  let xts: string[];
+  try {
+    xts = new URL(magnet).searchParams.getAll("xt");
+  } catch {
+    return null;
+  }
+  for (const xt of xts) {
+    const match = /^urn:btih:([0-9a-z]+)$/iu.exec(xt.trim());
+    const raw = match?.[1];
+    if (!raw) continue;
+    if (/^[0-9a-f]{40}$/iu.test(raw)) return raw.toLowerCase();
+    if (raw.length === 32) {
+      const decoded = decodeBase32(raw);
+      if (decoded?.length === 20) return decoded.toString("hex");
+    }
+  }
+  return null;
+}
+
+function skipBencodeString(buf: Buffer, start: number): number | null {
+  const colon = buf.indexOf(0x3a, start);
+  if (colon === -1) return null;
+  const lenText = buf.subarray(start, colon).toString("ascii");
+  if (!/^\d+$/u.test(lenText)) return null;
+  const end = colon + 1 + Number(lenText);
+  return end <= buf.length ? end : null;
+}
+
+function skipBencodeValue(buf: Buffer, start: number): number | null {
+  const token = buf[start];
+  if (token === undefined) return null;
+  if (token === 0x69) {
+    const end = buf.indexOf(0x65, start + 1);
+    return end === -1 ? null : end + 1;
+  }
+  if (token === 0x6c || token === 0x64) {
+    let cursor = start + 1;
+    while (cursor < buf.length && buf[cursor] !== 0x65) {
+      const next = skipBencodeValue(buf, cursor);
+      if (next === null) return null;
+      cursor = next;
+    }
+    return buf[cursor] === 0x65 ? cursor + 1 : null;
+  }
+  return skipBencodeString(buf, start);
+}
+
+function bencodeInfoHash(file: Buffer): string | null {
+  if (file[0] !== 0x64) return null;
+  let cursor = 1;
+  while (cursor < file.length && file[cursor] !== 0x65) {
+    const colon = file.indexOf(0x3a, cursor);
+    if (colon === -1) return null;
+    const keyLenText = file.subarray(cursor, colon).toString("ascii");
+    if (!/^\d+$/u.test(keyLenText)) return null;
+    const keyStart = colon + 1;
+    const keyEnd = keyStart + Number(keyLenText);
+    if (keyEnd > file.length) return null;
+    const key = file.subarray(keyStart, keyEnd).toString("utf8");
+    const valueEnd = skipBencodeValue(file, keyEnd);
+    if (valueEnd === null) return null;
+    if (key === "info") {
+      return createHash("sha1").update(file.subarray(keyEnd, valueEnd)).digest("hex");
+    }
+    cursor = valueEnd;
+  }
+  return null;
+}
+
+function torrentInfoHash(torrent: { magnet: string } | { file: Buffer }): string | null {
+  return "magnet" in torrent ? magnetInfoHash(torrent.magnet) : bencodeInfoHash(torrent.file);
+}
 
 const account = (settings: Settings) => `${settings.url}\0${settings.username}`;
 
@@ -154,6 +200,11 @@ export class QbittorrentClient {
     return { enabled, configured: this.isConfigured() };
   }
 
+  async _sessionCookie(settings: ReturnType<QbittorrentClient["_getSettings"]>, retry: boolean) {
+    if (!settings.username) return null;
+    return (!retry && savedCookie(settings)) || (await login(settings));
+  }
+
   // qBittorrent ends a session after an hour idle, so a refused request signs
   // in again once. Without a username, qBittorrent trusts Aurral's address.
   async _request(
@@ -163,9 +214,7 @@ export class QbittorrentClient {
     accepted: number[] = [],
   ): Promise<HttpResponse> {
     const settings = this._getSettings();
-    const cookie = settings.username
-      ? (!retry && savedCookie(settings)) || (await login(settings))
-      : null;
+    const cookie = await this._sessionCookie(settings, retry);
     const response = await http.request(`${settings.url}${path}`, {
       timeoutMs: 30000,
       ...options,
@@ -228,7 +277,23 @@ export class QbittorrentClient {
       false,
       [409],
     );
-    return response.status !== 409 && !/fails/iu.test(String(response.data ?? ""));
+    if (response.status !== 409 && !/fails/iu.test(String(response.data ?? ""))) {
+      return true;
+    }
+    const hash = torrentInfoHash(torrent);
+    if (!hash) return false;
+    const existing = (await this.torrentsTagged(IMPORTED_TAG)).find(
+      (entry) => entry.progress >= 1 && entry.hash.toLowerCase() === hash,
+    );
+    if (!existing) return false;
+    await this.addTag(existing.hash, tag);
+    return true;
+  }
+
+  async torrents() {
+    const endpoint = "/api/v2/torrents/info";
+    const response = await this._request(endpoint);
+    return readMany(torrentSchema, response.data, { service: "qBittorrent", endpoint });
   }
 
   // Older qBittorrent ignores the tag filter, so the tags are checked here too.
@@ -242,6 +307,12 @@ export class QbittorrentClient {
           .map((entry) => entry.trim())
           .includes(tag),
     );
+  }
+
+  async tags() {
+    const endpoint = "/api/v2/torrents/tags";
+    const response = await this._request(endpoint);
+    return readMany(v.string(), response.data, { service: "qBittorrent", endpoint });
   }
 
   // Older qBittorrent leaves out the index, which is the file's position.
@@ -278,6 +349,14 @@ export class QbittorrentClient {
     await this._request("/api/v2/torrents/addTags", {
       method: "POST",
       body: new URLSearchParams({ hashes: hash, tags: tag }),
+    });
+  }
+
+  async deleteTags(tags: string[]) {
+    if (tags.length === 0) return;
+    await this._request("/api/v2/torrents/deleteTags", {
+      method: "POST",
+      body: new URLSearchParams({ tags: tags.join(",") }),
     });
   }
 

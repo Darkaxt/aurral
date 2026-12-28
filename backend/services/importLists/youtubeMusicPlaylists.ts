@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { asAppError } from "../../../lib/errors.ts";
 import type { Innertube, Types, YTNodes } from "youtubei.js";
-import createRateLimiter from "../apiClients/rateLimiter.ts";
+import createRateLimiter from "../apiClients/localRateLimiter.ts";
 import { buildPlaylistTrackIdentity, dedupePlaylistTracks } from "../playlists/playlistTracks.ts";
 import { unknownList } from "../../../lib/unknownList.ts";
 
@@ -21,7 +21,7 @@ const NON_MUSIC_ITEM_TYPES: (string | undefined)[] = [
   "non_music_track",
 ];
 
-type CodedError = Error & { code?: string; statusCode?: number };
+type CodedError = Error & { code?: string; statusCode?: number; retryUntil?: number };
 
 interface YoutubeNamedValue {
   name?: unknown;
@@ -33,11 +33,12 @@ type YoutubePlaylistContent = YTNodes.ContinuationItem | YTNodes.MusicResponsive
 
 const providerError = (
   message: string,
-  { code, statusCode }: { code: string; statusCode: number },
+  { code, statusCode, retryUntil }: { code: string; statusCode: number; retryUntil?: number },
 ) => {
   const error: CodedError = new Error(message);
   error.code = code;
   error.statusCode = statusCode;
+  if (retryUntil !== undefined) error.retryUntil = retryUntil;
   return error;
 };
 
@@ -47,10 +48,11 @@ const invalidReference = () =>
     statusCode: 400,
   });
 
-const rateLimited = () =>
+const rateLimited = (retryUntil?: number) =>
   providerError("YouTube Music is rate limiting playlist requests; try again later", {
     code: "YOUTUBE_PLAYLIST_RATE_LIMITED",
     statusCode: 429,
+    retryUntil,
   });
 
 const getRateLimitDelayMs = (value: string | null | undefined, now = Date.now()) => {
@@ -89,19 +91,19 @@ export function extractYoutubePlaylistId(value: unknown) {
 const getText = (value: unknown): string => {
   if (typeof value === "string") return value.trim();
   if (value == null) return "";
-  const rendered = value?.toString?.();
+  const rendered = value.toString();
   return typeof rendered === "string" && rendered !== "[object Object]" ? rendered.trim() : "";
 };
 
 const getNamedValue = (value: YoutubeNamedValue | null | undefined) =>
   getText(value?.name ?? value?.title ?? value);
 
-const readField = (source: unknown, key: string): unknown =>
-  (typeof source === "object" && source !== null) || typeof source === "function"
-    ? key in source
-      ? Reflect.get(source, key)
-      : undefined
-    : undefined;
+const readField = (source: unknown, key: string): unknown => {
+  if (!((typeof source === "object" && source !== null) || typeof source === "function")) {
+    return undefined;
+  }
+  return key in source ? Reflect.get(source, key) : undefined;
+};
 
 const getPlaylistArtworkUrl = (playlist: YoutubeMusicPlaylist) => {
   const header = playlist.header;
@@ -139,12 +141,15 @@ const getPlaylistName = (playlist: YoutubeMusicPlaylist | undefined) => {
   return "";
 };
 
-const isContinuation = (entry: YoutubePlaylistContent): entry is YTNodes.ContinuationItem =>
-  entry?.type === "ContinuationItem" ||
-  readField(entry?.constructor, "type") === "ContinuationItem";
+const isContinuation = (
+  entry: YoutubePlaylistContent | null | undefined,
+): entry is YTNodes.ContinuationItem =>
+  entry != null &&
+  (entry.type === "ContinuationItem" ||
+    readField(entry.constructor, "type") === "ContinuationItem");
 
 const getContinuationKey = (entry: YTNodes.ContinuationItem) => {
-  const payload: unknown = entry?.endpoint?.payload;
+  const payload = readField(readField(entry, "endpoint"), "payload");
   const key =
     readField(payload, "continuation") ??
     readField(readField(payload, "continuationCommand"), "token") ??
@@ -164,7 +169,70 @@ const normalizeDuration = (duration: { seconds?: number } | undefined) => {
   return Number.isFinite(seconds) && seconds >= 0 ? Math.round(seconds * 1000) : null;
 };
 
-const normalizeRows = (rows: YTNodes.MusicResponsiveListItem[]) => {
+type ExcludedYoutubeRow = {
+  position: number;
+  reason: string;
+  artistName?: string;
+  trackName?: string | null;
+};
+
+type ParsedYoutubeTrack = {
+  artistName: string;
+  trackName: string;
+  albumName: string | null;
+  durationMs: number | null;
+};
+
+const excludedYoutubeRow = (
+  position: number,
+  stat: "unavailable" | "podcast" | "incomplete",
+  trackName?: string | null,
+) => ({
+  kind: "excluded" as const,
+  stat,
+  entry:
+    trackName !== undefined
+      ? { position, reason: stat, trackName: trackName || null }
+      : { position, reason: stat },
+});
+
+const youtubeRowMetadata = (row: YTNodes.MusicResponsiveListItem) => {
+  const isSong = row.item_type === "song";
+  return {
+    artistName: getNamedValue(isSong ? row.artists?.[0] : row.authors?.[0]),
+    albumName: isSong ? getNamedValue(row.album) || null : null,
+  };
+};
+
+const parseYoutubeRow = (
+  row: YTNodes.MusicResponsiveListItem | null | undefined,
+  position: number,
+):
+  | { kind: "track"; track: ParsedYoutubeTrack }
+  | {
+      kind: "excluded";
+      stat: "unavailable" | "podcast" | "incomplete";
+      entry: ExcludedYoutubeRow;
+    } => {
+  if (!row) return excludedYoutubeRow(position, "unavailable");
+  if (NON_MUSIC_ITEM_TYPES.includes(row.item_type)) {
+    return excludedYoutubeRow(position, "podcast", getText(row.title));
+  }
+  if (!row.id || (row.item_type !== "song" && row.item_type !== "video")) {
+    return excludedYoutubeRow(position, "unavailable");
+  }
+  const trackName = getText(row.title);
+  const { artistName, albumName } = youtubeRowMetadata(row);
+  if (!trackName || !artistName) {
+    return excludedYoutubeRow(position, "incomplete", trackName);
+  }
+  return {
+    kind: "track",
+    track: { artistName, trackName, albumName, durationMs: normalizeDuration(row.duration) },
+  };
+};
+
+const normalizeRows = (rows: (YTNodes.MusicResponsiveListItem | null | undefined)[]) => {
   const stats = {
     sourceItems: rows.length,
     unavailable: 0,
@@ -172,46 +240,18 @@ const normalizeRows = (rows: YTNodes.MusicResponsiveListItem[]) => {
     incomplete: 0,
     duplicate: 0,
   };
-  const raw = [];
-  const positions = [];
-  const excluded = [];
+  const raw: ParsedYoutubeTrack[] = [];
+  const positions: number[] = [];
+  const excluded: ExcludedYoutubeRow[] = [];
   for (const [index, row] of rows.entries()) {
     const position = index + 1;
-    if (!row) {
-      stats.unavailable += 1;
-      excluded.push({ position, reason: "unavailable" });
+    const parsed = parseYoutubeRow(row, position);
+    if (parsed.kind === "excluded") {
+      stats[parsed.stat] += 1;
+      excluded.push(parsed.entry);
       continue;
     }
-    if (NON_MUSIC_ITEM_TYPES.includes(row.item_type)) {
-      stats.podcast += 1;
-      excluded.push({ position, reason: "podcast", trackName: getText(row.title) || null });
-      continue;
-    }
-    if (!row.id) {
-      stats.unavailable += 1;
-      excluded.push({ position, reason: "unavailable" });
-      continue;
-    }
-    if (row.item_type !== "song" && row.item_type !== "video") {
-      stats.unavailable += 1;
-      excluded.push({ position, reason: "unavailable" });
-      continue;
-    }
-    const trackName = getText(row.title);
-    const artistName = getNamedValue(
-      row.item_type === "song" ? row.artists?.[0] : row.authors?.[0],
-    );
-    if (!trackName || !artistName) {
-      stats.incomplete += 1;
-      excluded.push({ position, reason: "incomplete", trackName: trackName || null });
-      continue;
-    }
-    raw.push({
-      artistName,
-      trackName,
-      albumName: row.item_type === "song" ? getNamedValue(row.album) || null : null,
-      durationMs: normalizeDuration(row.duration),
-    });
+    raw.push(parsed.track);
     positions.push(position);
   }
   const tracks = dedupePlaylistTracks(raw);
@@ -283,18 +323,18 @@ export class YoutubeMusicPlaylistClient {
   }
 
   async fetch(input: RequestInfo | URL, init: RequestInit = {}) {
-    if (Date.now() < this.rateLimitedUntil) throw rateLimited();
+    if (Date.now() < this.rateLimitedUntil) throw rateLimited(this.rateLimitedUntil);
     const signals = [init.signal, this.operationContext.getStore()?.signal].filter(
       (signal) => signal != null,
     );
     signals.push(AbortSignal.timeout(this.requestTimeoutMs));
     const response = await this.fetchImpl(input, { ...init, signal: AbortSignal.any(signals) });
-    if (response?.status === 429) {
+    if (response.status === 429) {
       this.rateLimitedUntil = Math.max(
         this.rateLimitedUntil,
-        Date.now() + getRateLimitDelayMs(response.headers?.get("retry-after")),
+        Date.now() + getRateLimitDelayMs(response.headers.get("retry-after")),
       );
-      throw rateLimited();
+      throw rateLimited(this.rateLimitedUntil);
     }
     return response;
   }
@@ -365,7 +405,7 @@ export class YoutubeMusicPlaylistClient {
   async loadPlaylist(id: string) {
     const operationController = new AbortController();
     const timeout = setTimeout(() => operationController.abort(), this.operationTimeoutMs);
-    timeout.unref?.();
+    timeout.unref();
     try {
       return await this.operationContext.run({ signal: operationController.signal }, async () =>
         this.getCompletePlaylist(id),
@@ -378,7 +418,7 @@ export class YoutubeMusicPlaylistClient {
           statusCode: 504,
         });
       }
-      if (failure?.statusCode && failure?.code) throw error;
+      if (failure?.statusCode && failure.code) throw error;
       throw providerError("The YouTube Music playlist could not be loaded", {
         code: "YOUTUBE_PLAYLIST_UNAVAILABLE",
         statusCode: 502,
@@ -386,6 +426,29 @@ export class YoutubeMusicPlaylistClient {
     } finally {
       clearTimeout(timeout);
     }
+  }
+
+  collectPageRows(
+    page: Awaited<ReturnType<Innertube["music"]["getPlaylist"]>>,
+    rows: (YTNodes.MusicResponsiveListItem | null | undefined)[],
+  ) {
+    if (!Array.isArray(page.contents)) {
+      throw providerError("YouTube Music returned an incomplete playlist", {
+        code: "YOUTUBE_PLAYLIST_INCOMPLETE",
+        statusCode: 502,
+      });
+    }
+    const continuation = page.contents.find(isContinuation);
+    for (const entry of page.contents) {
+      if (!isContinuation(entry)) rows.push(entry);
+    }
+    if (rows.length > this.maxItems) {
+      throw providerError("The YouTube Music playlist is too large to import", {
+        code: "YOUTUBE_PLAYLIST_LIMIT",
+        statusCode: 502,
+      });
+    }
+    return continuation;
   }
 
   async getCompletePlaylist(id: string) {
@@ -397,17 +460,17 @@ export class YoutubeMusicPlaylistClient {
     );
     const name = getPlaylistName(page);
     const artworkUrl = getPlaylistArtworkUrl(page);
-    if (!name || !Array.isArray(page?.contents)) {
+    if (!name || !Array.isArray(page.contents)) {
       throw providerError("The YouTube Music playlist is unavailable", {
         code: "YOUTUBE_PLAYLIST_UNAVAILABLE",
         statusCode: 404,
       });
     }
 
-    const rows: YTNodes.MusicResponsiveListItem[] = [];
+    const rows: (YTNodes.MusicResponsiveListItem | null | undefined)[] = [];
     const continuations = new Set<string>();
     let pageCount = 0;
-    while (page) {
+    for (;;) {
       pageCount += 1;
       if (pageCount > this.maxPages) {
         throw providerError("The YouTube Music playlist is too large to import", {
@@ -415,24 +478,7 @@ export class YoutubeMusicPlaylistClient {
           statusCode: 502,
         });
       }
-      if (!Array.isArray(page.contents)) {
-        throw providerError("YouTube Music returned an incomplete playlist", {
-          code: "YOUTUBE_PLAYLIST_INCOMPLETE",
-          statusCode: 502,
-        });
-      }
-      const continuation = page.contents.find(isContinuation);
-      rows.push(
-        ...page.contents.filter(
-          (entry): entry is YTNodes.MusicResponsiveListItem => !isContinuation(entry),
-        ),
-      );
-      if (rows.length > this.maxItems) {
-        throw providerError("The YouTube Music playlist is too large to import", {
-          code: "YOUTUBE_PLAYLIST_LIMIT",
-          statusCode: 502,
-        });
-      }
+      const continuation = this.collectPageRows(page, rows);
       if (!continuation) break;
       const key = getContinuationKey(continuation);
       if (!key || continuations.has(key) || typeof page.getContinuation !== "function") {

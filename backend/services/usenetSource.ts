@@ -159,12 +159,13 @@ function nzbSource(id: NzbSourceId) {
       : (await prowlarrClient.getEnabledUsenetIndexers().catch(() => [])).filter(
           (indexer) => indexer.musicSearch,
         );
-    const run = (query: string) =>
-      tidarr
-        ? getDownloadClient("tidarr").search(query)
-        : isProwlarrMusicQuery(query)
-          ? prowlarrClient.search(query, { type: "music", indexers })
-          : prowlarrClient.search(query);
+    const run = (query: string) => {
+      if (tidarr) return getDownloadClient("tidarr").search(query);
+      if (isProwlarrMusicQuery(query)) {
+        return prowlarrClient.search(query, { type: "music", indexers });
+      }
+      return prowlarrClient.search(query);
+    };
     const quality = {
       profile: getQualityProfile(),
       currentTier: upgrade?.currentTier ?? null,
@@ -194,25 +195,26 @@ function nzbSource(id: NzbSourceId) {
         return true;
       });
     };
+    const fetchQueryReleases = async (query: string) => {
+      const key = `${id}\0${query}`;
+      const cached = searchResults.get(key);
+      if (cached) return cached;
+      try {
+        const fetched = await run(query);
+        searchResults.set(key, fetched);
+        return fetched;
+      } catch (error) {
+        lastError = failure(error);
+        logger.warn("usenet", `${searchLabel} search failed`, { query, error: lastError });
+        return [];
+      }
+    };
     for (const query of buildUsenetSearchQueries(context, {
       musicSearch: indexers.length > 0,
       albumGrab,
     })) {
       if (ordered().length >= MIN_CANDIDATES) break;
-      const key = `${id}\0${query}`;
-      const releases =
-        searchResults.get(key) ??
-        (await run(query).then(
-          (fetched) => {
-            searchResults.set(key, fetched);
-            return fetched;
-          },
-          (error: unknown) => {
-            lastError = failure(error);
-            logger.warn("usenet", `${searchLabel} search failed`, { query, error: lastError });
-            return [];
-          },
-        ));
+      const releases = await fetchQueryReleases(query);
       mergeSearchResults(found, seen, releases.filter(allowed), releaseKey);
     }
     const candidates = selectRankedUsenetCandidates(ordered(), MAX_CANDIDATES);
@@ -226,12 +228,12 @@ function nzbSource(id: NzbSourceId) {
   return {
     id,
     staging: id,
+    manualInput: { label: "Search text", placeholder: "Artist and album" },
     albums: {
       search,
-      async manualSearch(album, track) {
-        const query = [track.artistName, track.trackName, track.albumName]
-          .filter(Boolean)
-          .join(" ");
+      async manualSearch(album, track, input?: string) {
+        const query = input || buildUsenetSearchQueries(track)[0];
+        if (!query) throw new DownloadSourceError("Type a search text for this track");
         const releases = tidarr
           ? await getDownloadClient("tidarr").search(query)
           : await prowlarrClient.search(query, { limit: MANUAL_RESULTS });
@@ -297,6 +299,28 @@ function nzbSource(id: NzbSourceId) {
       if (files === 0)
         throw new DownloadSourceError(`${label} download completed without audio files`);
       return { done: true };
+    },
+    // A download is in flight while its client's queue lists it. One that
+    // left the queue finished, failed or is post-processing, and `status`
+    // tells which. A client that can't be listed names none of its downloads.
+    async inFlight(ids) {
+      const clientKey = (id: string) => id.slice(0, Math.max(0, id.indexOf(":")));
+      const byClient = Map.groupBy(
+        ids.filter((id) => clientKey(id) === "tidarr" || isUsenetClientKey(clientKey(id))),
+        clientKey,
+      );
+      const named = await Promise.all(
+        [...byClient].map(async ([key, group]) => {
+          const queued = await getUsenetClient(key)
+            .queued()
+            .catch(() => new Map<string, number | null>());
+          return group.flatMap((id) => {
+            const nzbId = id.slice(key.length + 1);
+            return queued.has(nzbId) ? [[id, queued.get(nzbId) ?? null] as const] : [];
+          });
+        }),
+      );
+      return new Map(named.flat());
     },
     // A download Aurral no longer wants leaves the client with its files.
     // Removal counts only once the client confirms it or no longer lists it.

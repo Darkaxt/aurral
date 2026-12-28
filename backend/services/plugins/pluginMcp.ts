@@ -8,7 +8,13 @@ import { getLibraryTrackSample } from "../libraryQueryService.ts";
 import { logger } from "../logger.ts";
 import { queryLogs } from "../logs.ts";
 import { flowPlaylistConfig } from "../playlists/flowPlaylistConfig.ts";
+import { albumGroupsResult } from "./pluginAlbumGroups.ts";
 import { albumTarget, artistTarget, playlistSnapshot, tracksTarget } from "./pluginContext.ts";
+import {
+  pluginPageResultSchema,
+  pluginSearchResultSchema,
+  pluginSectionsResultSchema,
+} from "./pluginContract.ts";
 import {
   albumDownloadResult,
   albumResults,
@@ -19,13 +25,20 @@ import {
 } from "../download/downloadSource.ts";
 import { callPlugin, PluginError, stopPlugin, watchPluginLogs } from "./pluginHost.ts";
 import { playlistResult } from "./pluginImportList.ts";
+import { radioResult } from "./pluginRadio.ts";
 import {
   PLUGIN_API_VERSION,
   PLUGIN_MAIN,
   pluginFolder,
   pluginManifestSchema,
 } from "./pluginManifest.ts";
-import { listPlugins, messageResult, refreshInstalledPlugins } from "./pluginService.ts";
+import {
+  actionResult,
+  listPlugins,
+  messageResult,
+  refreshInstalledPlugins,
+  suggestionsResult,
+} from "./pluginService.ts";
 import { isSafeMode, pluginInput, readPlugin, whilePluginTests } from "./pluginStore.ts";
 
 const GUIDE_FILE = fileURLToPath(new URL("./plugin-api.md", import.meta.url));
@@ -114,7 +127,7 @@ export const PLUGIN_MCP_TOOLS: { name: ToolName; description: string; inputSchem
   {
     name: "test_plugin",
     description:
-      "Calls one exported function, such as actions.send, events.track.played, downloadSource.search, importList.fetch, scheduled, or test. Aurral adds settings, libraryFolder, dataFolder, api when the manifest asks for it, and a directory for downloads. Works while the plugin is off. Returns the answer, or the error Aurral would show, plus the plugin's log lines.",
+      "Calls one exported function, such as actions.send, events.track.played, downloadSource.search, importList.fetch, radio, albumGroups, page, sections.artist, sections.album, sections.playlist, sections.discover, search, scheduled, or test. Aurral adds settings, libraryFolder, dataFolder, hostFeatures, api when apiAccess is declared, and a directory for downloads (never a live userApi credential). Works while the plugin is off. Returns the answer, or the error Aurral would show, plus the plugin's log lines.",
     inputSchema: objectSchema(
       {
         id: { type: "string" },
@@ -144,16 +157,29 @@ export class PluginToolError extends Error {}
 const pluginReference = (guide: string, types: string) =>
   `# Aurral plugin API ${PLUGIN_API_VERSION}\n\n${guide}\n## Types\n\n\`\`\`ts\n${types}\`\`\`\n`;
 
+const EXACT_ANSWER_SCHEMAS = new Map<string, v.GenericSchema>([
+  ["test", messageResult],
+  ["downloadSource.search", searchResults],
+  ["downloadSource.searchAlbum", albumResults],
+  ["downloadSource.download", trackDownloadResult],
+  ["downloadSource.downloadAlbum", albumDownloadResult],
+  ["downloadSource.status", statusResult],
+  ["downloadSource.listFiles", fileResults],
+  ["importList.fetch", playlistResult],
+  ["radio", radioResult],
+  ["albumGroups", albumGroupsResult],
+  ["page", pluginPageResultSchema],
+  ["sections.artist", pluginSectionsResultSchema],
+  ["sections.album", pluginSectionsResultSchema],
+  ["sections.playlist", pluginSectionsResultSchema],
+  ["sections.discover", pluginSectionsResultSchema],
+  ["search", pluginSearchResultSchema],
+]);
+
 const answerSchema = (call: string) => {
-  if (call.startsWith("actions.") || call === "test") return messageResult;
-  if (call === "downloadSource.search") return searchResults;
-  if (call === "downloadSource.searchAlbum") return albumResults;
-  if (call === "downloadSource.download") return trackDownloadResult;
-  if (call === "downloadSource.downloadAlbum") return albumDownloadResult;
-  if (call === "downloadSource.status") return statusResult;
-  if (call === "downloadSource.listFiles") return fileResults;
-  if (call === "importList.fetch") return playlistResult;
-  return v.unknown();
+  if (call.startsWith("actions.")) return actionResult;
+  if (call.startsWith("suggest.")) return suggestionsResult;
+  return EXACT_ANSWER_SCHEMAS.get(call) ?? v.unknown();
 };
 
 function safeRelative(file: string) {
@@ -207,22 +233,37 @@ async function pluginLogs(pluginId: string, limit: number) {
   }));
 }
 
+async function preparePluginTestDirectory(pluginId: string, callPath: string) {
+  const downloads = callPath.startsWith("downloadSource.");
+  const directory = path.join(resolveAurralDataDir(), "_staging", "plugins", pluginId, "test");
+  if (callPath === "downloadSource.download" || callPath === "downloadSource.downloadAlbum") {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+  if (downloads) await fs.mkdir(directory, { recursive: true });
+  return { downloads, directory };
+}
+
+const USER_CONTEXT_PATHS = new Set(["page", "search", "albumGroups", "radio"]);
+const pathNeedsUserContext = (callPath: string) =>
+  USER_CONTEXT_PATHS.has(callPath) ||
+  callPath.startsWith("actions.") ||
+  callPath.startsWith("suggest.") ||
+  callPath.startsWith("sections.");
+
 async function testPlugin(input: v.InferOutput<(typeof toolInputs)["test_plugin"]>) {
   const plugin = readPlugin(input.id);
   if (!plugin?.manifest) throw new PluginToolError("Write the plugin with write_plugin first");
-  if (isSafeMode())
+  if (isSafeMode()) {
     throw new PluginToolError("Safe mode is on, so no plugin runs. Ask the admin to turn it off.");
+  }
   const installed = { ...plugin, manifest: plugin.manifest };
-  const downloads = input.path.startsWith("downloadSource.");
-  const directory = path.join(resolveAurralDataDir(), "_staging", "plugins", plugin.id, "test");
-  if (input.path === "downloadSource.download" || input.path === "downloadSource.downloadAlbum")
-    await fs.rm(directory, { recursive: true, force: true });
-  if (downloads) await fs.mkdir(directory, { recursive: true });
+  const { downloads, directory } = await preparePluginTestDirectory(plugin.id, input.path);
+  const { userApi: _ignoredUserApi, ...safeInput } = input.input;
   const call = {
     ...pluginInput(installed),
-    ...(input.path.startsWith("actions.") && { user: SAMPLE_USER }),
+    ...(pathNeedsUserContext(input.path) && { user: SAMPLE_USER, userSettings: {} }),
     ...(downloads && { directory }),
-    ...input.input,
+    ...safeInput,
   };
   let result: { ok: true; answer: unknown } | { ok: false; error: string };
   const logs: { level: string; message: string }[] = [];

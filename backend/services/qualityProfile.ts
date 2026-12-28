@@ -46,18 +46,29 @@ export type QualityProfile = ReturnType<typeof getQualityProfile>;
 
 export function getQualityProfile() {
   const settings = dbOps.getSettings();
-  return normalizeQualityProfile(settings.qualityProfile, settings.integrations?.slskd);
+  return normalizeQualityProfile(settings.qualityProfile, settings.integrations.slskd);
 }
 
 export function isAurralOwnedPath(
   filePath: string | null | undefined,
   readOnlyRoots = readOnlyFolderPaths(),
+  downloadRoot?: string,
 ) {
   if (!filePath) return false;
-  return libraryFolderOwner(filePath, { readOnlyRoots }) === "aurral";
+  return (
+    libraryFolderOwner(filePath, {
+      readOnlyRoots,
+      ...(downloadRoot !== undefined && { downloadRoot }),
+    }) === "aurral"
+  );
 }
 
-function getJobQuality(job: QualityJob, profile: QualityProfile, readOnlyRoots: string[]) {
+export function getJobQuality(
+  job: QualityJob,
+  profile: QualityProfile,
+  readOnlyRoots: string[],
+  downloadRoot?: string,
+) {
   const quality = {
     tier: job.qualityTier || null,
     format: job.qualityFormat || null,
@@ -65,9 +76,11 @@ function getJobQuality(job: QualityJob, profile: QualityProfile, readOnlyRoots: 
     sampleRate: job.qualitySampleRate ?? null,
     bitDepth: job.qualityBitDepth ?? null,
   };
-  const owned = isAurralOwnedPath(job.finalPath, readOnlyRoots);
-  const qualityState: QualityState | null =
-    job.status === "done" ? (owned ? getQualityState(quality, profile) : "external") : null;
+  const owned = isAurralOwnedPath(job.finalPath, readOnlyRoots, downloadRoot);
+  let qualityState: QualityState | null = null;
+  if (job.status === "done") {
+    qualityState = owned ? getQualityState(quality, profile) : "external";
+  }
   return {
     qualityOwned: owned,
     qualityState,
@@ -79,8 +92,12 @@ export function decorateJobQuality<T extends QualityJob>(
   job: T,
   profile = getQualityProfile(),
   readOnlyRoots = readOnlyFolderPaths(),
+  downloadRoot?: string,
 ) {
-  return { ...job, ...(!job.upgradeForJobId && getJobQuality(job, profile, readOnlyRoots)) };
+  return {
+    ...job,
+    ...(!job.upgradeForJobId && getJobQuality(job, profile, readOnlyRoots, downloadRoot)),
+  };
 }
 
 const storedQualitySchema = v.looseObject({
@@ -107,14 +124,22 @@ export function classifyLibraryFileQuality(
   );
 }
 
+function upgradeRejectionReason(
+  upgradeForJobId: string | null | undefined,
+  manualReplacementSearch: boolean,
+  quality: ReturnType<typeof classifyAudioQuality>,
+  profile: QualityProfile,
+) {
+  if (!upgradeForJobId || manualReplacementSearch) return null;
+  const current = downloadTracker.getJob(upgradeForJobId);
+  if (current && isQualityUpgrade(quality, current.qualityTier, profile)) return null;
+  return `quality-not-an-upgrade: current=${current?.qualityTier || "unknown"}, candidate=${quality.tier}`;
+}
+
 export function validateParsedQuality(
   parsed: Parameters<typeof classifyAudioQuality>[0],
   filePath: string,
-  {
-    upgradeForJobId = null,
-    manualReplacementSearch = false,
-    manualSelection = false,
-  }: {
+  options: {
     upgradeForJobId?: string | null;
     manualReplacementSearch?: boolean;
     manualSelection?: boolean;
@@ -123,7 +148,7 @@ export function validateParsedQuality(
   const profile = getQualityProfile();
   const quality = classifyAudioQuality(parsed, filePath);
   const enabled = quality.tier !== null && profile.enabled.includes(quality.tier);
-  if (!quality.tier || (!enabled && !manualSelection)) {
+  if (!quality.tier || (!enabled && !options.manualSelection)) {
     return {
       valid: false,
       quality,
@@ -132,15 +157,12 @@ export function validateParsedQuality(
         : "quality-unknown: could not classify final file",
     };
   }
-  if (upgradeForJobId && !manualReplacementSearch) {
-    const current = downloadTracker.getJob(upgradeForJobId);
-    if (!current || !isQualityUpgrade(quality, current.qualityTier, profile)) {
-      return {
-        valid: false,
-        quality,
-        reason: `quality-not-an-upgrade: current=${current?.qualityTier || "unknown"}, candidate=${quality.tier}`,
-      };
-    }
-  }
+  const upgradeReason = upgradeRejectionReason(
+    options.upgradeForJobId,
+    options.manualReplacementSearch === true || options.manualSelection === true,
+    quality,
+    profile,
+  );
+  if (upgradeReason) return { valid: false, quality, reason: upgradeReason };
   return { valid: true, quality, reason: null };
 }

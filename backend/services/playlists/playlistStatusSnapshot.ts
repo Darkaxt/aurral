@@ -1,6 +1,7 @@
+import { audioAnalysisEnabled } from "../../config/constants.ts";
+import { hasPermission } from "../../../lib/permissions.ts";
 import { getPlaylistArtworkRevisions } from "../playlistArtworkState.ts";
-import { staticPlaylistJobs } from "./playlistJobs.ts";
-import { createHash } from "node:crypto";
+import { staticPlaylistJobs, staticPlaylistStatusCounts } from "./playlistJobs.ts";
 import { downloadTracker } from "../downloadJobs/downloadTracker.ts";
 import type { DownloadJob } from "../downloadJobs/downloadTracker.ts";
 import { downloadWorker } from "../downloadJobs/downloadWorker.ts";
@@ -20,19 +21,16 @@ import { getDownloadClient } from "../download/downloadClientSettings.ts";
 import { userOps } from "../../db/helpers/index.ts";
 import { db, getDatabaseRevision } from "../../config/db-sqlite.ts";
 import type { RequestUser } from "../../middleware/requestUser.ts";
-import type { SettingsRow } from "../../db/rows.ts";
 
-const playlistSettingsStmt = db.prepare<[], Pick<SettingsRow, "value"> & { key: string }>(
-  "SELECT key, value FROM settings WHERE key IN ('flows', 'staticPlaylists') ORDER BY key",
-);
 type MembershipSummary = {
   trackIdentities: Set<string>;
   coreIdentities: Set<string>;
   trackEntries: ReturnType<typeof collectPlaylistTrackEntries>;
 };
 const membershipCache = new Map<string, MembershipSummary>();
+const staticPlaylistStatsCache = new Map<string, ReturnType<typeof aggregateStats>>();
 const MEMBERSHIP_CACHE_LIMIT = 128;
-let cachedSettings: string | null = null;
+let cachedPlaylistRevision: number | null = null;
 let cachedJobRevision: ReturnType<typeof downloadTracker.getRevision> | null = null;
 let cachedDatabaseRevision: string | null = null;
 let cacheCleanupTimer: ReturnType<typeof setTimeout> | null = null;
@@ -41,31 +39,25 @@ export function clearPlaylistStatusCache() {
   if (cacheCleanupTimer) clearTimeout(cacheCleanupTimer);
   cacheCleanupTimer = null;
   membershipCache.clear();
-  cachedSettings = null;
+  staticPlaylistStatsCache.clear();
+  cachedPlaylistRevision = null;
   cachedJobRevision = null;
   cachedDatabaseRevision = null;
-}
-
-function readPlaylistSettingsVersion() {
-  const hash = createHash("sha256");
-  for (const { key, value } of playlistSettingsStmt.all()) {
-    hash.update(`${key.length}:${key}:${value.length}:`).update(value);
-  }
-  return hash.digest("hex");
 }
 
 function refreshMembershipCache() {
   const databaseRevision = getDatabaseRevision();
   if (databaseRevision === cachedDatabaseRevision) return;
-  const settings = readPlaylistSettingsVersion();
+  const playlistRevision = flowPlaylistConfig.getRevision();
   const revision = downloadTracker.getRevision();
-  if (settings !== cachedSettings) {
+  if (playlistRevision !== cachedPlaylistRevision) {
     invalidateFlowPlaylistConfigCache();
   }
-  if (settings !== cachedSettings || revision !== cachedJobRevision) {
+  if (playlistRevision !== cachedPlaylistRevision || revision !== cachedJobRevision) {
     membershipCache.clear();
+    staticPlaylistStatsCache.clear();
   }
-  cachedSettings = settings;
+  cachedPlaylistRevision = playlistRevision;
   cachedJobRevision = revision;
   cachedDatabaseRevision = databaseRevision;
 }
@@ -86,7 +78,8 @@ function getMembershipSummary(playlist: StaticPlaylist) {
   membershipCache.delete(playlist.id);
   membershipCache.set(playlist.id, summary);
   if (membershipCache.size > MEMBERSHIP_CACHE_LIMIT) {
-    membershipCache.delete(membershipCache.keys().next().value!);
+    const oldestKey = membershipCache.keys().next().value;
+    if (oldestKey !== undefined) membershipCache.delete(oldestKey);
   }
   return summary;
 }
@@ -127,8 +120,8 @@ function getCountdown(nextRunAt: unknown): ["soon" | "minute" | "hour" | "day", 
 
 function formatNextRunMessage(flows: FlowConfig[]) {
   const nextRunAt = (Array.isArray(flows) ? flows : [])
-    .filter((flow) => flow?.enabled === true)
-    .map((flow) => Number(flow?.nextRunAt))
+    .filter((flow) => flow.enabled === true)
+    .map((flow) => Number(flow.nextRunAt))
     .filter((value) => Number.isFinite(value) && value > 0)
     .sort((a, b) => a - b)[0];
   const countdown = getCountdown(nextRunAt);
@@ -147,7 +140,7 @@ export function getPlaylistStatusVersion() {
     slskdClient.getStatus(),
     flowPlaylistConfig
       .getFlows()
-      .filter((flow) => flow?.enabled === true)
+      .filter((flow) => flow.enabled === true)
       .map((flow) => getCountdown(flow.nextRunAt)),
   ]);
 }
@@ -165,7 +158,7 @@ function aggregateStats(
     failed: 0,
   };
   for (const id of Array.isArray(ids) ? ids : []) {
-    const stats = statsByType?.[id];
+    const stats = statsByType[id];
     if (!stats) continue;
     base.pending += Number(stats.pending || 0);
     base.downloading += Number(stats.downloading || 0);
@@ -177,15 +170,24 @@ function aggregateStats(
   return base;
 }
 
-function staticPlaylistStats(playlist: StaticPlaylist) {
-  const counts: Record<string, number> = {};
-  for (const job of staticPlaylistJobs(playlist))
-    counts[job.status] = (counts[job.status] ?? 0) + 1;
-  return aggregateStats({ [playlist.id]: counts }, [playlist.id]);
+function staticPlaylistsStatsMap(playlists: readonly StaticPlaylist[]) {
+  const uncached = playlists.filter((playlist) => !staticPlaylistStatsCache.has(playlist.id));
+  const countsById = staticPlaylistStatusCounts(uncached);
+  const result = Object.fromEntries(
+    playlists.map(({ id }) => {
+      const cached = staticPlaylistStatsCache.get(id);
+      if (cached) return [id, cached];
+      const stats = aggregateStats({ [id]: countsById.get(id) }, [id]);
+      staticPlaylistStatsCache.set(id, stats);
+      return [id, stats];
+    }),
+  );
+  if (staticPlaylistStatsCache.size > MEMBERSHIP_CACHE_LIMIT) staticPlaylistStatsCache.clear();
+  return result;
 }
 
 function collectPlaylistTrackIdentities(playlist: StaticPlaylist, jobs: DownloadJob[]) {
-  const playlistId = String(playlist?.id || "");
+  const playlistId = String(playlist.id || "");
   if (!playlistId) return [];
   const seen = new Set<string>();
   const identities: string[] = [];
@@ -198,7 +200,7 @@ function collectPlaylistTrackIdentities(playlist: StaticPlaylist, jobs: Download
   for (const job of jobs) {
     addIdentity(job);
   }
-  for (const track of Array.isArray(playlist?.tracks) ? playlist.tracks : []) {
+  for (const track of Array.isArray(playlist.tracks) ? playlist.tracks : []) {
     addIdentity(track);
   }
   return identities;
@@ -208,13 +210,13 @@ function collectPlaylistTrackEntries(jobs: DownloadJob[]) {
   return jobs
     .filter((job) =>
       [
-        job?.artistName,
-        job?.trackName,
-        job?.albumName,
-        job?.artistMbid,
-        job?.albumMbid,
-        job?.trackMbid,
-        job?.releaseYear,
+        job.artistName,
+        job.trackName,
+        job.albumName,
+        job.artistMbid,
+        job.albumMbid,
+        job.trackMbid,
+        job.releaseYear,
       ].some((value) => String(value ?? "").trim()),
     )
     .map((job) => ({
@@ -232,151 +234,252 @@ function buildOwnerMap(
     ...(Array.isArray(flows) ? flows : []),
     ...(Array.isArray(staticPlaylists) ? staticPlaylists : []),
   ]) {
-    const ownerUserId = Number(item?.ownerUserId);
+    const ownerUserId = Number(item.ownerUserId);
     if (Number.isFinite(ownerUserId)) {
       ownerIds.add(ownerUserId);
     }
   }
-  const ownerMap = new Map<number, string>();
-  for (const ownerUserId of ownerIds) {
-    const owner = userOps.getUserById(ownerUserId);
-    if (owner?.username) {
-      ownerMap.set(ownerUserId, owner.username);
-    }
+  return userOps.getUsernamesByIds([...ownerIds]);
+}
+
+function formatStaticPlaylistImportSource(importSource: StaticPlaylist["importSource"]) {
+  if (!importSource) return null;
+  return {
+    provider: importSource.provider,
+    externalId: importSource.externalId,
+    ...(importSource.artworkUrl && { artworkUrl: importSource.artworkUrl }),
+    syncEnabled: importSource.syncEnabled === true,
+    syncIntervalHours: importSource.syncEnabled ? importSource.syncIntervalHours : 0,
+    keepRemovedTracks: importSource.keepRemovedTracks !== false,
+    ...(!importSource.syncEnabled &&
+      importSource.lastSyncError && { lastSyncError: importSource.lastSyncError }),
+  };
+}
+
+function summarizeStaticPlaylist(
+  playlist: StaticPlaylist,
+  statsById: Record<string, ReturnType<typeof aggregateStats>>,
+) {
+  const jobTotal = statsById[playlist.id]?.total ?? 0;
+  return {
+    id: playlist.id,
+    name: playlist.name,
+    ...(playlist.description && { description: playlist.description }),
+    ownerUserId: playlist.ownerUserId ?? null,
+    ...(playlist.memberUserIds && { members: listPlaylistMembers(playlist) }),
+    sourceName: playlist.sourceName,
+    sourceFlowId: playlist.sourceFlowId,
+    importedAt: playlist.importedAt,
+    createdAt: playlist.createdAt,
+    updatedAt: playlist.updatedAt,
+    trackCount: Math.max(jobTotal, Number(playlist.trackCount || 0)),
+    recordHistory: playlist.recordHistory !== false,
+    showTrackAvailability: playlist.showTrackAvailability === true,
+    ...((audioAnalysisEnabled || playlist.smartOrganize) && {
+      smartOrganize: playlist.smartOrganize,
+    }),
+    importSource: formatStaticPlaylistImportSource(playlist.importSource),
+  };
+}
+
+function resolvePreparingMessage(queueLabel: string) {
+  if (queueLabel.startsWith("disable:") || queueLabel.startsWith("delete:")) {
+    return "Cleaning existing flow files";
   }
-  return ownerMap;
+  if (queueLabel.startsWith("reset:")) return "Resetting flow files";
+  return "Generating playlist";
+}
+
+function hasAccessiblePendingDownloads({
+  stats,
+  staticStats,
+  scopedStats,
+  workerPending,
+  isAdmin,
+  accessibleOwnerIds,
+}: {
+  stats: ReturnType<typeof aggregateStats>;
+  staticStats: ReturnType<typeof aggregateStats>;
+  scopedStats: Partial<Record<string, Partial<Record<string, number>>>>;
+  workerPending: number;
+  isAdmin: boolean;
+  accessibleOwnerIds: Set<string>;
+}) {
+  if (
+    Number(stats.pending || 0) > 0 ||
+    Number(staticStats.pending || 0) > 0 ||
+    Number(scopedStats.library?.pending || 0) > 0
+  ) {
+    return true;
+  }
+  if (workerPending <= 0) return false;
+  if (isAdmin) return true;
+  return downloadTracker
+    .getActiveUpgradeTargets()
+    .some(
+      (target) => target.status === "pending" && accessibleOwnerIds.has(String(target.playlistId)),
+    );
+}
+
+function computeStatusHint({
+  operationProcessing,
+  queueLabel,
+  workerProcessing,
+  hasAccessiblePending,
+  stats,
+  nextRunMessage,
+}: {
+  operationProcessing: boolean;
+  queueLabel: string;
+  workerProcessing: boolean;
+  hasAccessiblePending: boolean;
+  stats: ReturnType<typeof aggregateStats>;
+  nextRunMessage: string | null;
+}) {
+  if (operationProcessing) {
+    return { phase: "preparing", message: resolvePreparingMessage(queueLabel) };
+  }
+  if (workerProcessing) return { phase: "downloading", message: "Downloading track" };
+  if (hasAccessiblePending) return { phase: "queued", message: "Tracks queued and waiting" };
+  if (
+    Number(stats.total || 0) > 0 &&
+    Number(stats.pending || 0) === 0 &&
+    Number(stats.downloading || 0) === 0
+  ) {
+    return { phase: "completed", message: nextRunMessage || "Idle" };
+  }
+  return { phase: "idle", message: "Idle" };
+}
+
+function resolveVisibleCurrentJob(
+  rawCurrentJob: ReturnType<typeof downloadWorker.getStatus>["currentJob"] | null,
+  isAdmin: boolean,
+  accessibleOwnerIds: Set<string>,
+) {
+  if (!rawCurrentJob || isAdmin) return rawCurrentJob;
+  const owner =
+    rawCurrentJob.playlistType === "quality-upgrade"
+      ? rawCurrentJob.playlistId
+      : rawCurrentJob.playlistType;
+  return accessibleOwnerIds.has(String(owner)) ? rawCurrentJob : null;
+}
+
+function buildOperationQueueSummary(
+  operationWorker: NonNullable<DownloadOwnerStatus["operationWorker"]>,
+) {
+  const queueStatus = playlistOperationQueue.getStatus();
+  const queueLabel = String(queueStatus.currentLabel || operationWorker.currentLabel || "");
+  return {
+    queueLabel,
+    operationQueue: {
+      ...queueStatus,
+      processing: queueStatus.processing || queueLabel !== "",
+      currentLabel: queueLabel || null,
+    },
+  };
+}
+
+const libraryReviews = db.prepare<[number], { count: number }>(`
+  SELECT count(*) AS count FROM download_jobs j
+  JOIN aurral_history h ON h.id='aurral-track_download-'||j.id
+  WHERE j.status='blocked' AND j.owner_id='library' AND h.metadata->>'$.userId'=?
+`);
+
+function reviewCounts(user: RequestUser | null, blocked: number, library: number) {
+  const reviewCount = blocked + library;
+  if (user && !hasPermission(user, "addAlbum")) return { reviewCount, reviewableCount: 0 };
+  const reviewableCount =
+    user && user.role !== "admin" && library
+      ? blocked + (libraryReviews.get(user.id)?.count ?? 0)
+      : reviewCount;
+  return { reviewCount, reviewableCount };
 }
 
 export function getPlaylistStatusSnapshot({ user = null }: { user?: RequestUser | null } = {}) {
   refreshMembershipCache();
   if (cacheCleanupTimer) clearTimeout(cacheCleanupTimer);
   cacheCleanupTimer = setTimeout(clearPlaylistStatusCache, 60000);
-  cacheCleanupTimer.unref?.();
+  cacheCleanupTimer.unref();
+  const statsSummary = downloadTracker.getStatsSummary();
   const workerStatus: ReturnType<typeof downloadWorker.getStatus> & {
     operationWorker?: DownloadOwnerStatus["operationWorker"];
-  } = downloadWorker.getStatus();
+  } = downloadWorker.getStatus(statsSummary.totals);
   const flows = user ? flowPlaylistConfig.getFlowsForUser(user) : flowPlaylistConfig.getFlows();
   const rawStaticPlaylists = user
     ? flowPlaylistConfig.getStaticPlaylistsForUser(user)
     : flowPlaylistConfig.getStaticPlaylists();
   const flowIds = flows.map((flow) => flow.id);
   const staticPlaylistIds = rawStaticPlaylists.map((playlist) => playlist.id);
-  const scopedStats = downloadTracker.getStatsByPlaylistType([...flowIds, "library"]);
-  const staticPlaylistStatsById = Object.fromEntries(
-    rawStaticPlaylists.map((playlist) => [playlist.id, staticPlaylistStats(playlist)]),
+  const scopedStats = Object.fromEntries(
+    [...flowIds, "library"].map((playlistType) => [
+      playlistType,
+      statsSummary.byPlaylist[playlistType] || aggregateStats({}, []),
+    ]),
   );
-  const staticPlaylists = rawStaticPlaylists.map((playlist) => {
-    const jobTotal = staticPlaylistStatsById[playlist.id]?.total ?? 0;
-    return {
-      id: playlist.id,
-      name: playlist.name,
-      ownerUserId: playlist.ownerUserId ?? null,
-      ...(playlist.memberUserIds && { members: listPlaylistMembers(playlist) }),
-      sourceName: playlist.sourceName,
-      sourceFlowId: playlist.sourceFlowId,
-      importedAt: playlist.importedAt,
-      createdAt: playlist.createdAt,
-      updatedAt: playlist.updatedAt,
-      trackCount: Math.max(jobTotal, Number(playlist.trackCount || 0)),
-      recordHistory: playlist.recordHistory !== false,
-      showTrackAvailability: playlist.showTrackAvailability === true,
-      importSource: playlist.importSource
-        ? {
-            provider: playlist.importSource.provider,
-            externalId: playlist.importSource.externalId,
-            ...(playlist.importSource.artworkUrl && {
-              artworkUrl: playlist.importSource.artworkUrl,
-            }),
-            syncEnabled: playlist.importSource.syncEnabled === true,
-            syncIntervalHours: playlist.importSource.syncEnabled
-              ? playlist.importSource.syncIntervalHours
-              : 0,
-            keepRemovedTracks: playlist.importSource.keepRemovedTracks !== false,
-            ...(!playlist.importSource.syncEnabled &&
-              playlist.importSource.lastSyncError && {
-                lastSyncError: playlist.importSource.lastSyncError,
-              }),
-          }
-        : null,
-    };
-  });
+  const staticPlaylistStatsById = staticPlaylistsStatsMap(rawStaticPlaylists);
+  const staticPlaylists = rawStaticPlaylists.map((playlist) =>
+    summarizeStaticPlaylist(playlist, staticPlaylistStatsById),
+  );
   const ownerMap = buildOwnerMap(flows, staticPlaylists);
   const artworkRevisions = getPlaylistArtworkRevisions();
   const flowsWithOwners = flows.map((flow) => ({
     ...flow,
     artworkRevision: artworkRevisions.get(flow.id),
-    ownerUsername: ownerMap.get(Number(flow?.ownerUserId)) || null,
+    ownerUsername: ownerMap.get(Number(flow.ownerUserId)) || null,
   }));
   const staticPlaylistsWithOwners = staticPlaylists.map((playlist) => ({
     ...playlist,
     artworkRevision: artworkRevisions.get(playlist.id),
-    ownerUsername: ownerMap.get(Number(playlist?.ownerUserId)) || null,
+    ownerUsername: ownerMap.get(Number(playlist.ownerUserId)) || null,
   }));
   const stats = aggregateStats(scopedStats, flowIds);
   const staticStats = aggregateStats(staticPlaylistStatsById, staticPlaylistIds);
-  const reviewCount = stats.blocked + Number(scopedStats.library?.blocked || 0);
-  const nextRunMessage = formatNextRunMessage(flowsWithOwners);
-  const operationWorker = workerStatus?.operationWorker || getPlaylistOperationWorkerStatus();
-  const queueStatus = playlistOperationQueue.getStatus();
-  const queueLabel = String(queueStatus.currentLabel || operationWorker?.currentLabel || "");
-  const operationQueue = {
-    ...queueStatus,
-    processing: queueStatus.processing || queueLabel !== "",
-    currentLabel: queueLabel || null,
-  };
-  let phase = "idle";
-  let message = "Idle";
-  if (operationQueue.processing) {
-    phase = "preparing";
-    if (queueLabel.startsWith("enable:") || queueLabel.startsWith("scheduled:")) {
-      message = "Generating playlist";
-    } else if (queueLabel.startsWith("disable:") || queueLabel.startsWith("delete:")) {
-      message = "Cleaning existing flow files";
-    } else if (queueLabel.startsWith("reset:")) {
-      message = "Resetting flow files";
-    } else {
-      message = "Generating playlist";
-    }
-  } else if (workerStatus?.processing) {
-    phase = "downloading";
-    message = "Downloading track";
-  } else if (Number(stats?.pending || 0) > 0) {
-    phase = "queued";
-    message = "Tracks queued and waiting";
-  } else if (
-    Number(stats?.total || 0) > 0 &&
-    Number(stats?.pending || 0) === 0 &&
-    Number(stats?.downloading || 0) === 0
-  ) {
-    phase = "completed";
-  }
-  if (phase === "completed" && nextRunMessage) {
-    message = nextRunMessage;
-  }
-  const flowStats: Record<string, ReturnType<typeof aggregateStats>> = {};
-  for (const flowId of flowIds) {
-    flowStats[flowId] = scopedStats[flowId] || aggregateStats({}, []);
-  }
-  const retryCyclePausedByPlaylist = downloadWorker.getRetryCyclePausedMap(flowIds);
+  const reviews = reviewCounts(user, stats.blocked, Number(scopedStats.library?.blocked || 0));
+  const operationWorker = workerStatus.operationWorker || getPlaylistOperationWorkerStatus();
+  const { queueLabel, operationQueue } = buildOperationQueueSummary(operationWorker);
+  const isAdmin = !user || user.role === "admin";
+  const accessibleOwnerIds = new Set([...flowIds, ...staticPlaylistIds, "library"]);
+  const hint = computeStatusHint({
+    operationProcessing: operationQueue.processing,
+    queueLabel,
+    workerProcessing: workerStatus.processing,
+    hasAccessiblePending: hasAccessiblePendingDownloads({
+      stats,
+      staticStats,
+      scopedStats,
+      workerPending: Number(workerStatus.stats.pending || 0),
+      isAdmin,
+      accessibleOwnerIds,
+    }),
+    stats,
+    nextRunMessage: formatNextRunMessage(flowsWithOwners),
+  });
+  const flowStats = Object.fromEntries(
+    flowIds.map((flowId) => [flowId, scopedStats[flowId] || aggregateStats({}, [])]),
+  );
+  const currentJob = resolveVisibleCurrentJob(
+    workerStatus.currentJob ?? null,
+    isAdmin,
+    accessibleOwnerIds,
+  );
+  const { activeJobIds: _activeJobIds, ...publicWorkerStatus } = workerStatus;
   return {
     worker: {
-      ...workerStatus,
+      ...publicWorkerStatus,
+      currentJob,
       stats,
     },
     slskd: getDownloadClient("slskd").getStatus(),
     stats,
-    reviewCount,
+    ...reviews,
     flowStats,
     staticStats,
     staticPlaylistStats: staticPlaylistStatsById,
     flows: flowsWithOwners,
     staticPlaylists: staticPlaylistsWithOwners,
-    retryCyclePausedByPlaylist,
+    retryCyclePausedByPlaylist: downloadWorker.getRetryCyclePausedMap(flowIds),
     operationQueue,
     operationWorker,
-    hint: {
-      phase,
-      message,
-    },
+    hint,
   };
 }

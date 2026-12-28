@@ -1,35 +1,34 @@
 import { useLocation } from "react-router";
 import RouteLink from "./RouteLink";
-import { useState, useEffect, useCallback, useMemo, type SyntheticEvent } from "react";
+import { useCallback, useMemo, type SyntheticEvent } from "react";
 import {
-  Activity,
   AudioWaveform,
+  Heart,
   Library,
   Menu,
+  Puzzle,
   Sparkles,
   Ticket,
   type IconComponent,
 } from "./icons";
 import { useAuth } from "../contexts/AuthContext";
-import { useDownloadWorkerActivity } from "../hooks/useDownloadWorkerActivity";
+import { usePluginPlacements } from "../hooks/usePluginActions.ts";
+import { usePlaylistStatusQuery } from "../hooks/usePlaylistStatusQuery";
 import { DEFAULT_SHOWS_FILTER } from "../navigation/showsNavConfig";
-import { DEFAULT_ACTIVITY_VIEW, buildActivityPath } from "../navigation/activityNavConfig";
-import { useSiteLogo } from "../hooks/useSiteLogo";
+import { useSupporter } from "../hooks/useSupporter";
+import { useThemeDocument } from "../hooks/useThemeDocument";
+import { SidebarLogo } from "./SidebarLogo";
 import TooltipButton from "./TooltipButton";
-import SidebarPlayer from "./SidebarPlayer";
 import SidebarPlaylists from "./SidebarPlaylists";
+import { SupporterPrompt } from "./SidebarSupporter";
+import { useAfterPaint } from "../hooks/useAfterPaint.ts";
+import { useMediaQuery } from "../hooks/useMediaQuery.ts";
 import { useSectionNav } from "../navigation/useSectionNav.ts";
-import SidebarStageBackdrop, {
-  getSidebarStageBackdropEnabled,
-  resolveSidebarStageBackdropVariant,
-  SIDEBAR_STAGE_BACKDROP_EVENT,
-} from "./SidebarStageBackdrop";
 
 type SidebarProps = {
   mode: "hidden" | "icons" | "full";
   width?: number;
   onToggle: () => void;
-  onRestorePlayer: (() => void) | null;
 };
 
 type SidebarNavItem = {
@@ -37,38 +36,143 @@ type SidebarNavItem = {
   label: string;
   icon: IconComponent;
   section?: string;
-  permission?: string;
+  permission?: "accessFlows";
 };
 
-function Sidebar({ mode, width = 208, onToggle, onRestorePlayer }: SidebarProps) {
+function SidebarBrand({
+  isIcons,
+  onToggle,
+  supporter,
+}: {
+  isIcons: boolean;
+  onToggle: () => void;
+  supporter: boolean;
+}) {
+  const { goldRecord } = useThemeDocument();
+  return (
+    <div className="sidebar-brand">
+      <TooltipButton
+        label={isIcons ? "Expand sidebar" : "Collapse to icons"}
+        type="button"
+        onClick={onToggle}
+        className="app-nav-toggle"
+      >
+        <Menu aria-hidden="true" />
+      </TooltipButton>
+      <RouteLink to="/" className="sidebar-logo-link">
+        <SidebarLogo gold={supporter && goldRecord} />
+        <span className="sidebar-title">Aurral</span>
+      </RouteLink>
+    </div>
+  );
+}
+
+function SidebarNavList({
+  navItems,
+  isIcons,
+  isNavItemActive,
+  onPositionTooltip,
+}: {
+  navItems: SidebarNavItem[];
+  isIcons: boolean;
+  isNavItemActive: (item: SidebarNavItem) => boolean;
+  onPositionTooltip: (event: SyntheticEvent<HTMLElement>) => void;
+}) {
+  return (
+    <nav className="sidebar-nav">
+      {navItems.map((item) => {
+        const Icon = item.icon;
+        const active = isNavItemActive(item);
+
+        return (
+          <div key={item.path} className={`sidebar-nav-group${active ? " is-active-row" : ""}`}>
+            <RouteLink
+              to={item.path}
+              onMouseEnter={(event) => {
+                if (isIcons) onPositionTooltip(event);
+              }}
+              onFocus={(event) => {
+                if (isIcons) onPositionTooltip(event);
+              }}
+              className={`sidebar-link ${
+                isIcons ? "sidebar-link--icons" : "sidebar-link--full"
+              }${active ? " is-active" : ""}`}
+              aria-label={isIcons ? item.label : undefined}
+              aria-current={active ? "page" : undefined}
+            >
+              <Icon
+                className="sidebar-link__icon"
+                aria-hidden="true"
+                fill={item.icon === Heart ? "currentColor" : "none"}
+              />
+              {!isIcons && <span className="sidebar-link__label">{item.label}</span>}
+              {isIcons && <span className="sidebar-tooltip">{item.label}</span>}
+            </RouteLink>
+          </div>
+        );
+      })}
+    </nav>
+  );
+}
+
+function buildSidebarNavItems(
+  hasPermission: ReturnType<typeof useAuth>["hasPermission"],
+  pinnedHomes: ReturnType<typeof usePluginPlacements>["homes"],
+) {
+  const items: SidebarNavItem[] = [
+    { path: "/", label: "Discover", icon: Sparkles, section: "discover" },
+    { path: "/favorites", label: "Favorites", icon: Heart, section: "favorites" },
+    { path: "/library", label: "Library", icon: Library, section: "library" },
+    { path: "/flows", label: "Flows", icon: AudioWaveform, permission: "accessFlows" },
+    { path: `/shows/${DEFAULT_SHOWS_FILTER}`, label: "Shows", icon: Ticket, section: "shows" },
+  ];
+  const filtered = items.filter((item) => !item.permission || hasPermission(item.permission));
+  const titleCounts = new Map<string, number>();
+  for (const home of pinnedHomes) {
+    titleCounts.set(home.title, (titleCounts.get(home.title) ?? 0) + 1);
+  }
+  const pluginItems: SidebarNavItem[] = pinnedHomes.map((home) => ({
+    path: `/plugins/${encodeURIComponent(home.pluginId)}/${home.page}`,
+    label:
+      (titleCounts.get(home.title) ?? 0) > 1 ? `${home.title} (${home.pluginName})` : home.title,
+    icon: Puzzle,
+  }));
+  return [...filtered, ...pluginItems];
+}
+
+function isSidebarItemActive(
+  item: SidebarNavItem,
+  sectionId: string | undefined,
+  pathname: string,
+) {
+  if (item.section) return item.section === sectionId;
+  return pathname === item.path || pathname.startsWith(`${item.path}/`);
+}
+
+function useSidebarSupporter(isDesktop: boolean) {
+  const afterPaint = useAfterPaint();
+  const { data } = useSupporter(isDesktop && afterPaint);
+  return { supporter: data?.supporter === true, showPrompt: isDesktop && data?.showPrompt };
+}
+
+function Sidebar({ mode, width = 208, onToggle }: SidebarProps) {
   const location = useLocation();
-  const { user, bootstrap } = useAuth();
-  const logo = useSiteLogo();
-  const [showStageBackdrop, setShowStageBackdrop] = useState(() =>
-    getSidebarStageBackdropEnabled(user?.id),
+  const { hasPermission, hasFeature } = useAuth();
+  const placements = usePluginPlacements();
+  const pinnedHomes = useMemo(
+    () =>
+      hasFeature("pluginSections")
+        ? placements.homes.filter((home) => home.pinned && !home.hidden)
+        : [],
+    [hasFeature, placements.homes],
   );
-  const stageBackdropVariant = showStageBackdrop ? resolveSidebarStageBackdropVariant() : null;
   const sectionId = useSectionNav()?.id;
-  const hasFlowAccess = user?.role === "admin" || !!user?.permissions?.accessPlaylists;
-  const { hasReview: hasReviewAlert, status: playlistStatus } = useDownloadWorkerActivity({
-    enabled: hasFlowAccess,
+  const hasPlaylistAccess = hasPermission("accessPlaylists");
+  const { data: playlistStatus } = usePlaylistStatusQuery({
+    enabled: hasPlaylistAccess,
   });
-  const [isDesktop, setIsDesktop] = useState(() =>
-    typeof window !== "undefined" ? window.matchMedia("(min-width: 768px)").matches : true,
-  );
-  const [ticketmasterConfigured, setTicketmasterConfigured] = useState(true);
-
-  useEffect(() => {
-    setShowStageBackdrop(getSidebarStageBackdropEnabled(user?.id));
-    const onPreferenceChange = (event: Event) => {
-      if ((event as CustomEvent<{ userId?: number | null }>).detail?.userId === user?.id) {
-        setShowStageBackdrop(getSidebarStageBackdropEnabled(user?.id));
-      }
-    };
-    window.addEventListener(SIDEBAR_STAGE_BACKDROP_EVENT, onPreferenceChange);
-    return () => window.removeEventListener(SIDEBAR_STAGE_BACKDROP_EVENT, onPreferenceChange);
-  }, [user?.id]);
-
+  const isDesktop = useMediaQuery("(min-width: 768px)");
+  const { supporter, showPrompt } = useSidebarSupporter(isDesktop);
   const isIcons = mode === "icons" && isDesktop;
   const positionSidebarTooltip = useCallback((event: SyntheticEvent<HTMLElement>) => {
     const link = event.currentTarget;
@@ -77,159 +181,48 @@ function Sidebar({ mode, width = 208, onToggle, onRestorePlayer }: SidebarProps)
     link.style.setProperty("--sidebar-tooltip-left", `${rect.right + 8}px`);
   }, []);
 
-  useEffect(() => {
-    if (typeof window === "undefined") return undefined;
-    const mediaQuery = window.matchMedia("(min-width: 768px)");
-    const onChange = (event: MediaQueryListEvent) => setIsDesktop(event.matches);
-    setIsDesktop(mediaQuery.matches);
-    if (mediaQuery.addEventListener) {
-      mediaQuery.addEventListener("change", onChange);
-      return () => mediaQuery.removeEventListener("change", onChange);
-    }
-    mediaQuery.addListener(onChange);
-    return () => mediaQuery.removeListener(onChange);
-  }, []);
-
-  useEffect(() => {
-    if (bootstrap) {
-      setTicketmasterConfigured(!!bootstrap.ticketmasterConfigured);
-    }
-  }, [bootstrap]);
-
   const isNavItemActive = (item: SidebarNavItem) =>
-    item.section
-      ? item.section === sectionId
-      : location.pathname === item.path || location.pathname.startsWith(`${item.path}/`);
+    isSidebarItemActive(item, sectionId, location.pathname);
 
-  const navItems = useMemo(() => {
-    const items: SidebarNavItem[] = [
-      { path: "/", label: "Discover", icon: Sparkles, section: "discover" },
-      { path: "/library", label: "Library", icon: Library, section: "library" },
-      { path: "/flows", label: "Flows", icon: AudioWaveform, permission: "accessPlaylists" },
-      ...(ticketmasterConfigured
-        ? [
-            {
-              path: `/shows/${DEFAULT_SHOWS_FILTER}`,
-              label: "Shows",
-              icon: Ticket,
-              section: "shows",
-            },
-          ]
-        : []),
-      {
-        path: buildActivityPath(DEFAULT_ACTIVITY_VIEW),
-        label: "Activity",
-        icon: Activity,
-        section: "activity",
-      },
-    ];
-    return items.filter(
-      (item) =>
-        !item.permission || user?.role === "admin" || !!user?.permissions?.[item.permission],
-    );
-  }, [ticketmasterConfigured, user]);
+  const navItems = useMemo(
+    () => buildSidebarNavItems(hasPermission, pinnedHomes),
+    [hasPermission, pinnedHomes],
+  );
 
   const translateClass = mode === "hidden" ? "-translate-x-full" : "translate-x-0";
+  const tooltipHandler = isIcons ? positionSidebarTooltip : undefined;
+  const modeSuffix = isIcons ? "icons" : "full";
+
+  const iconClass = (base: string) => (isIcons ? `${base} ${base}--icons` : base);
 
   return (
     <>
-      <div
-        className={`sidebar-brand${stageBackdropVariant ? ` sidebar-brand--${stageBackdropVariant}` : ""}${isIcons ? " sidebar-brand--icons" : ""}`}
-      >
-        {stageBackdropVariant ? <SidebarStageBackdrop variant={stageBackdropVariant} /> : null}
-        <TooltipButton
-          label={isIcons ? "Expand sidebar" : "Collapse to icons"}
-          type="button"
-          onClick={onToggle}
-          className="app-nav-toggle"
-        >
-          <Menu aria-hidden="true" />
-        </TooltipButton>
-        <RouteLink to="/" className="sidebar-logo-link">
-          <img src={logo.src} alt="Aurral logo" className={`sidebar-logo${logo.className}`} />
-          <span className="sidebar-title">Aurral</span>
-        </RouteLink>
-      </div>
+      <SidebarBrand isIcons={isIcons} onToggle={onToggle} supporter={supporter} />
       <aside
-        className={`sidebar-shell ${isIcons ? "sidebar-shell--icons" : "sidebar-shell--full"} sidebar-shell--new ${translateClass}`}
+        className={`sidebar-shell sidebar-shell--${modeSuffix} sidebar-shell--new ${translateClass}`}
         aria-label="Primary navigation"
         style={{
           width: `${width}px`,
         }}
       >
-        <div className={`sidebar-body${isIcons ? " sidebar-body--icons" : ""}`}>
-          <div className={`sidebar-nav-wrap${isIcons ? " sidebar-nav-wrap--icons" : ""}`}>
-            <nav className="sidebar-nav">
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                const active = isNavItemActive(item);
-                const showActivityDot = item.section === "activity" && hasReviewAlert;
-
-                return (
-                  <div
-                    key={item.path}
-                    className={`sidebar-nav-group${active ? " is-active-row" : ""}`}
-                  >
-                    <RouteLink
-                      to={item.path}
-                      onMouseEnter={(event) => {
-                        if (isIcons) positionSidebarTooltip(event);
-                      }}
-                      onFocus={(event) => {
-                        if (isIcons) positionSidebarTooltip(event);
-                      }}
-                      className={`sidebar-link ${
-                        isIcons ? "sidebar-link--icons" : "sidebar-link--full"
-                      }${active ? " is-active" : ""}`}
-                      aria-label={
-                        isIcons
-                          ? showActivityDot
-                            ? `${item.label} (active)`
-                            : item.label
-                          : undefined
-                      }
-                      aria-current={active ? "page" : undefined}
-                    >
-                      <span className="sidebar-link__icon-wrap">
-                        <Icon className="sidebar-link__icon" aria-hidden="true" />
-                        {showActivityDot ? (
-                          <span
-                            className="sidebar-link__activity sidebar-link__activity--review"
-                            aria-hidden="true"
-                          />
-                        ) : null}
-                      </span>
-                      {!isIcons && (
-                        <span className="sidebar-link__label">
-                          {item.label}
-                          {showActivityDot ? <span className="sr-only"> (active)</span> : null}
-                        </span>
-                      )}
-                      {isIcons && <span className="sidebar-tooltip">{item.label}</span>}
-                    </RouteLink>
-                  </div>
-                );
-              })}
-            </nav>
+        <div className={iconClass("sidebar-body")}>
+          <div className={iconClass("sidebar-nav-wrap")}>
+            <SidebarNavList
+              navItems={navItems}
+              isIcons={isIcons}
+              isNavItemActive={isNavItemActive}
+              onPositionTooltip={positionSidebarTooltip}
+            />
           </div>
 
-          {hasFlowAccess ? (
+          {showPrompt && <SupporterPrompt compact={isIcons || width < 172} />}
+          {hasPlaylistAccess && (
             <SidebarPlaylists
               status={playlistStatus}
               iconsOnly={isIcons}
-              onTooltip={isIcons ? positionSidebarTooltip : undefined}
+              onTooltip={tooltipHandler}
             />
-          ) : null}
-
-          {onRestorePlayer ? (
-            <div className="sidebar-player-group">
-              <SidebarPlayer
-                iconsOnly={isIcons}
-                onRestore={onRestorePlayer}
-                onTooltip={isIcons ? positionSidebarTooltip : undefined}
-              />
-            </div>
-          ) : null}
+          )}
         </div>
       </aside>
     </>

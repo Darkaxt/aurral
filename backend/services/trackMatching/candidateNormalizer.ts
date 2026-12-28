@@ -5,7 +5,7 @@ import { isOwnKey } from "../../../lib/ownKey.ts";
 // keeps only what a source actually provides and
 // never fabricates values.
 
-import { foldDiacritics } from "../providers/metadataRanking.ts";
+import { foldDiacritics, getNormalizedText } from "../providers/metadataRanking.ts";
 import { isSilenceTrack } from "./titleText.ts";
 
 export const SOURCE_CAPABILITIES = {
@@ -117,7 +117,18 @@ export function getPathParts(filePath: unknown) {
 }
 
 export function getFileName(filePath: unknown) {
-  return getPathParts(filePath).at(-1) ?? "";
+  const text = String(filePath || "");
+  let end = text.length;
+  while (end > 0) {
+    while (end > 0 && (text[end - 1] === "/" || text[end - 1] === "\\")) end -= 1;
+    if (end === 0) return "";
+    let start = end;
+    while (start > 0 && text[start - 1] !== "/" && text[start - 1] !== "\\") start -= 1;
+    const segment = text.slice(start, end).trim();
+    if (segment) return segment;
+    end = start;
+  }
+  return "";
 }
 
 export function getFileExtension(filePath: unknown) {
@@ -129,8 +140,8 @@ export function getFileExtension(filePath: unknown) {
 
 export function getFileBaseName(filePath: unknown) {
   const fileName = getFileName(filePath);
-  const ext = getFileExtension(filePath);
-  return ext ? fileName.slice(0, -ext.length) : fileName;
+  const dot = fileName.lastIndexOf(".");
+  return dot > 0 ? fileName.slice(0, dot) : fileName;
 }
 
 export type RawCandidate = {
@@ -193,6 +204,16 @@ const LOSSY_EXTENSIONS = new Set([".mp3", ".aac", ".m4a", ".ogg", ".oga", ".opus
 // silence, truncated shares, and game stems sit below these floors.
 const MIN_KBPS = { lossless: 48, lossy: 12 };
 
+function resolveAudioCompressionKind(lossless: boolean | null, extension: string) {
+  if (lossless === true || (lossless == null && LOSSLESS_EXTENSIONS.has(extension))) {
+    return "lossless" as const;
+  }
+  if (lossless === false || LOSSY_EXTENSIONS.has(extension)) {
+    return "lossy" as const;
+  }
+  return null;
+}
+
 // The encoded bitrate of a file whose size cannot hold music of its length,
 // or null. A ".m4a" may hold ALAC, so it gets the lossy floor unless
 // `lossless` says what the file holds. A track MusicBrainz titles
@@ -211,18 +232,34 @@ export function implausibleBitrateKbps({
   trackTitle?: unknown;
 }) {
   if (isSilenceTrack(trackTitle)) return null;
-  const extension = getFileExtension(filePath);
-  const kind =
-    lossless === true || (lossless == null && LOSSLESS_EXTENSIONS.has(extension))
-      ? "lossless"
-      : lossless === false || LOSSY_EXTENSIONS.has(extension)
-        ? "lossy"
-        : null;
+  const kind = resolveAudioCompressionKind(lossless, getFileExtension(filePath));
   const size = positiveNumber(sizeBytes);
   const duration = positiveNumber(durationMs);
   if (!kind || !size || !duration) return null;
   const kbps = (size * 8) / duration;
   return kbps < MIN_KBPS[kind] ? kbps : null;
+}
+
+const SCENE_ARTIST_JOINER = /\s+(?:feat|ft|featuring|and|with|x)\s+/u;
+
+function matchesKnownSceneArtist(artist: string, known: string[]) {
+  const normalized = getNormalizedText(artist);
+  if (!normalized) return false;
+  if (known.includes(normalized)) return true;
+  return normalized.split(SCENE_ARTIST_JOINER).some((part) => known.includes(part.trim()));
+}
+
+export function splitSceneArtistTitle(text: string, names: string[]) {
+  if (!text.includes("-") || /\s/u.test(text)) return null;
+  const known = names.map(getNormalizedText).filter(Boolean);
+  if (known.length === 0) return null;
+  const label = text.replaceAll("_", " ");
+  for (let dash = label.indexOf("-"); dash !== -1; dash = label.indexOf("-", dash + 1)) {
+    const artist = label.slice(0, dash).trim();
+    const title = label.slice(dash + 1).trim();
+    if (artist && title && matchesKnownSceneArtist(artist, known)) return { artist, title };
+  }
+  return null;
 }
 
 // Splits "Artist - Title" style segments. Returns null when the text does not
@@ -245,7 +282,7 @@ export function claimedTitle(title: string | null | undefined) {
 }
 
 function readArtists(raw: RawCandidate, capabilities: Partial<SourceCapabilities>) {
-  if (capabilities?.structuredArtist !== true) return [];
+  if (capabilities.structuredArtist !== true) return [];
   if (Array.isArray(raw.artists)) {
     const names = raw.artists.map((entry) => cleanText(entry)).filter(Boolean);
     if (names.length > 0) return names;
@@ -254,17 +291,92 @@ function readArtists(raw: RawCandidate, capabilities: Partial<SourceCapabilities
   return artist ? [artist] : [];
 }
 
-function readQuality(raw: RawCandidate, capabilities: Partial<SourceCapabilities>) {
-  const format =
-    cleanText(raw.format || raw.ext || getFileExtension(raw.file || raw.path || "").slice(1)) ||
-    null;
+function readQuality(
+  raw: RawCandidate,
+  capabilities: Partial<SourceCapabilities>,
+  fileExtension?: string,
+) {
+  const extFallback =
+    fileExtension !== undefined
+      ? fileExtension.slice(1)
+      : getFileExtension(raw.file || raw.path || "").slice(1);
+  const format = cleanText(raw.format || raw.ext || extFallback) || null;
   const bitrate = positiveNumber(raw.bitrate ?? raw.bitRate);
   return {
     format: format ? format.toLowerCase() : null,
     bitrate: bitrate ? Math.round(bitrate) : null,
     bitDepth: positiveNumber(raw.bitDepth),
     sampleRate: positiveNumber(raw.sampleRate),
-    advertised: Boolean(capabilities?.advertisedDuration || format || bitrate),
+    advertised: Boolean(capabilities.advertisedDuration || format || bitrate),
+  };
+}
+
+function readCandidateDurationMs(raw: RawCandidate) {
+  const fromMs = readDurationMs(raw.durationMs);
+  if (fromMs !== null) return fromMs;
+  if (positiveNumber(raw.durationSec)) return Math.round(Number(raw.durationSec) * 1000);
+  if (positiveNumber(raw.length)) return Math.round(Number(raw.length) * 1000);
+  return null;
+}
+
+function roundedPositiveOrNull(value: unknown) {
+  return positiveNumber(value) ? Math.round(Number(value)) : null;
+}
+
+function readCandidateProvider(raw: RawCandidate) {
+  return {
+    id: cleanText(raw.id || raw.guid),
+    uploader: cleanText(raw.user || raw.channel || raw.uploader || raw.uploaderId),
+    speed: positiveNumber(raw.speed),
+    url: cleanText(raw.url || raw.downloadUrl),
+    slots: raw.slots === true || Number(raw.slots) > 0,
+    locked: raw.locked === true || raw.isLocked === true,
+  };
+}
+
+function mergeFilenameArtist(
+  artists: (string | null)[],
+  filenameArtist: string | null | undefined,
+) {
+  if (!filenameArtist) return artists;
+  const lower = filenameArtist.toLowerCase();
+  if (!artists.some((name) => name !== null && name.toLowerCase() === lower)) {
+    artists.push(filenameArtist);
+  }
+  return artists;
+}
+
+function readCandidateMetadataFields(raw: RawCandidate) {
+  return {
+    album: cleanText(raw.album || raw.albumName),
+    durationMs: readCandidateDurationMs(raw),
+    year: roundedPositiveOrNull(raw.year),
+    trackNumber: roundedPositiveOrNull(raw.trackNumber ?? raw.track),
+    discNumber: roundedPositiveOrNull(raw.discNumber ?? raw.disc),
+    recordingMbid: cleanText(raw.recordingMbid || raw.trackMbid),
+    releaseMbid: cleanText(raw.releaseMbid),
+  };
+}
+
+function readPathComponents(raw: RawCandidate) {
+  const filePath = cleanText(raw.file || raw.path || raw.filename);
+  if (!filePath) {
+    return { filePath: null, fileName: null, baseName: null, directoryPath: null, extension: "" };
+  }
+  const parts = getPathParts(filePath);
+  const fileName = parts.at(-1) ?? null;
+  const dot = fileName ? fileName.lastIndexOf(".") : -1;
+  const extension = fileName && dot > 0 ? fileName.slice(dot).toLowerCase() : "";
+  let baseName: string | null = null;
+  if (fileName) {
+    baseName = dot > 0 ? fileName.slice(0, dot) : fileName;
+  }
+  return {
+    filePath,
+    fileName,
+    baseName,
+    directoryPath: parts.length > 1 ? parts.slice(0, -1).join("/") : "",
+    extension,
   };
 }
 
@@ -274,28 +386,14 @@ export function normalizeCandidate<Raw extends RawCandidate = RawCandidate>(
   options: NormalizeOptions = {},
 ) {
   const capabilities = options.capabilities || getCapabilities(source);
-  const filePath = cleanText(raw.file || raw.path || raw.filename);
-  const fileName = filePath ? getFileName(filePath) : null;
-  const baseName = fileName ? getFileBaseName(fileName) : null;
+  const { filePath, fileName, baseName, directoryPath, extension } = readPathComponents(raw);
   const title = cleanText(raw.title) || baseName;
   if (!title) return null;
-
-  const durationMs =
-    readDurationMs(raw.durationMs) ??
-    (positiveNumber(raw.durationSec) ? Math.round(Number(raw.durationSec) * 1000) : null) ??
-    (positiveNumber(raw.length) ? Math.round(Number(raw.length) * 1000) : null);
 
   const { artist: filenameArtist, title: filenameTitle } = options.parseFilename
     ? parseFilenameArtistTitle(baseName, options.knownArtistNames || [])
     : { artist: null, title: null };
-
-  const artists = readArtists(raw, capabilities);
-  if (
-    filenameArtist &&
-    !artists.some((name) => name!.toLowerCase() === filenameArtist.toLowerCase())
-  ) {
-    artists.push(filenameArtist);
-  }
+  const artists = mergeFilenameArtist(readArtists(raw, capabilities), filenameArtist);
 
   return {
     source,
@@ -303,29 +401,12 @@ export function normalizeCandidate<Raw extends RawCandidate = RawCandidate>(
     cleanedTitle: capabilities.structuredArtist ? title : claimedTitle(title),
     filenameTitle,
     artists,
-    album: cleanText(raw.album || raw.albumName),
-    durationMs,
-    year: positiveNumber(raw.year) ? Math.round(Number(raw.year)) : null,
-    trackNumber: positiveNumber(raw.trackNumber ?? raw.track)
-      ? Math.round(Number(raw.trackNumber ?? raw.track))
-      : null,
-    discNumber: positiveNumber(raw.discNumber ?? raw.disc)
-      ? Math.round(Number(raw.discNumber ?? raw.disc))
-      : null,
-    recordingMbid: cleanText(raw.recordingMbid || raw.trackMbid),
-    releaseMbid: cleanText(raw.releaseMbid),
+    ...readCandidateMetadataFields(raw),
     filename: fileName,
     path: filePath,
-    quality: readQuality(raw, capabilities),
-    provider: {
-      id: cleanText(raw.id || raw.guid),
-      uploader: cleanText(raw.user || raw.channel || raw.uploader || raw.uploaderId),
-      speed: positiveNumber(raw.speed),
-      url: cleanText(raw.url || raw.downloadUrl),
-      slots: raw.slots === true,
-      locked: raw.locked === true || raw.isLocked === true,
-    },
-    directoryPath: filePath ? getPathParts(filePath).slice(0, -1).join("/") : null,
+    quality: readQuality(raw, capabilities, raw.file || raw.path ? extension : undefined),
+    provider: readCandidateProvider(raw),
+    directoryPath,
     raw,
   };
 }

@@ -1,4 +1,5 @@
 import {
+  useId,
   useState,
   useEffect,
   useCallback,
@@ -6,8 +7,11 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
+import { CatalogShelf } from "./CatalogShelf";
 import { ChevronLeft, ChevronRight } from "./icons";
 import RouteLink from "./RouteLink";
+import { matchMediaQuery } from "../utils/browserCapabilities.ts";
+import { useMediaQuery } from "../hooks/useMediaQuery.ts";
 import TooltipButton from "./TooltipButton";
 
 interface DiscoverRailProps {
@@ -37,7 +41,9 @@ export function DiscoverRail({
   style,
   footer,
 }: DiscoverRailProps) {
+  const headingId = useId();
   const scrollRef = useRef<HTMLDivElement>(null);
+  const usesTouchScrolling = useMediaQuery("(pointer: coarse)");
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
 
@@ -52,7 +58,7 @@ export function DiscoverRail({
   const scrollByAmount = useCallback((direction: number) => {
     if (!scrollRef.current) return;
     const width = scrollRef.current.clientWidth;
-    const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const reduceMotion = matchMediaQuery("(prefers-reduced-motion: reduce)")?.matches;
     scrollRef.current.scrollBy({
       left: direction * Math.max(width * 0.85, 280),
       behavior: reduceMotion ? "auto" : "smooth",
@@ -61,7 +67,7 @@ export function DiscoverRail({
 
   useEffect(() => {
     const node = scrollRef.current;
-    if (!node) return undefined;
+    if (!node || usesTouchScrolling) return undefined;
     updateScrollState();
     node.addEventListener("scroll", updateScrollState, { passive: true });
     const observer = new ResizeObserver(updateScrollState);
@@ -70,21 +76,27 @@ export function DiscoverRail({
       node.removeEventListener("scroll", updateScrollState);
       observer.disconnect();
     };
-  }, [children, footer, updateScrollState]);
+  }, [children, footer, updateScrollState, usesTouchScrolling]);
 
-  const titleText = (
+  const titleText = mobileTitle ? (
     <>
-      <span className="artist-section-title--discover-mobile">{mobileTitle || title}</span>
+      <span className="artist-section-title--discover-mobile">{mobileTitle}</span>
       <span className="artist-section-title--discover-desktop">{title}</span>
     </>
+  ) : (
+    title
   );
-  const overflows = canScrollLeft || canScrollRight;
+  const showScrollButtons = !usesTouchScrolling && (canScrollLeft || canScrollRight);
 
   return (
-    <section className={`artist-discover-rail ${className}`} style={style}>
+    <section
+      className={`artist-discover-rail ${className}`}
+      style={style}
+      aria-labelledby={headingId}
+    >
       <div className={`artist-discover-rail__header ${headerClassName}`}>
         <div className="artist-discover-rail__title-group">
-          <h2 className="artist-section-title--discover">
+          <h2 id={headingId} className="artist-section-title--discover">
             {viewAllTo ? (
               <RouteLink to={viewAllTo} className="artist-discover-rail__title-link">
                 {titleText}
@@ -103,7 +115,7 @@ export function DiscoverRail({
               Show all
             </RouteLink>
           ) : null}
-          {overflows ? (
+          {showScrollButtons ? (
             <div
               className="artist-discover-rail__scroll"
               role="group"
@@ -131,9 +143,7 @@ export function DiscoverRail({
           ) : null}
         </div>
       </div>
-      <div ref={scrollRef} className="artist-discover-rail__content">
-        {children}
-      </div>
+      <CatalogShelf ref={scrollRef}>{children}</CatalogShelf>
       {footer}
     </section>
   );

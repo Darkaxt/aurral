@@ -1,28 +1,23 @@
-import * as v from "valibot";
-import { db, dbHelpers } from "../../config/db-sqlite.ts";
+import { db } from "../../config/db-sqlite.ts";
 import { randomUUID } from "node:crypto";
 import { withDownloadImportLock } from "./downloadLocks.ts";
 import type {
   DownloadJobsRow,
-  SettingsRow,
   DownloadCancellationsRow,
   DownloadProviderWorkRow,
 } from "../../db/rows.ts";
 
-const attemptStmt = db.prepare<[string], Pick<SettingsRow, "value">>(
-  "SELECT value FROM settings WHERE key = ?",
+const attemptStmt = db.prepare<[string], Pick<DownloadJobsRow, "active_attempt_id">>(
+  "SELECT active_attempt_id FROM download_jobs WHERE id = ?",
 );
-const saveAttemptStmt = db.prepare<[string, string]>(
-  "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+const saveAttemptStmt = db.prepare<[string | null, string]>(
+  "UPDATE download_jobs SET active_attempt_id = ? WHERE id = ?",
 );
-
-const UNREADABLE_ATTEMPT = "unreadable-download-attempt";
 
 export function getActiveDownloadAttemptId(jobId: string) {
-  const key = `activeDownloadAttempt:${jobId}`;
-  const value = attemptStmt.get(key)?.value;
-  if (value === undefined || value === "null") return null;
-  return dbHelpers.readJSON(v.string(), value, key) ?? UNREADABLE_ATTEMPT;
+  const safeJobId = normalizeId(jobId);
+  if (!safeJobId) return null;
+  return attemptStmt.get(safeJobId)?.active_attempt_id ?? null;
 }
 
 export function beginDownloadAttempt(jobId: string) {
@@ -32,7 +27,10 @@ export function beginDownloadAttempt(jobId: string) {
 }
 
 export function setActiveDownloadAttemptId(jobId: string, id: string | null | undefined) {
-  saveAttemptStmt.run(`activeDownloadAttempt:${jobId}`, JSON.stringify(id));
+  const safeJobId = normalizeId(jobId);
+  if (!safeJobId) return;
+  const value = typeof id === "string" && id.trim() ? id.trim() : null;
+  saveAttemptStmt.run(value, safeJobId);
 }
 
 const playlistCancellationStmt = db.prepare<
@@ -62,15 +60,23 @@ const cancelExistingPlaylistStmt = db.prepare<[number, string]>(
    SET state = 'cancelled', changed_at = ?
    WHERE owner_id = ?`,
 );
-const jobCancellationStmt = db.prepare<[string], { 1: number }>(
-  `SELECT 1 FROM download_job_cancellations WHERE job_id = ?`,
+const jobCancellationStmt = db.prepare<[string], Pick<DownloadJobsRow, "cancelled_at">>(
+  "SELECT cancelled_at FROM download_jobs WHERE id = ?",
 );
-const cancelJobStmt = db.prepare<[string, number]>(
-  `INSERT OR IGNORE INTO download_job_cancellations (job_id, cancelled_at)
-   VALUES (?, ?)`,
+const cancelJobStmt = db.prepare<[number, string]>(
+  "UPDATE download_jobs SET cancelled_at = ? WHERE id = ? AND cancelled_at IS NULL",
 );
 const restoreJobStmt = db.prepare<[string]>(
-  `DELETE FROM download_job_cancellations WHERE job_id = ?`,
+  "UPDATE download_jobs SET cancelled_at = NULL WHERE id = ? AND cancelled_at IS NOT NULL",
+);
+const jobActiveStateStmt = db.prepare<
+  [string],
+  Pick<
+    DownloadJobsRow,
+    "owner_id" | "owner_type" | "playlist_generation" | "active_attempt_id" | "cancelled_at"
+  >
+>(
+  "SELECT owner_id, owner_type, playlist_generation, active_attempt_id, cancelled_at FROM download_jobs WHERE id = ?",
 );
 
 const providerWorkInsertStmt = db.prepare<[string, string, string, string, string, number]>(
@@ -150,7 +156,7 @@ export function cancelDownloadJobs(jobIds: string[] = []) {
   const cancel = db.transaction(() => {
     let changes = 0;
     for (const jobId of safeJobIds) {
-      changes += cancelJobStmt.run(jobId, now).changes;
+      changes += cancelJobStmt.run(now, jobId).changes;
     }
     return changes;
   });
@@ -274,9 +280,20 @@ export function clearDownloadProviderWork({
   return providerWorkDeleteStmt.run(safeProvider, safeWorkId).changes;
 }
 
+// A cancellation pass records the work it must clean up for a track under this
+// key before it starts, and removes it once the cleanup is done.
+export const jobCancellationWorkKey = (jobId: unknown) =>
+  `downloadCancellationWork:${normalizeId(jobId)}`;
+
+const settingExistsStmt = db.prepare<[string], 1>("SELECT 1 FROM settings WHERE key = ?");
+
+export function isJobCancellationRunning(jobId: unknown) {
+  return Boolean(normalizeId(jobId) && settingExistsStmt.get(jobCancellationWorkKey(jobId)));
+}
+
 export function isDownloadJobCancelled(jobId: unknown) {
   const safeJobId = normalizeId(jobId);
-  return Boolean(safeJobId && jobCancellationStmt.get(safeJobId));
+  return Boolean(safeJobId && jobCancellationStmt.get(safeJobId)?.cancelled_at != null);
 }
 
 type PipelinePayloadFields = {
@@ -299,29 +316,42 @@ export function isPipelinePayloadCancelled(payload: PipelinePayloadFields = {}) 
   return Number(payload.playlistGeneration || 0) !== Number(current.generation || 0);
 }
 
-export function isPipelinePayloadActive(payload: PipelinePayloadFields = {}) {
-  if (isPipelinePayloadCancelled(payload)) return false;
-  const jobId = normalizeId(payload.jobId);
+function isPlaylistGenerationActive(playlistId: string, playlistGeneration: unknown) {
+  const current = readPlaylistCancellation(playlistId);
+  if (!current) return Number(playlistGeneration || 0) === 0;
+  return (
+    current.state !== "cancelled" &&
+    Number(playlistGeneration || 0) === Number(current.generation || 0)
+  );
+}
+
+function matchesJobAttemptAndOwner(
+  jobState: ReturnType<typeof jobActiveStateStmt.get>,
+  playlistId: string,
+  payload: PipelinePayloadFields,
+) {
   if (
     payload.downloadAttemptId !== undefined &&
-    getActiveDownloadAttemptId(jobId) !== (payload.downloadAttemptId || null)
-  )
+    (jobState?.active_attempt_id ?? null) !== (payload.downloadAttemptId || null)
+  ) {
     return false;
-  if (jobId) {
-    const owner = db
-      .prepare<[string], Pick<DownloadJobsRow, "owner_id" | "owner_type" | "playlist_generation">>(
-        "SELECT owner_id, owner_type, playlist_generation FROM download_jobs WHERE id = ?",
-      )
-      .get(jobId);
-    if (
-      owner &&
-      payload.playlistId &&
-      ((owner.owner_id || owner.owner_type) !== payload.playlistId ||
-        Number(owner.playlist_generation || 0) !== Number(payload.playlistGeneration || 0))
-    )
-      return false;
   }
-  return true;
+  if (!jobState || !playlistId) return true;
+  return (
+    (jobState.owner_id || jobState.owner_type) === playlistId &&
+    Number(jobState.playlist_generation || 0) === Number(payload.playlistGeneration || 0)
+  );
+}
+
+export function isPipelinePayloadActive(payload: PipelinePayloadFields = {}) {
+  const jobId = normalizeId(payload.jobId);
+  const jobState = jobId ? jobActiveStateStmt.get(jobId) : undefined;
+  if (jobId && (!jobState || jobState.cancelled_at != null)) return false;
+  const playlistId = normalizeId(payload.playlistId);
+  if (playlistId && !isPlaylistGenerationActive(playlistId, payload.playlistGeneration)) {
+    return false;
+  }
+  return matchesJobAttemptAndOwner(jobState, playlistId, payload);
 }
 
 export async function withPipelineCommitLock<T>(

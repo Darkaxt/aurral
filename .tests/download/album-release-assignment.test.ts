@@ -1,5 +1,5 @@
 import { audioMetadata } from "./fixtures.ts";
-import { test } from "vite-plus/test";
+import { test, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
@@ -9,7 +9,15 @@ import { dirname, join } from "node:path";
 import type { IAudioMetadata, ICommonTagsResult } from "music-metadata";
 import type { ReleaseManifest } from "../../backend/services/releaseManifest.ts";
 import { assignDownloadedAlbumFiles } from "../../backend/services/albumReleaseAssignment.ts";
+import { lookupIds } from "../../backend/services/providers/metadataProvider.ts";
 import { requireFixture } from "../playlists/fixtures.ts";
+
+vi.mock("../../backend/services/providers/metadataProvider.ts", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("../../backend/services/providers/metadataProvider.ts")
+  >()),
+  lookupIds: vi.fn(),
+}));
 
 const audioFixture = async (filePath: string) => {
   await writeFile(filePath, "");
@@ -638,5 +646,220 @@ test("album assignment accepts a file tagged with a recording ID MusicBrainz mer
     );
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("album assignment accepts files whose ISRC names the requested recordings", async () => {
+  const root = await mkdtemp(join(tmpdir(), "aurral-album-isrc-"));
+  try {
+    const paths = ["01 Wrong.flac", "02 Also Wrong.flac"].map((name) => join(root, name));
+    for (const filePath of paths) await audioFixture(filePath);
+    const first = "11111111-1111-4111-8111-111111111111";
+    const second = "22222222-2222-4222-8222-222222222222";
+    const parsed = new Map([
+      [paths[0], fileTags("Wrong", 1, 200, { isrcs: ["XXABC2600001"] })],
+      [paths[1], fileTags("Also Wrong", 2, 200, { isrcs: ["XXABC2600002"] })],
+    ]);
+    const jobs = [
+      {
+        id: "first",
+        trackName: "First",
+        artistName: "The Band",
+        albumName: "Album",
+        durationMs: 200000,
+        trackNumber: 1,
+        trackMbid: first,
+      },
+      {
+        id: "second",
+        trackName: "Second",
+        artistName: "The Band",
+        albumName: "Album",
+        durationMs: 200000,
+        trackNumber: 2,
+        trackMbid: second,
+      },
+    ];
+    const manifest = pinned("release", [
+      { title: "First", trackNumber: 1, durationMs: 200000, recordingMbid: first },
+      { title: "Second", trackNumber: 2, durationMs: 200000, recordingMbid: second },
+    ]);
+    const assign = () =>
+      assignDownloadedAlbumFiles({
+        jobs,
+        filePaths: paths,
+        source: "soulseek",
+        manifest,
+        parseAudio: async (filePath) => {
+          const tags = parsed.get(filePath);
+          assert.ok(tags);
+          return tags;
+        },
+      });
+    vi.mocked(lookupIds).mockResolvedValue(
+      new Map([
+        ["isrc:XXABC2600001", { trackMbid: first, albumMbid: null, artistMbid: null }],
+        ["isrc:XXABC2600002", { trackMbid: second, albumMbid: null, artistMbid: null }],
+      ]),
+    );
+    const result = await assign();
+    assert.deepEqual(
+      result.accepted.map(({ jobId }) => jobId),
+      ["first", "second"],
+    );
+    assert.equal(vi.mocked(lookupIds).mock.calls.length, 1);
+    vi.mocked(lookupIds).mockResolvedValue(new Map());
+    const fallback = await assign();
+    assert.deepEqual([...fallback.accepted], []);
+    assert.deepEqual(
+      fallback.rejected.map(({ jobId }) => jobId),
+      ["first", "second"],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a partial-album download accepts matched wanted tracks when an unrequested track is missing (#2482)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "aurral-partial-album-"));
+  try {
+    const paths = ["01 Ain't Wastin' Time No More.flac", "02 Blue Sky.flac"].map((name) =>
+      join(root, name),
+    );
+    for (const filePath of paths) await audioFixture(filePath);
+    const manifest = pinned("eat-a-peach-release", [
+      { title: "Ain't Wastin' Time No More", trackNumber: 1, durationMs: 220000 },
+      { title: "Blue Sky", trackNumber: 2, durationMs: 311000 },
+      { title: "Mountain Jam", trackNumber: 3, durationMs: 2018000 },
+    ]);
+    const jobs = [
+      {
+        id: "wanted-blue-sky",
+        artistName: "The Band",
+        albumName: "Album",
+        trackName: "Blue Sky",
+        durationMs: 311000,
+        trackNumber: 2,
+        discNumber: 1,
+        albumTrackTitles: manifest.tracks.map((track) => track.title),
+      },
+    ];
+    const parsed = new Map([
+      [paths[0]!, fileTags("Ain't Wastin' Time No More", 1, 220)],
+      [paths[1]!, fileTags("Blue Sky", 2, 311)],
+    ]);
+    const result = await assignDownloadedAlbumFiles({
+      jobs,
+      filePaths: paths,
+      source: "qbittorrent",
+      manifest,
+      parseAudio: async (filePath) => {
+        const tags = parsed.get(filePath);
+        assert.ok(tags);
+        return tags;
+      },
+    });
+    assert.deepEqual(
+      result.accepted.map(({ jobId, filePath }) => [jobId, filePath]),
+      [["wanted-blue-sky", paths[1]]],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+async function assignTenTrackSubset(
+  fileCount: number,
+  {
+    extraFiles = [],
+    manualSelection = false,
+  }: { extraFiles?: IAudioMetadata[]; manualSelection?: boolean } = {},
+) {
+  const titles = Array.from({ length: 10 }, (_, index) => `Welle ${index + 1}`);
+  const root = await mkdtemp(join(tmpdir(), "aurral-album-subset-"));
+  const paths = [
+    ...titles.slice(0, fileCount).map((title, index) => join(root, `0${index} ${title}.flac`)),
+    ...extraFiles.map((_, index) => join(root, `extra ${index}.flac`)),
+  ];
+  for (const filePath of paths) await audioFixture(filePath);
+  const manifest = pinned("lighthouse-release", [
+    ...titles.map((title, index) => ({
+      title,
+      trackNumber: index + 1,
+      durationMs: 200000 + index * 1000,
+    })),
+  ]);
+  const jobs = titles.map((title, index) => ({
+    id: `wanted-${index + 1}`,
+    artistName: "The Band",
+    albumName: "Album",
+    trackName: title,
+    durationMs: 200000 + index * 1000,
+    trackNumber: index + 1,
+    discNumber: 1,
+    albumTrackTitles: titles,
+  }));
+  const tags = [
+    ...titles.slice(0, fileCount).map((title, index) => fileTags(title, index + 1, 200 + index)),
+    ...extraFiles,
+  ];
+  const parsed = new Map(paths.map((filePath, index) => [filePath, tags[index]!]));
+  try {
+    return await assignDownloadedAlbumFiles({
+      jobs,
+      filePaths: paths,
+      source: "usenet",
+      manifest,
+      manualSelection,
+      parseAudio: async (filePath) => {
+        const tags = parsed.get(filePath);
+        assert.ok(tags);
+        return tags;
+      },
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+const wantedJobIds = (count: number) =>
+  Array.from({ length: count }, (_, index) => `wanted-${index + 1}`);
+
+test("a manually picked album download that lacks requested tracks imports the tracks it has", async () => {
+  const cases = [
+    { name: "9 of 10 tracks", fileCount: 9, extraFiles: [] },
+    { name: "2 of 10 tracks", fileCount: 2, extraFiles: [] },
+    {
+      name: "9 of 10 tracks and a song of another album",
+      fileCount: 9,
+      extraFiles: [fileTags("Leuchtfeuer", 10, 245)],
+    },
+  ];
+  for (const { name, fileCount, extraFiles } of cases) {
+    const result = await assignTenTrackSubset(fileCount, { extraFiles, manualSelection: true });
+    assert.deepEqual(
+      result.accepted.map(({ jobId }) => jobId),
+      wantedJobIds(fileCount),
+      name,
+    );
+    assert.deepEqual(result.rejected, [], name);
+  }
+});
+
+test("an album download that lacks a requested track is rejected as missing-tracks when it was not picked manually, or pairs a single track", async () => {
+  const cases = [
+    { name: "automatic, 9 of 10 tracks", fileCount: 9, manualSelection: false },
+    { name: "automatic, 2 of 10 tracks", fileCount: 2, manualSelection: false },
+    { name: "manual, 1 of 10 tracks", fileCount: 1, manualSelection: true },
+  ];
+  for (const { name, fileCount, manualSelection } of cases) {
+    const result = await assignTenTrackSubset(fileCount, { manualSelection });
+    assert.deepEqual(result.accepted, [], name);
+    assert.deepEqual(
+      new Set(result.rejected.map(({ reason }) => reason)),
+      new Set(["missing-tracks"]),
+      name,
+    );
+    assert.equal(result.rejected.length, 10, name);
   }
 });

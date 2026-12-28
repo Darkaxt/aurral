@@ -1,3 +1,4 @@
+import "./CommaTokenInput.css";
 import { useEffect, useRef, useCallback, useMemo, useState } from "react";
 import { parseResponse } from "hono/client";
 import { discoveryClient } from "../../../utils/api/clients/discovery.ts";
@@ -32,7 +33,7 @@ function getCommaTokenInputState(
 ) {
   const raw = String(value ?? "");
   const endsWithComma = raw.endsWith(",");
-  const commitAll = options?.commitAll === true;
+  const commitAll = options.commitAll === true;
   const parts = raw.split(",");
   const committedParts = dedupeTokenEntries(parts.slice(0, -1));
   if (endsWithComma || commitAll) {
@@ -70,17 +71,22 @@ function buildCommaTokenInputValue(committed: string[], pending: string | null |
   return `${safeCommitted.join(", ")}, ${rawPending}`;
 }
 
+function firstNonEmptyValue(values: unknown[]) {
+  const match = values.find((value) => Boolean(value));
+  return match == null ? "" : String(match).trim();
+}
+
 function normalizeFocusSuggestion(entry: FocusEntry, fallbackMeta = ""): FocusSuggestion | null {
   if (typeof entry === "string" || typeof entry === "number") {
     const label = String(entry).trim();
     return label ? { label, meta: fallbackMeta } : null;
   }
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
-  const label = String(entry.label || entry.name || entry.title || "").trim();
+  const label = firstNonEmptyValue([entry.label, entry.name, entry.title]);
   if (!label) return null;
   return {
     label,
-    meta: String(entry.meta || entry.sourceLabel || fallbackMeta || "").trim(),
+    meta: firstNonEmptyValue([entry.meta, entry.sourceLabel, fallbackMeta]),
   };
 }
 
@@ -127,6 +133,25 @@ export async function fetchFlowTagSuggestions(query: string, existingEntries: st
   );
 }
 
+export async function fetchGenreSuggestions(query: string, existingEntries: string[] = []) {
+  const data = await parseResponse(
+    discoveryClient.tags.$get({
+      query: { q: query, limit: String(FLOW_FOCUS_SUGGESTION_LIMIT), genres: "1" },
+    }),
+  );
+  return dedupeFocusSuggestions(data.tags, existingEntries);
+}
+
+export function suggestFromList(list: string[]) {
+  return async (query: string, existingEntries: string[] = []) => {
+    const typed = query.trim().toLowerCase();
+    return dedupeFocusSuggestions(
+      list.filter((entry) => entry.toLowerCase().includes(typed)),
+      existingEntries,
+    ).slice(0, FLOW_FOCUS_SUGGESTION_LIMIT);
+  };
+}
+
 export async function fetchFlowArtistSuggestions(query: string, existingEntries: string[] = []) {
   const data = await searchUnified(query, { limit: FLOW_FOCUS_SUGGESTION_LIMIT });
   const artists = [data.top, ...data.artists].filter(
@@ -141,16 +166,98 @@ export async function fetchFlowArtistSuggestions(query: string, existingEntries:
   );
 }
 
+function TokenSuggestionsDropdown({
+  isFocused,
+  loadingSuggestions,
+  suggestions,
+  suggestionLabel,
+  highlightedIndex,
+  onHighlight,
+  onSelect,
+}: {
+  isFocused: boolean;
+  loadingSuggestions: boolean;
+  suggestions: FocusSuggestion[];
+  suggestionLabel: string;
+  highlightedIndex: number;
+  onHighlight: (index: number) => void;
+  onSelect: (suggestion: FocusSuggestion) => void;
+}) {
+  if (!isFocused || (!loadingSuggestions && suggestions.length === 0)) return null;
+  return (
+    <div className="flow-page__token-suggestions" role="listbox" aria-label={suggestionLabel}>
+      {loadingSuggestions && suggestions.length === 0 ? (
+        <div className="flow-page__token-suggestion flow-page__token-suggestion--loading">
+          <DotLoader size="sm" label={null} />
+          Searching
+        </div>
+      ) : null}
+      {suggestions.map((suggestion, index) => (
+        <button
+          key={`${suggestion.label}-${index}`}
+          type="button"
+          role="option"
+          aria-selected={highlightedIndex === index}
+          className={`flow-page__token-suggestion${highlightedIndex === index ? " is-highlighted" : ""}`}
+          onMouseEnter={() => onHighlight(index)}
+          onMouseDown={(event) => {
+            event.preventDefault();
+            onSelect(suggestion);
+          }}
+        >
+          <span className="flow-page__token-suggestion-main">
+            <Search className="artist-icon-sm" />
+            <span className="flow-page__token-suggestion-label">{suggestion.label}</span>
+          </span>
+          {suggestion.meta ? (
+            <span className="flow-page__token-suggestion-meta">{suggestion.meta}</span>
+          ) : null}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function TokenChipsDisplay({
+  committed,
+  pending,
+  placeholder,
+}: {
+  committed: string[];
+  pending: string;
+  placeholder?: string;
+}) {
+  return (
+    <div className="flow-page__token-input-chips">
+      {committed.map((entry) => (
+        <span
+          key={`${placeholder}-${entry}`}
+          className="flow-page__token-chip"
+          style={{ backgroundColor: getTagColor(entry) }}
+        >
+          {entry}
+        </span>
+      ))}
+      {committed.length === 0 ? (
+        <span className="flow-page__token-placeholder">{placeholder}</span>
+      ) : null}
+      {pending ? <span className="flow-page__token-pending">{pending}</span> : null}
+    </div>
+  );
+}
+
 export function CommaTokenInput({
   value,
   placeholder,
   onChange,
+  onCommit,
   fetchSuggestions,
   suggestionLabel = "suggestions",
 }: {
   value?: string | null;
   placeholder?: string;
   onChange: (value: string) => void;
+  onCommit?: (tags: string[]) => void;
   fetchSuggestions?: (query: string, existingEntries: string[]) => Promise<FocusSuggestion[]>;
   suggestionLabel?: string;
 }) {
@@ -174,7 +281,14 @@ export function CommaTokenInput({
       commitAll: true,
     }).committed;
     onChange(buildCommaTokenInputValue(nextCommitted, ""));
+    return nextCommitted;
   }, [onChange, rawValue]);
+
+  const startEditing = () => {
+    if (isFocused) return;
+    setIsFocused(true);
+    commitNormalizedValue();
+  };
 
   const closeSuggestions = useCallback(() => {
     setSuggestions([]);
@@ -199,17 +313,21 @@ export function CommaTokenInput({
     inputRef.current?.focus();
   }, [isFocused]);
 
-  useEffect(() => {
-    if (!isFocused || typeof fetchSuggestions !== "function") {
-      cancelSuggest();
-      closeSuggestions();
-      return;
+  const query = pending.trim();
+  const canSuggest = isFocused && typeof fetchSuggestions === "function" && query.length >= 2;
+  const [prevCanSuggest, setPrevCanSuggest] = useState(canSuggest);
+  if (prevCanSuggest !== canSuggest) {
+    setPrevCanSuggest(canSuggest);
+    if (!canSuggest) {
+      setSuggestions([]);
+      setLoadingSuggestions(false);
+      setHighlightedIndex(-1);
     }
+  }
 
-    const query = pending.trim();
-    if (query.length < 2) {
+  useEffect(() => {
+    if (!canSuggest) {
       cancelSuggest();
-      closeSuggestions();
       return;
     }
 
@@ -233,20 +351,12 @@ export function CommaTokenInput({
     }, FLOW_FOCUS_SUGGESTION_DEBOUNCE_MS);
 
     return cancelSuggest;
-  }, [
-    closeSuggestions,
-    committed,
-    fetchSuggestions,
-    isFocused,
-    pending,
-    scheduleSuggest,
-    cancelSuggest,
-  ]);
+  }, [canSuggest, committed, fetchSuggestions, query, scheduleSuggest, cancelSuggest]);
 
   return (
     <div
       className={`flow-page__token-input${isFocused ? " is-focused" : ""}`}
-      onClick={() => setIsFocused(true)}
+      onClick={startEditing}
     >
       {isFocused ? (
         <input
@@ -273,6 +383,7 @@ export function CommaTokenInput({
             }
             if (event.key === "Escape") {
               event.preventDefault();
+              if (suggestions.length > 0 || loadingSuggestions) event.stopPropagation();
               closeSuggestions();
               return;
             }
@@ -289,58 +400,21 @@ export function CommaTokenInput({
           onBlur={() => {
             setIsFocused(false);
             closeSuggestions();
-            commitNormalizedValue();
+            onCommit?.(commitNormalizedValue());
           }}
         />
       ) : (
-        <div className="flow-page__token-input-chips">
-          {committed.map((entry) => (
-            <span
-              key={`${placeholder}-${entry}`}
-              className="flow-page__token-chip"
-              style={{ backgroundColor: getTagColor(entry) }}
-            >
-              {entry}
-            </span>
-          ))}
-          {committed.length === 0 ? (
-            <span className="flow-page__token-placeholder">{placeholder}</span>
-          ) : null}
-          {pending ? <span className="flow-page__token-pending">{pending}</span> : null}
-        </div>
+        <TokenChipsDisplay committed={committed} pending={pending} placeholder={placeholder} />
       )}
-      {isFocused && (loadingSuggestions || suggestions.length > 0) ? (
-        <div className="flow-page__token-suggestions" role="listbox" aria-label={suggestionLabel}>
-          {loadingSuggestions && suggestions.length === 0 ? (
-            <div className="flow-page__token-suggestion flow-page__token-suggestion--loading">
-              <DotLoader size="sm" label={null} />
-              Searching
-            </div>
-          ) : null}
-          {suggestions.map((suggestion, index) => (
-            <button
-              key={`${suggestion.label}-${index}`}
-              type="button"
-              role="option"
-              aria-selected={highlightedIndex === index}
-              className={`flow-page__token-suggestion${highlightedIndex === index ? " is-highlighted" : ""}`}
-              onMouseEnter={() => setHighlightedIndex(index)}
-              onMouseDown={(event) => {
-                event.preventDefault();
-                selectSuggestion(suggestion);
-              }}
-            >
-              <span className="flow-page__token-suggestion-main">
-                <Search className="artist-icon-sm" />
-                <span className="flow-page__token-suggestion-label">{suggestion.label}</span>
-              </span>
-              {suggestion.meta ? (
-                <span className="flow-page__token-suggestion-meta">{suggestion.meta}</span>
-              ) : null}
-            </button>
-          ))}
-        </div>
-      ) : null}
+      <TokenSuggestionsDropdown
+        isFocused={isFocused}
+        loadingSuggestions={loadingSuggestions}
+        suggestions={suggestions}
+        suggestionLabel={suggestionLabel}
+        highlightedIndex={highlightedIndex}
+        onHighlight={setHighlightedIndex}
+        onSelect={selectSuggestion}
+      />
     </div>
   );
 }

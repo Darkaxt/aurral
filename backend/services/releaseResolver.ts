@@ -3,9 +3,16 @@ import type { LibraryAlbumsRow } from "../db/rows.ts";
 import createCache from "./apiClients/simpleCache.ts";
 import { getAlbumByMbid, isMetadataNotFoundError } from "./providers/metadataProvider.ts";
 import { invalidateLibraryQueryCache } from "./libraryQueryService.ts";
-import { readLibraryMetadata, type LibraryMetadata } from "./libraryMetadata.ts";
+import { type LibraryMetadata, readLibraryMetadata } from "./libraryMetadata.ts";
 import type { NormalizedAlbum, NormalizedRelease } from "./providers/metadataMappers.ts";
-import { listsEveryTrack, runningOrder, selectAlbumRelease } from "./providers/metadataRanking.ts";
+import {
+  compareReleaseQuality,
+  editionOrder,
+  getNormalizedText,
+  listsEveryTrack,
+  selectAlbumRelease,
+  tracksInOrder,
+} from "./providers/metadataRanking.ts";
 import type { DownloadTrackFields } from "./downloadUtils.ts";
 import { manifestIndexFor, releasesHolding, toReleaseManifest } from "./releaseManifest.ts";
 
@@ -37,13 +44,13 @@ export const MAX_RELEASE_WAITS = 30;
 const UNREACHABLE_TTL_SECONDS = RELEASE_WAIT_SECONDS / 2;
 const unreachableGroups = createCache<true>(UNREACHABLE_TTL_SECONDS, MAX_MANIFESTS);
 
-const libraryAlbumStmt = db.prepare<
-  [string, string, string],
-  Pick<LibraryAlbumsRow, "metadata_json">
->(
-  `SELECT metadata_json FROM library_albums
-   WHERE lower(release_group_mbid) = ? OR lower(mbid) = ?
-   ORDER BY lower(release_group_mbid) = ? DESC, id
+const libraryAlbumStmt = db.prepare<[string, string], Pick<LibraryAlbumsRow, "metadata_json">>(
+  `SELECT metadata_json FROM (
+     SELECT metadata_json, 1 AS priority, id FROM library_albums WHERE release_group_mbid = ?
+     UNION ALL
+     SELECT metadata_json, 0 AS priority, id FROM library_albums WHERE mbid = ?
+   )
+   ORDER BY priority DESC, id
    LIMIT 1`,
 );
 const replaceRequestedReleaseStmt = db.prepare(
@@ -68,8 +75,10 @@ export function clearReleaseManifests() {
 async function readGroup(groupMbid: string) {
   if (unreachableGroups.get(groupMbid)) return UNREACHABLE;
   try {
-    const group = await getAlbumByMbid(groupMbid, { withFallbackReleases: true });
-    return group?.releases?.length && (!group.id || id(group.id) === groupMbid) ? group : null;
+    const group = await getAlbumByMbid(groupMbid, {
+      withFallbackReleases: true,
+    });
+    return group.releases.length && (!group.id || id(group.id) === groupMbid) ? group : null;
   } catch (error) {
     if (isMetadataNotFoundError(error)) return null;
     unreachableGroups.set(groupMbid, true, UNREACHABLE_TTL_SECONDS);
@@ -86,7 +95,7 @@ function releaseById(
   group: NormalizedAlbum | null | undefined,
   releaseMbid: string | null | undefined,
 ) {
-  return (group?.releases || []).find((release) => id(release?.id) === id(releaseMbid)) || null;
+  return (group?.releases || []).find((release) => id(release.id) === id(releaseMbid)) || null;
 }
 
 function remember(manifest: ReleaseManifest) {
@@ -103,7 +112,7 @@ function manifestOf(group: NormalizedAlbum, release: NormalizedRelease | null | 
       ...manifest,
       groupReleaseMbids: group.releases
         .filter(listsEveryTrack)
-        .map((entry) => id(entry?.id))
+        .map((entry) => id(entry.id))
         .filter(Boolean),
     }
   );
@@ -162,7 +171,7 @@ export function attemptRelease(
 }
 
 function libraryAlbum(groupMbid: string) {
-  const row = libraryAlbumStmt.get(groupMbid, groupMbid, groupMbid);
+  const row = libraryAlbumStmt.get(groupMbid, groupMbid);
   return row ? readLibraryMetadata(row.metadata_json || "{}") : null;
 }
 
@@ -178,7 +187,11 @@ export function chooseRequestedRelease(
     requestedRelease = null,
     listedRelease = null,
     edition = "standard",
-  }: { requestedRelease?: string | null; listedRelease?: string | null; edition?: string } = {},
+  }: {
+    requestedRelease?: string | null;
+    listedRelease?: string | null;
+    edition?: string;
+  } = {},
 ) {
   const usable = (release: NormalizedRelease | null | undefined) =>
     release && listsEveryTrack(release) ? release : null;
@@ -197,7 +210,7 @@ export function chooseLibraryRelease(group: NormalizedAlbum) {
 }
 
 export function libraryRelease(group: NormalizedAlbum) {
-  const album = libraryAlbum(id(group?.id));
+  const album = libraryAlbum(id(group.id));
   return album ? albumEdition(group, album) : null;
 }
 
@@ -206,35 +219,88 @@ export function chooseAlbumEdition(group: NormalizedAlbum, releaseMbid: string |
   const release = releaseById(group, releaseMbid);
   return release && listsEveryTrack(release) ? release : chooseLibraryRelease(group);
 }
-
 const isOfficial = (release: NormalizedRelease) =>
   String(release.status || "").toLowerCase() === "official";
 
+const isPseudoRelease = (release: NormalizedRelease) =>
+  String(release.status || "").toLowerCase() === "pseudo-release";
+
+function editionGroupKey(release: NormalizedRelease) {
+  return isPseudoRelease(release) ? `pseudo:${release.id}` : editionOrder(release);
+}
+
+function earliestReleaseDate(releases: NormalizedRelease[]) {
+  return releases.reduce<string | null>(
+    (earliest, entry) =>
+      entry.releaseDate && (!earliest || entry.releaseDate < earliest)
+        ? entry.releaseDate
+        : earliest,
+    null,
+  );
+}
+
+function pickEditionRelease(releases: NormalizedRelease[]) {
+  return releases.reduce((best, entry) => {
+    const quality = compareReleaseQuality(entry, best);
+    if (quality !== 0) return quality < 0 ? entry : best;
+    return (entry.releaseDate || "9999") < (best.releaseDate || "9999") ? entry : best;
+  });
+}
+
 // An album's editions are the tracklists its releases list in full, the
-// official ones when it has any: pressings with the same running order are
-// one edition. The standard edition comes first, then the rest by date.
-export function albumEditions(group: NormalizedAlbum) {
+// official and pseudo-release ones when it has any: official pressings with
+// the same running order are one edition, while each pseudo-release stays
+// selectable. The standard edition comes first, then the rest by date.
+function layoutSignature(release: NormalizedRelease) {
+  return tracksInOrder(release)
+    .map(
+      (track) =>
+        `${track.mediumNumber || 1}:${
+          track.trackPosition || track.trackNumber || 0
+        }:${getNormalizedText(track.title)}`,
+    )
+    .join("\n");
+}
+
+export function albumEditions(
+  group: NormalizedAlbum,
+  currentLibraryRelease: NormalizedRelease | null = null,
+) {
   const standard = selectAlbumRelease(group);
   const whole = group.releases.filter(listsEveryTrack);
-  const official = whole.filter(isOfficial);
-  const standardOrder = standard ? runningOrder(standard) : null;
-  const pressings = Map.groupBy(official.length ? official : whole, runningOrder);
-  const editions = [...pressings].map(([order, releases]) => {
-    const isStandard = order === standardOrder;
+  const selectable = whole.filter((release) => isOfficial(release) || isPseudoRelease(release));
+  const pressings = Map.groupBy(selectable.length ? selectable : whole, editionGroupKey);
+  const editions = [...pressings].map(([, releases]) => {
     const release =
-      (isStandard && standard) ||
-      releases.reduce((earliest, entry) =>
-        (entry.releaseDate || "9999") < (earliest.releaseDate || "9999") ? entry : earliest,
-      );
+      standard && releases.some((entry) => entry.id === standard.id)
+        ? standard
+        : pickEditionRelease(releases);
+    const isStandard = release === standard;
     return {
       id: release.id,
-      name: isStandard ? "Standard" : editionName(group, release),
-      date: release.releaseDate,
+      name: isStandard ? "Standard" : editionName(group, release, releases),
+      date: earliestReleaseDate(releases) ?? release.releaseDate,
       trackCount: release.tracks.length,
-      order,
+      order: editionOrder(release),
+      layout: layoutSignature(release),
       isStandard,
     };
   });
+  if (
+    currentLibraryRelease &&
+    listsEveryTrack(currentLibraryRelease) &&
+    !editionOf(editions, currentLibraryRelease)
+  ) {
+    editions.push({
+      id: currentLibraryRelease.id,
+      name: editionName(group, currentLibraryRelease),
+      date: currentLibraryRelease.releaseDate,
+      trackCount: currentLibraryRelease.tracks.length,
+      order: editionOrder(currentLibraryRelease),
+      layout: layoutSignature(currentLibraryRelease),
+      isStandard: false,
+    });
+  }
   return editions.sort(
     (left, right) =>
       Number(right.isStandard) - Number(left.isStandard) ||
@@ -247,17 +313,43 @@ export function editionOf(
   editions: ReturnType<typeof albumEditions>,
   release: NormalizedRelease | null | undefined,
 ) {
-  const order = release && runningOrder(release);
-  return editions.find((edition) => edition.order === order) || null;
+  if (!release) return null;
+  const exact = editions.find((edition) => edition.id === release.id);
+  if (exact) return exact;
+  const order = editionOrder(release);
+  const layout = layoutSignature(release);
+  return editions.find((edition) => edition.order === order && edition.layout === layout) || null;
 }
 
-function editionName(group: NormalizedAlbum, release: NormalizedRelease) {
+function cleanEditionLabel(value: string) {
+  const trimmed = value.replace(/^[\s.:/|–—([-]+|[\s)\]]+$/g, "").trim();
+  return /[\p{L}\p{N}]/u.test(trimmed) ? trimmed : "";
+}
+
+function releaseTitleLabel(group: NormalizedAlbum, release: NormalizedRelease) {
   const title = release.title.trim();
   const named = title.toLowerCase().startsWith(group.title.toLowerCase())
     ? title.slice(group.title.length)
     : title;
-  const name = named.replace(/^[\s:/([-]+|[\s)\]]+$/g, "") || release.disambiguation;
-  return name ? name[0]!.toUpperCase() + name.slice(1) : "Alternate edition";
+  return cleanEditionLabel(named);
+}
+
+function editionName(
+  group: NormalizedAlbum,
+  release: NormalizedRelease,
+  pressings: NormalizedRelease[] = [release],
+) {
+  const name =
+    releaseTitleLabel(group, release) ||
+    pressings.map((entry) => releaseTitleLabel(group, entry)).find(Boolean) ||
+    cleanEditionLabel(release.disambiguation) ||
+    pressings.map((entry) => cleanEditionLabel(entry.disambiguation)).find(Boolean);
+  const base = name ? name.charAt(0).toUpperCase() + name.slice(1) : "";
+  if (isPseudoRelease(release)) {
+    if (!base) return "Pseudo-Release";
+    return /pseudo[-\s]?release/i.test(base) ? base : `${base} (Pseudo-Release)`;
+  }
+  return base || "Alternate edition";
 }
 
 export function albumEdition(group: NormalizedAlbum, album: LibraryMetadata) {
@@ -292,8 +384,8 @@ function holdingRelease(group: NormalizedAlbum, job: ResolverJob) {
 // lists only part of, is chosen again, and a Library album that asked for it
 // asks for the new choice from then on.
 export async function resolveReleaseManifest(job: ResolverJob) {
-  const groupMbid = id(job?.albumMbid);
-  if (!groupMbid || !String(job?.trackName || "").trim()) return null;
+  const groupMbid = id(job.albumMbid);
+  if (!groupMbid || !String(job.trackName || "").trim()) return null;
   const group = await loadGroup(groupMbid);
   if (!group) return null;
 
@@ -317,18 +409,31 @@ export async function resolveReleaseManifest(job: ResolverJob) {
   return manifest;
 }
 
-function chooseRelease(group: NormalizedAlbum, groupMbid: string, job: ResolverJob) {
-  const album = libraryAlbum(groupMbid);
+function fallbackReleaseCandidates(
+  group: NormalizedAlbum,
+  album: ReturnType<typeof libraryAlbum>,
+  libraryJob: boolean,
+  hasRequested: boolean,
+) {
   const edition = album?.edition === "expanded" ? "expanded" : "standard";
-  const requested = releaseById(group, album?.requestedRelease);
-  if (isLibraryJob(job) && requested && listsEveryTrack(requested))
-    return holding(group, requested, job);
+  return [
+    album && (libraryJob || hasRequested) ? albumEdition(group, album) : null,
+    selectAlbumRelease(group, {
+      edition: libraryJob ? edition : "standard",
+    }),
+  ];
+}
 
-  const candidates = [
-    album && (isLibraryJob(job) || requested) ? albumEdition(group, album) : null,
-    selectAlbumRelease(group, { edition: isLibraryJob(job) ? edition : "standard" }),
-  ].filter(Boolean);
-  for (const release of candidates) {
+function chooseRelease(group: NormalizedAlbum, groupMbid: string, job: ResolverJob) {
+  const libraryJob = isLibraryJob(job);
+  const album = libraryAlbum(groupMbid);
+  const requested = releaseById(group, album?.requestedRelease);
+  if (libraryJob && requested && listsEveryTrack(requested)) {
+    return holding(group, requested, job);
+  }
+
+  for (const release of fallbackReleaseCandidates(group, album, libraryJob, Boolean(requested))) {
+    if (!release) continue;
     const manifest = holding(group, release, job);
     if (manifest) return manifest;
   }

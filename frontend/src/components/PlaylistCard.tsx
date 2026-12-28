@@ -1,74 +1,267 @@
-import { useState, type ReactNode } from "react";
-import ArtworkImage from "./ArtworkImage";
-import { Check, ListMusic, RefreshCw } from "./icons";
-import RouteLink from "./RouteLink";
+import { useTasteMenuItem } from "../hooks/useTasteMenuItem";
+import { playlistTasteKey } from "../../../lib/tasteProfile.ts";
+import { browsePlaylistSource, playlistSourceIdentity } from "../../../lib/browsePlaylists.ts";
+import { useCatalogFavorite, type CatalogFavorite } from "../hooks/useCatalogFavorites";
+import type { ComponentProps, ReactNode } from "react";
+import { useShareMenuItem } from "../hooks/useShareAction";
+import { usePlaylistPluginActions } from "../hooks/usePluginActions";
+import type { CatalogPlayback } from "../hooks/useCatalogPlayback";
+import { flowPath, playlistPath } from "../navigation/playlistPaths";
+import type { Flow, PlaylistStatus, StaticPlaylist } from "../utils/playlistStats";
+import { flowPlaybackCounts } from "../utils/trackAvailability";
+import {
+  getImportedProviderLabel,
+  playlistPlaybackDetail,
+  getImportedProviderLogo,
+} from "../pages/playlists/playlistPageUtils";
+import { ListMusic } from "./icons";
+import type { FavoriteControl } from "./FavoriteButton";
+import { groupMenuItems, type LibraryMenuItem } from "./LibraryItemMenu";
+import { MusicCard, type MusicLink } from "./MusicCard";
+import { ReleaseCoverImage } from "./ReleaseCoverImage";
 import Tooltip from "./Tooltip";
-import { artworkHoverTint } from "../utils/imageColors.ts";
 
-export function ClaimBadge({ claim }: { claim: "synced" | "saved" }) {
-  const label = claim === "synced" ? "Synced to your playlists" : "In your playlists";
-  const Icon = claim === "synced" ? RefreshCw : Check;
+export function PlaylistCard({
+  name,
+  link,
+  artworkUrl,
+  playback,
+  detail,
+  badge,
+  favorite,
+  sync,
+  flow,
+  items = [],
+  row,
+}: {
+  name: string;
+  link: NonNullable<MusicLink>;
+  artworkUrl?: string | null;
+  playback: ReturnType<CatalogPlayback>;
+  detail: ReactNode;
+  badge?: ReactNode;
+  favorite?: FavoriteControl;
+  sync?: LibraryMenuItem;
+  flow?: boolean;
+  items?: LibraryMenuItem[];
+  row?: boolean;
+}) {
+  return (
+    <MusicCard
+      kind="playlist"
+      row={row}
+      name={name}
+      link={link}
+      artwork={
+        <ReleaseCoverImage
+          src={artworkUrl}
+          alt=""
+          loading="lazy"
+          placeholder={
+            <span className="artist-media-placeholder--discover">
+              <ListMusic className="artist-icon-lg" aria-hidden="true" />
+            </span>
+          }
+        />
+      }
+      detail={detail}
+      badge={badge}
+      playback={playback}
+      favorite={favorite}
+      menu={{ items: playlistMenuItems({ link, playback, sync, flow, items }) }}
+    />
+  );
+}
+
+export function playlistMenuItems({
+  link,
+  playback,
+  sync,
+  flow,
+  items = [],
+}: Pick<ComponentProps<typeof PlaylistCard>, "link" | "playback" | "sync" | "flow" | "items">) {
+  return groupMenuItems(playback?.items ?? [], [
+    sync,
+    { id: "open", label: flow ? "Open flow" : "Open playlist", icon: ListMusic, ...link },
+    ...items,
+  ]);
+}
+
+type LibraryPlaylist = Pick<StaticPlaylist, "id" | "name"> &
+  Partial<Pick<StaticPlaylist, "importSource" | "recordHistory" | "trackCount">>;
+
+export function useFlowItems(id: string) {
+  const tasteItem = useTasteMenuItem();
+  const plugins = usePlaylistPluginActions(id);
+  return groupMenuItems([tasteItem(playlistTasteKey({ type: "flow", id })), ...plugins]);
+}
+
+export function useLibraryPlaylistItems({ id, name, importSource }: LibraryPlaylist) {
+  const tasteItem = useTasteMenuItem();
+  const source = playlistSourceIdentity(browsePlaylistSource(importSource) ?? { id });
+  const plugins = usePlaylistPluginActions(id);
+  const share = useShareMenuItem();
+  return groupMenuItems([
+    tasteItem(playlistTasteKey(source)),
+    share({ kind: "playlist", playlistId: id, title: name }, name),
+    ...plugins,
+  ]);
+}
+
+export function libraryPlaylistMenu({
+  playlist,
+  stats,
+  playbackFor,
+}: {
+  playlist: LibraryPlaylist;
+  stats?: PlaylistStatus["staticPlaylistStats"][string];
+  playbackFor: CatalogPlayback;
+}) {
+  const { id, name, recordHistory, trackCount } = playlist;
+  const source = browsePlaylistSource(playlist.importSource);
+  const previewOnly = Boolean(
+    playlist.importSource &&
+    stats &&
+    !stats.done &&
+    stats.pending + stats.downloading + stats.failed > 0,
+  );
+  return {
+    name,
+    link: { to: playlistPath(id) },
+    playback:
+      stats?.done || previewOnly
+        ? playbackFor({
+            kind: "library-playlist",
+            id,
+            name,
+            recordHistory,
+            previewOnly,
+            catalog: source,
+            imported: Boolean(playlist.importSource),
+          })
+        : null,
+    favoriteItem: source ? ({ kind: "playlist", ...source, name, trackCount } as const) : null,
+  };
+}
+
+export function flowMenu({
+  flow,
+  stats,
+  playbackFor,
+}: {
+  flow: Pick<Flow, "id" | "name"> & Partial<Pick<Flow, "recordHistory">>;
+  stats?: PlaylistStatus["flowStats"][string];
+  playbackFor: CatalogPlayback;
+}) {
+  const { id, name, recordHistory } = flow;
+  const counts = stats && flowPlaybackCounts(stats);
+  const playable = counts && (counts.full > 0 || counts.previews > 0) ? counts : null;
+  return {
+    name,
+    link: { to: flowPath(id) },
+    counts: playable,
+    playback: playable
+      ? playbackFor({
+          kind: "library-playlist",
+          id,
+          name,
+          recordHistory,
+          flow: true,
+          previewOnly: !playable.full,
+        })
+      : null,
+  };
+}
+
+function SyncedBadge({ importSource }: { importSource: StaticPlaylist["importSource"] }) {
+  if (!importSource?.syncEnabled) return null;
+  const logo = getImportedProviderLogo(importSource.provider);
+  if (!logo) return null;
+  const label = `Synced from ${getImportedProviderLabel(importSource.provider)}`;
   return (
     <Tooltip content={label}>
-      <span className="playlist-card__claim" role="img" aria-label={label} tabIndex={0}>
-        <Icon strokeWidth={2.5} aria-hidden="true" />
+      <span className="playlists-page__synced" role="img" aria-label={label} tabIndex={0}>
+        <img className="playlists-page__synced-logo" src={logo} alt="" aria-hidden="true" />
       </span>
     </Tooltip>
   );
 }
 
-export default function PlaylistCard({
-  to,
-  state,
-  name,
+function SyncedPlaylistCard({
+  item,
+  ...props
+}: ComponentProps<typeof PlaylistCard> & { item: Extract<CatalogFavorite, { kind: "playlist" }> }) {
+  const favorite = useCatalogFavorite(item);
+  return <PlaylistCard {...props} favorite={favorite} />;
+}
+
+export function LibraryPlaylistCard({
+  playlist,
   artworkUrl,
-  meta,
-  claim,
+  detail,
+  playbackFor,
+  stats,
+  row,
 }: {
-  to: string;
-  state?: unknown;
-  name: string;
-  artworkUrl: string | null;
-  meta: ReactNode;
-  claim?: "synced" | "saved";
+  playlist: LibraryPlaylist;
+  artworkUrl?: string | null;
+  detail: ReactNode;
+  playbackFor: CatalogPlayback;
+  stats?: PlaylistStatus["staticPlaylistStats"][string];
+  row?: boolean;
 }) {
-  const [failedArtwork, setFailedArtwork] = useState(false);
+  const items = useLibraryPlaylistItems(playlist);
+  const { favoriteItem, ...menu } = libraryPlaylistMenu({ playlist, stats, playbackFor });
+  const props = {
+    ...menu,
+    artworkUrl,
+    detail,
+    row,
+    badge: playlist.importSource && <SyncedBadge importSource={playlist.importSource} />,
+    items,
+  };
+  return favoriteItem ? (
+    <SyncedPlaylistCard {...props} item={favoriteItem} />
+  ) : (
+    <PlaylistCard {...props} />
+  );
+}
+
+export function FlowPlaylistCard({
+  flow,
+  stats,
+  artworkUrl,
+  playbackFor,
+  context,
+  row,
+}: {
+  row?: boolean;
+  flow: Pick<Flow, "id" | "name"> & Partial<Pick<Flow, "recordHistory">>;
+  stats?: PlaylistStatus["flowStats"][string];
+  context?: { recipe: string; status: ReactNode };
+  artworkUrl?: string | null;
+  playbackFor: CatalogPlayback;
+}) {
+  const items = useFlowItems(flow.id);
+  const { counts, ...menu } = flowMenu({ flow, stats, playbackFor });
+  const summary = counts && playlistPlaybackDetail(counts, true);
+  const detail = context ? (
+    <span className="flows-list__detail">
+      {summary && <span className="flows-list__summary">{summary}</span>}
+      <span className="flows-list__recipe">{context.recipe}</span>
+      <span className="flows-list__status">{context.status}</span>
+    </span>
+  ) : (
+    <>Flow{summary && <> · {summary}</>}</>
+  );
   return (
-    <div className="artist-discover-shelf-card">
-      <div
-        className="artist-discover-card artist-discover-card--playlist"
-        data-artwork-scope
-        {...artworkHoverTint}
-      >
-        <div className="artist-discover-card__cover" data-artwork>
-          {artworkUrl && !failedArtwork ? (
-            <ArtworkImage
-              src={artworkUrl}
-              alt=""
-              className="artist-discover-card__image"
-              loading="lazy"
-              onError={() => setFailedArtwork(true)}
-            />
-          ) : (
-            <div className="artist-media-placeholder--discover">
-              <ListMusic className="artist-icon-lg" aria-hidden="true" />
-            </div>
-          )}
-          {claim && <ClaimBadge claim={claim} />}
-        </div>
-        <div className="artist-discover-card__content">
-          <div className="artist-discover-card__text">
-            <RouteLink to={to} state={state} className="card-link" aria-label={`Open ${name}`}>
-              <div className="artist-card-title-row--discover">
-                <Tooltip content={name}>
-                  <span className="artist-card-title--discover">{name}</span>
-                </Tooltip>
-              </div>
-            </RouteLink>
-            {meta ? <p className="artist-card-meta--discover">{meta}</p> : null}
-          </div>
-        </div>
-      </div>
-    </div>
+    <PlaylistCard
+      {...menu}
+      flow
+      row={row || Boolean(context)}
+      artworkUrl={artworkUrl}
+      detail={detail}
+      items={items}
+    />
   );
 }

@@ -1,5 +1,10 @@
 import { useState, type ComponentProps } from "react";
-import { imageSizes, originalImage, type ImageSize } from "../../../lib/imageSizes.ts";
+import {
+  imageSizes,
+  originalImage,
+  preferredImage,
+  type ImageSize,
+} from "../../../lib/imageSizes.ts";
 
 type ImageProps = ComponentProps<"img">;
 
@@ -23,6 +28,8 @@ function ThumbnailImage({ src, variants, sizes, loading, onError, ...props }: Th
   const preview = variants[0]?.url ?? src;
   const original = originalImage(src);
 
+  const previewSizes = loading === "lazy" ? `auto, ${sizes}` : sizes;
+
   return (
     <img
       {...props}
@@ -32,7 +39,7 @@ function ThumbnailImage({ src, variants, sizes, loading, onError, ...props }: Th
           ? undefined
           : variants.map((variant) => `${variant.url} ${variant.width}w`).join(", ")
       }
-      sizes={previewFailed ? undefined : loading === "lazy" ? `auto, ${sizes}` : sizes}
+      sizes={previewFailed ? undefined : previewSizes}
       loading={loading}
       onError={(event) => {
         if (!previewFailed && event.currentTarget.currentSrc !== original) {
@@ -47,15 +54,16 @@ function ThumbnailImage({ src, variants, sizes, loading, onError, ...props }: Th
 
 function DirectImage({ src, onError, ...props }: ImageProps & { src: string }) {
   const [fallbackUsed, setFallbackUsed] = useState(false);
+  const preferred = preferredImage(src);
   const original = originalImage(src);
-  const currentSrc = fallbackUsed ? original : src;
+  const currentSrc = fallbackUsed ? original : preferred;
 
   return (
     <img
       {...props}
       src={currentSrc}
       onError={(event) => {
-        if (!fallbackUsed && original !== src) {
+        if (!fallbackUsed && original !== preferred) {
           setFallbackUsed(true);
           return;
         }
@@ -71,6 +79,7 @@ export default function ArtworkImage({
   sizes = "200px",
   loading = "lazy",
   decoding = "async",
+  referrerPolicy = "no-referrer",
   ...props
 }: ArtworkImageProps) {
   const variants = thumbnail ? imageSizes(src) : [];
@@ -84,6 +93,7 @@ export default function ArtworkImage({
         sizes={sizes}
         loading={loading}
         decoding={decoding}
+        referrerPolicy={referrerPolicy}
       />
     );
   }
@@ -96,6 +106,7 @@ export default function ArtworkImage({
       sizes={props.srcSet ? sizes : undefined}
       loading={loading}
       decoding={decoding}
+      referrerPolicy={referrerPolicy}
     />
   );
 }

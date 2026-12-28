@@ -6,17 +6,28 @@ import {
   setupIsolatedBackend,
 } from "../helpers/backendTestHarness.ts";
 import { createFakeNavidrome } from "../helpers/fakeNavidrome.ts";
+import { signedInAs } from "../helpers/honoApp.ts";
+import type { RequestUser } from "../../backend/middleware/requestUser.ts";
 
-const [state, { db }, { userOps }, servers, { getPlayHistory }, plex, libraryStore] =
-  await setupIsolatedBackend(
-    "history-servers",
-    () => import("../../backend/config/db-sqlite.ts"),
-    () => import("../../backend/db/helpers/index.ts"),
-    () => import("../../backend/services/historyServers.ts"),
-    () => import("../../backend/services/playEventService.ts"),
-    () => import("../../backend/services/plex.ts"),
-    () => import("../../backend/services/libraryMediaStore.ts"),
-  );
+const [
+  state,
+  { db },
+  { userOps },
+  servers,
+  { getPlayHistory },
+  plex,
+  libraryStore,
+  { default: historyServersRoute },
+] = await setupIsolatedBackend(
+  "history-servers",
+  () => import("../../backend/config/db-sqlite.ts"),
+  () => import("../../backend/db/helpers/index.ts"),
+  () => import("../../backend/services/historyServers.ts"),
+  () => import("../../backend/services/playEventService.ts"),
+  () => import("../../backend/services/plex.ts"),
+  () => import("../../backend/services/libraryMediaStore.ts"),
+  () => import("../../backend/routes/historyServers.ts"),
+);
 
 const originalFetch = globalThis.fetch;
 const DAY = 24 * 60 * 60;
@@ -48,7 +59,7 @@ const importedPlays = () =>
     )
     .all(userId);
 
-test("Navidrome plays import once, stay out of the app's play list, and leave on disconnect", async () => {
+test("Navidrome plays import once, stay out of the app's play list, and stay on disconnect unless deleted", async () => {
   const now = Math.floor(Date.now() / 1000);
   const navidrome = createFakeNavidrome({
     songs: [{ id: "song-1", title: "Roygbiv", artist: "Boards of Canada", duration: 151 }],
@@ -79,6 +90,14 @@ test("Navidrome plays import once, stay out of the app's play list, and leave on
   assert.equal(servers.listHistoryServers(userId)[0]?.plays, 2);
 
   await servers.disconnectHistoryServer(userId, "navidrome");
+  assert.equal(importedPlays().length, 2);
+  assert.deepEqual(servers.listHistoryServers(userId), []);
+
+  await servers.connectHistoryServer(userId, "navidrome", { ...connection, secret: "password" });
+  assert.deepEqual(await servers.syncHistoryServer(userId, "navidrome"), { imported: 0 });
+  assert.equal(importedPlays().length, 2);
+
+  await servers.disconnectHistoryServer(userId, "navidrome", { deletePlays: true });
   assert.deepEqual(importedPlays(), []);
   assert.deepEqual(servers.listHistoryServers(userId), []);
 });
@@ -199,6 +218,38 @@ test("Navidrome favorites become the user's stars by MusicBrainz ID or name, and
       )
       .get(userId)?.stars,
     4,
+  );
+});
+
+test("a Navidrome too old to export listening history says so and keeps the error visible", async () => {
+  const navidrome = createFakeNavidrome({ scrobbleHistory: false });
+  globalThis.fetch = navidrome.fetch;
+  await servers.connectHistoryServer(userId, "navidrome", {
+    url: "http://navidrome.test",
+    username: "listener",
+    secret: "password",
+  });
+
+  await assert.rejects(
+    servers.syncHistoryServer(userId, "navidrome"),
+    (error: unknown) =>
+      error instanceof servers.HistoryServerUnsupportedError &&
+      /GET \/api\/scrobble returned 404/.test(error.message) &&
+      /0\.64\.0 or newer/.test(error.message),
+  );
+  assert.deepEqual(importedPlays(), []);
+  assert.match(servers.listHistoryServers(userId)[0]?.lastError ?? "", /0\.64\.0 or newer/);
+});
+
+test("an unsupported history server fails its sync job instead of retrying", async () => {
+  const { resolveSystemTaskRetry } = await import("../../backend/services/systemTaskWorker.ts");
+  assert.deepEqual(resolveSystemTaskRetry(new servers.HistoryServerUnsupportedError("Too old")), {
+    action: "fail",
+    message: "Too old",
+  });
+  assert.equal(
+    resolveSystemTaskRetry(new servers.HistoryServerError("Navidrome history is unavailable")),
+    undefined,
   );
 });
 
@@ -376,4 +427,188 @@ test("a disconnect during an import keeps the imported plays removed", async () 
   assert.deepEqual(await servers.syncHistoryServer(userId, "navidrome"), { imported: 0 });
   assert.deepEqual(importedPlays(), []);
   assert.deepEqual(servers.listHistoryServers(userId), []);
+});
+
+test("admins configure the Navidrome/Jellyfin server URL and regular users connect their own account against it (#2483)", async () => {
+  const adminUser = userOps.createUser("admin", "hash", "admin")!;
+  const regularAccount: RequestUser = {
+    id: userId,
+    username: "listener",
+    role: "user",
+    permissions: {},
+  };
+  const adminAccount: RequestUser = {
+    id: adminUser.id,
+    username: "admin",
+    role: "admin",
+    permissions: {},
+  };
+  let currentUser: RequestUser = regularAccount;
+  const app = signedInAs(() => currentUser).route("/", historyServersRoute);
+
+  const outbound: string[] = [];
+  const navidrome = createFakeNavidrome({
+    songs: [{ id: "song-1", title: "Roygbiv", artist: "Boards of Canada" }],
+    scrobbles: [
+      { id: 1, mediaFileId: "song-1", submissionTime: Math.floor(Date.now() / 1000) - 60 },
+    ],
+  });
+  globalThis.fetch = async (input, init) => {
+    outbound.push(input instanceof Request ? input.url : String(input));
+    return navidrome.fetch(input, init);
+  };
+
+  assert.equal(
+    (
+      await historyServersRoute.request("/history-servers/navidrome/server", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: "http://navidrome.test" }),
+      })
+    ).status,
+    401,
+  );
+  assert.equal(
+    (await historyServersRoute.request("/history-servers/navidrome/server", { method: "DELETE" }))
+      .status,
+    401,
+  );
+
+  assert.equal(
+    (
+      await app.request("/history-servers/navidrome/server", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: "http://127.0.0.1:4533" }),
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (await app.request("/history-servers/navidrome/server", { method: "DELETE" })).status,
+    403,
+  );
+  assert.equal(
+    (
+      await app.request("/history-servers/navidrome", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          url: "http://169.254.169.254",
+          username: "listener",
+          secret: "password",
+        }),
+      })
+    ).status,
+    403,
+  );
+  assert.equal(outbound.length, 0);
+
+  assert.equal(
+    (
+      await app.request("/history-servers/navidrome", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: "listener", secret: "password" }),
+      })
+    ).status,
+    400,
+  );
+  assert.equal(outbound.length, 0);
+
+  currentUser = adminAccount;
+  const saveServer = await app.request("/history-servers/navidrome/server", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ url: "http://navidrome.test" }),
+  });
+  assert.equal(saveServer.status, 200);
+
+  const adminListing = await (await app.request("/history-servers")).json();
+  assert.deepEqual(adminListing.configured.navidrome, {
+    configured: true,
+    url: "http://navidrome.test",
+  });
+
+  currentUser = regularAccount;
+  const userListing = await (await app.request("/history-servers")).json();
+  assert.deepEqual(userListing.configured.navidrome, { configured: true, url: null });
+
+  const connect = await app.request("/history-servers/navidrome", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username: "listener", secret: "password" }),
+  });
+  assert.equal(connect.status, 200);
+  const connectedBody = await connect.json();
+  assert.equal(connectedBody.server.username, "listener");
+  assert.equal(connectedBody.server.url, "");
+  assert.ok(outbound.length > 0);
+  assert.ok(outbound.every((target) => target.startsWith("http://navidrome.test/")));
+
+  assert.deepEqual(await servers.syncHistoryServer(userId, "navidrome"), { imported: 1 });
+
+  const update = await app.request("/history-servers/navidrome", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username: "listener" }),
+  });
+  assert.equal(update.status, 200);
+
+  currentUser = adminAccount;
+  assert.equal(
+    (
+      await app.request("/history-servers/navidrome/server", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: "http://navidrome-next.test" }),
+      })
+    ).status,
+    200,
+  );
+  await assert.rejects(servers.syncHistoryServer(userId, "navidrome"), /server changed/i);
+
+  outbound.length = 0;
+  currentUser = regularAccount;
+  const reconnectWithoutSecret = await app.request("/history-servers/navidrome", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username: "listener" }),
+  });
+  assert.equal(reconnectWithoutSecret.status, 400);
+  assert.equal(outbound.length, 0);
+
+  currentUser = adminAccount;
+  assert.equal(
+    (await app.request("/history-servers/navidrome/server", { method: "DELETE" })).status,
+    204,
+  );
+  await assert.rejects(servers.syncHistoryServer(userId, "navidrome"), /isn't configured/i);
+});
+
+test("an existing admin Navidrome connection makes the server URL available to regular users until removed", async () => {
+  const adminUser = userOps.createUser("admin", "hash", "admin")!;
+  const navidrome = createFakeNavidrome();
+  globalThis.fetch = navidrome.fetch;
+  await servers.connectHistoryServer(adminUser.id, "navidrome", {
+    url: "http://navidrome.legacy.test",
+    username: "admin",
+    secret: "password",
+  });
+
+  const app = signedInAs({
+    id: userId,
+    username: "listener",
+    role: "user",
+    permissions: {},
+  }).route("/", historyServersRoute);
+  const listing = await (await app.request("/history-servers")).json();
+  assert.deepEqual(listing.configured.navidrome, { configured: true, url: null });
+
+  const connect = await app.request("/history-servers/navidrome", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username: "listener", secret: "password" }),
+  });
+  assert.equal(connect.status, 200);
 });

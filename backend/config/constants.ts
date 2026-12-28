@@ -9,6 +9,7 @@ export const isVerboseConsoleEnabled = (env = process.env) =>
       .toLowerCase(),
   );
 
+export const audioAnalysisEnabled = process.env.AURRAL_AUDIO_ANALYSIS !== "0";
 export const MUSICBRAINZ_API = "https://musicbrainz.org/ws/2";
 export const DEFAULT_METADATA_BASE_URL = "https://data.aurral.org";
 export const LISTENBRAINZ_API = "https://api.listenbrainz.org";
@@ -19,7 +20,7 @@ export const APP_VERSION = resolveAppVersion({
 });
 export const DATE_TIME_FORMATS = ["browser", "day-first", "year-first"];
 export const normalizeDateTimeFormat = (value: string | null | undefined): string =>
-  DATE_TIME_FORMATS.includes(value as string) ? (value as string) : "browser";
+  value && DATE_TIME_FORMATS.includes(value) ? value : "browser";
 
 export const defaultData = {
   settings: {
@@ -81,14 +82,6 @@ export const defaultData = {
         bitrate: 9,
         priority: 15,
       },
-      ticketmaster: {
-        apiKey: "",
-        searchRadiusMiles: 250,
-      },
-      news: {
-        enabled: true,
-        feeds: [],
-      },
       metadata: {
         baseUrl: "",
       },
@@ -99,13 +92,6 @@ export const defaultData = {
       localNetworkBypass: {
         enabled: false,
       },
-    },
-    inbox: {
-      releases: true,
-      shows: true,
-      news: true,
-      recommendedNews: false,
-      discoveries: true,
     },
   },
 };

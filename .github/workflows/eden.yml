@@ -4,6 +4,31 @@ on:
   pull_request:
     paths:
       - "eden/**"
+      - "backend/routes/historyServers.ts"
+      - "backend/routes/scrobbling.ts"
+      - "backend/services/notification*.ts"
+      - "backend/services/usenet*.ts"
+      - "backend/services/lidarr*.ts"
+      - "backend/services/apiClients/listenbrainz.ts"
+      - "backend/services/scrobbleConnectionStore.ts"
+      - "backend/services/historyServers.ts"
+      - "backend/services/koitoClient.ts"
+      - "backend/services/playEventService.ts"
+      - "backend/services/prowlarrClient.ts"
+      - "backend/routes/auth.ts"
+      - "backend/routes/sso.ts"
+      - "backend/routes/plugins.ts"
+      - "backend/routes/settings/**"
+      - "backend/services/*[Aa]uth*.ts"
+      - "backend/services/plugins/**"
+      - "backend/services/download*/**"
+      - "backend/services/download*.ts"
+      - "backend/services/slskd*.ts"
+      - "backend/services/qbittorrent*.ts"
+      - "backend/services/nzbget*.ts"
+      - "backend/services/sabnzbd*.ts"
+      - "backend/services/ytdlp*.ts"
+      - "hub/src/**"
       - ".github/workflows/eden.yml"
   schedule:
     - cron: "0 7 * * *"
@@ -25,19 +50,41 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - uses: ./.github/actions/install-ffmpeg
 
-      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+      - uses: voidzero-dev/setup-vp@18364cd6654b7cbd8e66ce9e864c858e19681f28 # v1.23.1
         with:
           node-version-file: .nvmrc
           cache: true
+          cache-toolchain: true
           run-install: |
             - args: ["--frozen-lockfile"]
 
-      - run: vp run eden test
+      - run: pnpm exec playwright install --only-shell chromium
 
-      - if: failure()
+      - name: Run journeys
         run: |
-          tail -n 200 .eden/aurral/logs/aurral.log || true
-          docker compose ls
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]] || ! git diff --quiet HEAD^1 HEAD -- eden .github/workflows/eden.yml; then
+            vp run eden test
+            exit 0
+          fi
+          services=()
+          changed() { ! git diff --quiet HEAD^1 HEAD -- "$@"; }
+          if changed backend/routes/{auth,sso}.ts backend/services/'*[Aa]uth*'; then services+=(--with sso); fi
+          if changed backend/routes/plugins.ts backend/services/plugins 'backend/services/lidarr*'; then services+=(--with "plugins,lidarr"); fi
+          if changed backend/{routes,services}/historyServers.ts; then services+=(--with "navidrome,jellyfin"); fi
+          if changed backend/routes/scrobbling.ts backend/services/{playEventService,koitoClient,scrobbleConnectionStore,apiClients/listenbrainz}.ts; then services+=(--with koito); fi
+          if changed 'backend/services/notification*'; then services+=(--with "webhooks,gotify"); fi
+          if changed 'backend/services/usenet*'; then services+=(--with "nzbget,sabnzbd"); fi
+          if changed backend/routes/settings backend/services/{download,prowlarr}'*'; then
+            services+=(--with "slskd,qbittorrent,nzbget,sabnzbd,plugins,webhooks,gotify,lidarr")
+          else
+            for client in slskd qbittorrent nzbget sabnzbd; do
+              if changed "backend/services/$client*"; then services+=(--with "$client"); fi
+            done
+          fi
+          if changed hub; then services+=(--with hub); fi
+          if (( ${#services[@]} == 0 )); then services+=(--core); fi
+          vp run eden test "${services[@]}"

@@ -1,15 +1,33 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, test } from "vite-plus/test";
 import {
+  approveConnectLink,
+  approveConnectLinkErrorMessage,
   completeConnectCallback,
   connectAddressFromHash,
   consumeHostedLoginNotice,
   exchangeServerSession,
   fetchConnectServers,
+  normalizeConnectReturnTo,
   readConnectSession,
+  removeConnectServer,
   setHostedLoginNotice,
+  sha256Base64Url,
+  signInWithDesktop,
   writeConnectSession,
 } from "../../frontend/src/hosted/connectAuth.ts";
+import {
+  findMatchingLanServer,
+  resolveServerConnection,
+} from "../../frontend/src/hosted/lanPreference.ts";
+import {
+  resolveInitialSignInStep,
+  resolveSignInModalProps,
+} from "../../frontend/src/components/aurralAccount/AurralSignInModal.tsx";
+import { DESKTOP_API_FEATURE, type ServerProbe } from "../../lib/desktop.ts";
+import { isRecord } from "../../lib/isRecord.ts";
+import { fakeDesktop } from "../helpers/fakeDesktop.ts";
 
 class MemoryStorage {
   private map = new Map<string, string>();
@@ -106,6 +124,11 @@ test("completeConnectCallback rejects mismatched state and stores valid sessions
       codeVerifier: "verifier-123",
       state: "expected-state",
       redirectUri: "https://music.aurral.org/connect/callback",
+      returnTo: "/settings/profile",
+      instanceId: "inst_1",
+      serverAddress: "https://home.aurral.dev",
+      expectedUserId: 7,
+      expectedUsername: "Lee",
     }),
   );
   globalThis.fetch = async () =>
@@ -116,7 +139,69 @@ test("completeConnectCallback rejects mismatched state and stores valid sessions
 
   const ok = await completeConnectCallback("code-1", "expected-state");
   assert.equal(ok.ok, true);
+  if (ok.ok) {
+    assert.deepEqual(ok.reauth, {
+      returnTo: "/settings/profile",
+      instanceId: "inst_1",
+      serverAddress: "https://home.aurral.dev",
+      expectedUserId: 7,
+      expectedUsername: "lee",
+    });
+  }
   assert.equal(readConnectSession()?.token, "client-tok");
+
+  for (const [candidate, expected] of [
+    ["/settings/profile", "/settings/profile"],
+    ["/settings/profile?tab=1", "/settings/profile?tab=1"],
+    ["//evil.example/settings", null],
+    ["https://evil.example/settings", null],
+    ["/connect", null],
+    ["/connect/callback?code=1", null],
+    ["/pair", null],
+  ] as const) {
+    assert.equal(normalizeConnectReturnTo(candidate), expected, candidate);
+  }
+});
+
+test("desktop sign-in sends aurral.org back to the app's loopback callback and keeps the session", async () => {
+  const redirectUri = "http://127.0.0.1:53111/connect/callback";
+  let authorizeUrl = "";
+  const { bridge } = fakeDesktop({
+    "signIn:begin": () => redirectUri,
+    "signIn:finish": (url) => {
+      authorizeUrl = url;
+      return { code: "code-1", state: new URL(url).searchParams.get("state") ?? "" };
+    },
+  });
+  let tokenRequest: unknown = null;
+  globalThis.fetch = async (_input, init) => {
+    tokenRequest = JSON.parse(String(init?.body));
+    return new Response(JSON.stringify({ token: "client-tok", expiresAt: Date.now() + 60_000 }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  assert.equal((await signInWithDesktop(bridge)).ok, true);
+  const params = new URL(authorizeUrl).searchParams;
+  assert.equal(params.get("client_id"), "desktop");
+  assert.equal(params.get("redirect_uri"), redirectUri);
+  assert.ok(isRecord(tokenRequest));
+  assert.equal(tokenRequest.code, "code-1");
+  assert.equal(tokenRequest.redirectUri, redirectUri);
+  assert.equal(readConnectSession()?.token, "client-tok");
+
+  assert.equal((await signInWithDesktop(bridge, { provider: "github" })).ok, true);
+  const providerUrl = new URL(authorizeUrl);
+  assert.equal(providerUrl.pathname, "/account/sign-in/github");
+  assert.equal(providerUrl.searchParams.get("desktop"), "1");
+  assert.equal(providerUrl.searchParams.get("redirect_uri"), redirectUri);
+
+  const cancelled = fakeDesktop({
+    "signIn:begin": () => redirectUri,
+    "signIn:finish": () => ({ error: "cancelled" }),
+  });
+  assert.deepEqual(await signInWithDesktop(cancelled.bridge), { ok: false, cancelled: true });
 });
 
 test("fetchConnectServers clears expired session on 401 and exchangeServerSession maps server refusals", async () => {
@@ -171,6 +256,275 @@ test("fetchConnectServers clears expired session on 401 and exchangeServerSessio
   });
   assert.deepEqual(
     await mapCase(200, { token: "local-session", user: { id: 1, username: "lee", role: "admin" } }),
-    { ok: true, sessionToken: "local-session", username: "lee" },
+    {
+      ok: true,
+      address: server.connectUrl,
+      sessionToken: "local-session",
+      username: "lee",
+      userId: 1,
+    },
   );
+});
+
+test("exchangeServerSession prefers a verified LAN address and falls back to connectUrl", async () => {
+  const server = { instanceId: "inst-1", connectUrl: "https://lee-home.aurral.dev" };
+  const lan = "http://192.168.1.40:2875";
+  const seen: string[] = [];
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    seen.push(url);
+    if (url.endsWith("/v1/connect/assertions")) {
+      return new Response(
+        JSON.stringify({ token: "assertion-jwt", expiresAt: Date.now() + 60_000 }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.startsWith(lan)) {
+      return new Response(
+        JSON.stringify({ token: "lan-session", user: { id: 1, username: "lee", role: "admin" } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    throw new Error(`unexpected fetch to ${url}`);
+  };
+
+  assert.deepEqual(await exchangeServerSession("client-tok", server, { preferredAddress: lan }), {
+    ok: true,
+    address: lan,
+    sessionToken: "lan-session",
+    username: "lee",
+    userId: 1,
+  });
+  assert.equal(
+    seen.some((url) => url.startsWith(server.connectUrl)),
+    false,
+  );
+
+  seen.length = 0;
+  let assertionCount = 0;
+  let relayAssertion = "";
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    seen.push(url);
+    if (url.endsWith("/v1/connect/assertions")) {
+      assertionCount += 1;
+      return new Response(
+        JSON.stringify({ token: `assertion-${assertionCount}`, expiresAt: Date.now() + 60_000 }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.startsWith(lan)) {
+      return new Response(JSON.stringify({ error: "invalid_assertion" }), { status: 401 });
+    }
+    const body: unknown = JSON.parse(String(init?.body ?? "{}"));
+    if (isRecord(body) && typeof body.assertion === "string") relayAssertion = body.assertion;
+    return new Response(
+      JSON.stringify({ token: "relay-session", user: { id: 1, username: "lee", role: "admin" } }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+
+  assert.deepEqual(await exchangeServerSession("client-tok", server, { preferredAddress: lan }), {
+    ok: true,
+    address: server.connectUrl,
+    sessionToken: "relay-session",
+    username: "lee",
+    userId: 1,
+  });
+  assert.ok(seen.some((url) => url.startsWith(lan)));
+  assert.ok(seen.some((url) => url.startsWith(server.connectUrl)));
+  assert.equal(assertionCount, 2);
+  assert.equal(relayAssertion, "assertion-2");
+});
+
+test("LAN preference requires a matching connectInstanceId and switches between LAN and Connect", async () => {
+  const mkProbe = (connectInstanceId?: string): ServerProbe => ({
+    version: "1.0.0",
+    apiVersion: 2,
+    authRequired: true,
+    onboardingRequired: false,
+    features: [DESKTOP_API_FEATURE],
+    ...(connectInstanceId && { connectInstanceId }),
+  });
+
+  const matched = await findMatchingLanServer(
+    ["http://192.168.1.99:2875", "http://192.168.1.40:2875"],
+    "inst-home",
+    async (address) => {
+      if (address === "http://192.168.1.99:2875") return mkProbe("inst-stranger");
+      if (address === "http://192.168.1.40:2875") return mkProbe("inst-home");
+      return null;
+    },
+  );
+  assert.equal(matched?.address, "http://192.168.1.40:2875");
+
+  const homeOnConnect = {
+    address: "https://home.aurral.dev",
+    instanceId: "inst-home",
+    connectUrl: "https://home.aurral.dev",
+    lanHints: ["http://192.168.1.40:2875"],
+  };
+  const upgraded = await resolveServerConnection(
+    homeOnConnect,
+    async (address) =>
+      address === "http://192.168.1.40:2875" ? mkProbe("inst-home") : mkProbe("inst-home"),
+    { allowLan: true },
+  );
+  assert.equal(upgraded?.address, "http://192.168.1.40:2875");
+
+  const webStaysRemote = await resolveServerConnection(
+    homeOnConnect,
+    async (address) => {
+      assert.equal(address, "https://home.aurral.dev");
+      return mkProbe("inst-home");
+    },
+    { allowLan: false },
+  );
+  assert.equal(webStaysRemote?.address, "https://home.aurral.dev");
+
+  const awayFromHome = await resolveServerConnection(
+    { ...homeOnConnect, address: "http://192.168.1.40:2875" },
+    async (address) => {
+      if (address === "http://192.168.1.40:2875") return mkProbe("inst-coffee-shop");
+      if (address === "https://home.aurral.dev") return mkProbe("inst-home");
+      return null;
+    },
+    { allowLan: true },
+  );
+  assert.equal(awayFromHome?.address, "https://home.aurral.dev");
+});
+
+test("approveConnectLink posts the link code with the client token and clears expired sessions on 401", async () => {
+  writeConnectSession({ token: "client-tok", expiresAt: Date.now() + 60_000, handle: "lee_k" });
+  let seenAuth = "";
+  let seenBody: unknown = null;
+  globalThis.fetch = async (_input, init) => {
+    seenAuth = new Headers(init?.headers).get("authorization") ?? "";
+    seenBody = JSON.parse(String(init?.body ?? "{}"));
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  assert.deepEqual(await approveConnectLink("client-tok", "ABCD-2345"), { ok: true });
+  assert.equal(seenAuth, "Bearer client-tok");
+  assert.deepEqual(seenBody, { code: "ABCD-2345" });
+
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ error: "handle_required" }), { status: 403 });
+  assert.deepEqual(await approveConnectLink("client-tok", "ABCD-2345"), {
+    ok: false,
+    reason: "handle_required",
+  });
+  assert.equal(
+    approveConnectLinkErrorMessage("handle_required"),
+    "Pick a handle for your Aurral account before linking this server.",
+  );
+  assert.equal(
+    approveConnectLinkErrorMessage("unauthorized"),
+    "Your Aurral sign-in expired. Try linking again.",
+  );
+  assert.equal(
+    approveConnectLinkErrorMessage("failed"),
+    "Couldn't finish linking your Aurral account. Try again.",
+  );
+
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+  assert.deepEqual(await approveConnectLink("client-tok", "ABCD-2345"), {
+    ok: false,
+    reason: "unauthorized",
+  });
+  assert.equal(readConnectSession(), null);
+});
+
+test("AurralSignInModal keeps requireHandle and other defaults when callers pass undefined props", () => {
+  const resolved = resolveSignInModalProps({
+    open: true,
+    hubOrigin: "https://aurral.org",
+    title: undefined,
+    subtitle: undefined,
+    confirmLabel: undefined,
+    forceFresh: undefined,
+    requireHandle: undefined,
+    onComplete: () => {},
+    onClose: () => {},
+  });
+
+  assert.equal(resolved.requireHandle, true);
+  assert.equal(resolved.forceFresh, false);
+  assert.equal(resolved.title, "Sign in to Aurral");
+  assert.equal(resolved.confirmLabel("lee"), "Continue as @lee");
+  assert.equal(
+    resolveInitialSignInStep(
+      { token: "client-tok", expiresAt: Date.now() + 60_000, handle: null },
+      resolved.requireHandle,
+    ),
+    "handle",
+  );
+
+  const withoutHandle = resolveSignInModalProps({
+    open: true,
+    requireHandle: false,
+    onComplete: () => {},
+    onClose: () => {},
+  });
+  assert.equal(withoutHandle.requireHandle, false);
+  assert.equal(
+    resolveInitialSignInStep(
+      { token: "client-tok", expiresAt: Date.now() + 60_000, handle: null },
+      withoutHandle.requireHandle,
+    ),
+    "signin",
+  );
+});
+
+test("removeConnectServer sends DELETE with client token and clears session on 401", async () => {
+  writeConnectSession({ token: "client-tok", expiresAt: Date.now() + 60_000, handle: "lee_k" });
+  let seenMethod = "";
+  let seenUrl = "";
+  let seenAuth = "";
+  globalThis.fetch = async (input, init) => {
+    seenUrl = String(input);
+    seenMethod = init?.method ?? "GET";
+    seenAuth = new Headers(init?.headers).get("authorization") ?? "";
+    return new Response(null, { status: 204 });
+  };
+
+  assert.deepEqual(await removeConnectServer("client-tok", "inst-42"), { ok: true });
+  assert.equal(seenMethod, "DELETE");
+  assert.ok(seenUrl.endsWith("/v1/connect/servers/inst-42"));
+  assert.equal(seenAuth, "Bearer client-tok");
+
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+  assert.deepEqual(await removeConnectServer("client-tok", "inst-42"), {
+    ok: false,
+    reason: "unauthorized",
+  });
+  assert.equal(readConnectSession(), null);
+});
+
+test("sha256Base64Url matches RFC 7636 S256 when crypto.subtle is unavailable on plain HTTP LAN origins", async () => {
+  const sample = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+  const expected = createHash("sha256").update(sample).digest("base64url");
+  assert.equal(await sha256Base64Url(sample), expected);
+
+  const originalCrypto = globalThis.crypto;
+  Object.defineProperty(globalThis, "crypto", {
+    value: { getRandomValues: originalCrypto.getRandomValues.bind(originalCrypto) },
+    configurable: true,
+  });
+  try {
+    assert.equal(await sha256Base64Url(sample), expected);
+    assert.equal(
+      await sha256Base64Url("a".repeat(130)),
+      createHash("sha256").update("a".repeat(130)).digest("base64url"),
+    );
+  } finally {
+    Object.defineProperty(globalThis, "crypto", {
+      value: originalCrypto,
+      configurable: true,
+    });
+  }
 });

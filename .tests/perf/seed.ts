@@ -16,7 +16,8 @@ const GENRES = [
 ];
 
 const pad = (value: number, width: number) => String(value).padStart(width, "0");
-const uuid = (prefix: number, value: number) => `${prefix}0000000-0000-4000-8000-${pad(value, 12)}`;
+export const uuid = (prefix: number, value: number) =>
+  `${prefix}0000000-0000-4000-8000-${pad(value, 12)}`;
 
 export type PerfLibrary = ReturnType<typeof seedPerfLibrary>;
 
@@ -178,6 +179,9 @@ export function seedPerfLibrary(
         }
       }
     }
+    db.exec(
+      "UPDATE audio_profiles SET bpm=80 + file_id % 72, features=zeroblob(192) WHERE file_id%4<>0",
+    );
   })();
 
   return {

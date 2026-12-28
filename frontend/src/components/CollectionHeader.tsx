@@ -1,31 +1,15 @@
-import { Pause, Play, Shuffle } from "./icons";
-import type { ReactNode } from "react";
-import { skipToken, useQuery } from "@tanstack/react-query";
-import { useArtworkWash } from "../utils/imageColors";
+import { usePreviewHover } from "../hooks/usePreviewHover";
+import type { QueueTrack } from "../utils/audioQueue.ts";
+import { Shuffle } from "./icons";
+import { playbackAction } from "./playbackAction";
+import { DotLoader } from "./DotLoader";
+import { lazy, Suspense, useState, type ReactNode } from "react";
 import TooltipButton from "./TooltipButton";
+import { useAfterPaint } from "../hooks/useAfterPaint.ts";
 import { useSharedArtworkStyle } from "../navigation/viewTransitions.ts";
-import { getArtistCover } from "../utils/api/endpoints/artists.ts";
-import { queryKeys } from "../queryClient.ts";
+import { formatTrackTotal } from "../utils/trackAvailability.ts";
 
-export function useCollectionTint(src: string | null | undefined) {
-  const wash = useArtworkWash(src || null);
-  return wash ? `light-dark(${wash.light}, ${wash.dark})` : null;
-}
-
-export function useArtistTint(
-  image: string | null | undefined,
-  mbid: string | null | undefined,
-  name: string | null | undefined,
-) {
-  const lookupMbid = image ? null : mbid;
-  const { data } = useQuery({
-    queryKey: queryKeys.artistCover(lookupMbid),
-    queryFn: lookupMbid ? () => getArtistCover(lookupMbid, name) : skipToken,
-    staleTime: Infinity,
-  });
-  const covers = data?.images ?? [];
-  return useCollectionTint(image || (covers.find((cover) => cover.front) ?? covers[0])?.image);
-}
+const ArtworkTint = lazy(() => import("./ArtworkTint.tsx"));
 
 export function CollectionPage({
   tintSrc,
@@ -36,12 +20,18 @@ export function CollectionPage({
   className?: string;
   children?: ReactNode;
 }) {
-  const tint = useCollectionTint(tintSrc);
+  const afterPaint = useAfterPaint();
+  const [tint, setTint] = useState<string | null>(null);
   return (
     <div
       className={`library-page native-library-page collection-page${className ? ` ${className}` : ""}`}
-      style={tint ? { "--collection-tint": tint } : undefined}
+      style={tintSrc && tint ? { "--collection-tint": tint } : undefined}
     >
+      {afterPaint && tintSrc ? (
+        <Suspense fallback={null}>
+          <ArtworkTint src={tintSrc} onTint={setTint} />
+        </Suspense>
+      ) : null}
       <div className="native-library-content">
         <div className="native-library-detail">{children}</div>
       </div>
@@ -51,7 +41,11 @@ export function CollectionPage({
 
 interface CollectionPlayButtonsProps {
   label: string;
-  playLabel?: string;
+  previewOnly?: boolean;
+  playCount?: number;
+  firstTrack?: QueueTrack;
+  preview?: { total: number; count: number; playing: boolean; toggle: () => void };
+  loading?: boolean;
   disabled?: boolean;
   isPlaying: boolean;
   isShuffleEnabled?: boolean;
@@ -59,34 +53,73 @@ interface CollectionPlayButtonsProps {
   onShuffle?: () => void;
 }
 
+function PreviewButton({
+  preview,
+  disabled,
+  label,
+}: Pick<CollectionPlayButtonsProps, "disabled" | "label"> & {
+  preview: NonNullable<CollectionPlayButtonsProps["preview"]>;
+}) {
+  const { Icon } = playbackAction({ playing: preview.playing, previewOnly: true });
+  return (
+    <button
+      type="button"
+      className="btn btn-secondary"
+      onClick={preview.toggle}
+      disabled={disabled}
+      aria-label={
+        preview.playing
+          ? "Pause previews"
+          : `Preview ${formatTrackTotal(preview.count)} from ${label}`
+      }
+    >
+      <Icon aria-hidden="true" /> {preview.playing ? "Pause previews" : `Preview ${preview.count}`}
+    </button>
+  );
+}
+
 export function CollectionPlayButtons({
   label,
-  playLabel = "Play",
+  previewOnly,
+  preview,
+  playCount = preview?.total,
+  firstTrack,
+  loading,
   disabled,
   isPlaying,
   isShuffleEnabled,
   onPlay,
   onShuffle,
 }: CollectionPlayButtonsProps) {
+  const { Icon, label: action } = playbackAction({ playing: isPlaying, previewOnly });
+  const count = playCount != null && !isPlaying ? ` ${formatTrackTotal(playCount)}` : "";
+  const previewHover = usePreviewHover();
+  const shuffleLabel = `Shuffle ${label}`;
   return (
     <>
       <button
         type="button"
         className="native-library-page-play"
+        {...previewHover(firstTrack, { active: isPlaying, disabled, loading })}
         onClick={onPlay}
         disabled={disabled}
-        aria-label={`${isPlaying ? "Pause" : playLabel} ${label}`}
+        aria-label={count ? `${action}${count} from ${label}` : `${action} ${label}`}
+        aria-busy={loading || undefined}
       >
-        {isPlaying ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
-        {isPlaying ? "Pause" : playLabel}
+        {loading ? <DotLoader size="sm" label={null} /> : <Icon aria-hidden="true" />}
+        <span>
+          {action}
+          <span className="collection-header__play-count">{count}</span>
+        </span>
       </button>
+      {preview && <PreviewButton preview={preview} disabled={disabled} label={label} />}
       {onShuffle ? (
         <TooltipButton
           className={`native-library-favorite collection-header__shuffle${isShuffleEnabled ? " is-active" : ""}`}
           onClick={onShuffle}
           disabled={disabled}
-          label={`Shuffle ${label}`}
-          aria-label={`Shuffle ${label}`}
+          label={shuffleLabel}
+          aria-label={shuffleLabel}
         >
           <Shuffle aria-hidden="true" />
         </TooltipButton>
@@ -119,6 +152,12 @@ export function CollectionHeader({
   const artworkStyle = useSharedArtworkStyle();
   const Title = embedded ? "h2" : "h1";
   const coverProps = embedded ? { "data-artwork": "" } : { style: artworkStyle };
+  const subtitleNode =
+    typeof subtitle === "string" ? (
+      <p className="collection-header__description">{subtitle}</p>
+    ) : (
+      subtitle && <div className="collection-header__subtitle">{subtitle}</div>
+    );
   return (
     <header
       className={`native-library-detail__hero collection-header${embedded ? " collection-header--embedded" : ""}`}
@@ -129,14 +168,12 @@ export function CollectionHeader({
         {cover}
       </div>
       <div className="native-library-detail__body">
-        <Title className="collection-header__title">{title}</Title>
-        {typeof subtitle === "string" ? (
-          <p className="collection-header__description">{subtitle}</p>
-        ) : subtitle ? (
-          <div className="collection-header__subtitle">{subtitle}</div>
-        ) : null}
-        {meta ? <p className="native-library-detail__meta">{meta}</p> : null}
-        {status}
+        <div className="collection-header__info">
+          <Title className="collection-header__title">{title}</Title>
+          {subtitleNode}
+          {meta ? <p className="native-library-detail__meta">{meta}</p> : null}
+          {status}
+        </div>
         {actions ? <div className="native-library-detail__actions">{actions}</div> : null}
       </div>
     </header>

@@ -1,6 +1,6 @@
 import { audioMetadata } from "./fixtures.ts";
 import { createTrackedJob, trackedJob } from "./fixtures.ts";
-import { test, beforeEach, afterAll } from "vite-plus/test";
+import { test, beforeEach, afterAll, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
 
 import {
@@ -20,6 +20,8 @@ const [
   qualityService,
   orchestratorWorker,
   postDownloadValidator,
+  { prowlarrClient },
+  { usenetSource },
 ] = await setupIsolatedBackend(
   "manual-missing-search",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -30,6 +32,8 @@ const [
   () => import("../../backend/services/qualityProfile.ts"),
   () => import("../../backend/services/downloadPipelineWorker.ts"),
   () => import("../../backend/services/trackMatching/postDownloadValidator.ts"),
+  () => import("../../backend/services/prowlarrClient.ts"),
+  () => import("../../backend/services/usenetSource.ts"),
 );
 
 const { DownloadTracker } = trackerModule;
@@ -59,7 +63,7 @@ test("manual search exposes opaque result ids and binds the selection to its use
   const response = searchService.storeManualMissingSearch({
     jobId: "job-1",
     actorId: "user-1",
-    sourceOption: { id: "deemix", label: "deemix", source: "deemix" },
+    sourceOption: { id: "deemix", label: "deemix", source: "deemix", input: null },
     query: "An Artist A Song",
     found: [{ raw, selection: { source: "deemix", candidate: { raw } } }],
   });
@@ -128,24 +132,18 @@ test("manual selection queues only the exact selected candidate", async () => {
     },
   };
 
-  assert.equal(tracker.enqueueManualSelection(jobId, { source: "deemix", candidate }), true);
+  assert.equal(await tracker.enqueueManualSelection(jobId, { source: "deemix", candidate }), true);
   const { downloadPipelineQueue } = await import("../../backend/services/jobs/queues.ts");
   const queued = downloadPipelineQueue.list().find((entry) => entry.payload?.jobId === jobId);
-  assert.ok(queued != null);
-  assert.ok(queued);
-  assert.ok(queued.payload != null);
+  assert.ok(queued?.payload != null);
   assert.equal(queued.payload.phase, "download");
-  assert.ok(queued.payload != null);
   assert.equal(queued.payload.source, "deemix");
-  assert.ok(queued.payload != null);
   assert.equal(queued.payload.manualSelection, true);
-  assert.ok(queued.payload != null);
   assert.deepEqual(queued.payload.allowedSources, ["deemix"]);
-  assert.ok(queued.payload != null);
   assert.deepEqual(queued.payload.candidates, [candidate]);
 });
 
-test("failed manual queue handoff keeps the job failed and available to retry", () => {
+test("failed manual queue handoff keeps the job failed and available to retry", async () => {
   const tracker = new DownloadTracker({
     enqueuePipeline: () => {
       throw new Error("queue unavailable");
@@ -159,7 +157,7 @@ test("failed manual queue handoff keeps the job failed and available to retry", 
   assert.ok(jobId != null);
   tracker.setFailed(jobId, "Automatic search found nothing");
 
-  const queued = tracker.enqueueManualSelection(jobId, {
+  const queued = await tracker.enqueueManualSelection(jobId, {
     source: "deemix" as const,
     candidate: { raw: { id: "chosen", title: "A Song", artist: "An Artist" } },
   });
@@ -181,7 +179,7 @@ test("manual replacement queues the exact candidate without changing the current
     "replacement-test",
   );
   assert.ok(sourceJobId != null);
-  tracker.setDone(sourceJobId, "C:/aurral/current-song.flac", "Current Album");
+  tracker.setDone(sourceJobId, "/aurral/current-song.flac", "Current Album");
   const candidate = {
     raw: { id: "chosen-replacement", title: "Current Song", artist: "An Artist" },
   };
@@ -194,7 +192,7 @@ test("manual replacement queues the exact candidate without changing the current
     true,
   );
   assert.equal(trackedJob(tracker, sourceJobId).status, "done");
-  assert.equal(trackedJob(tracker, sourceJobId).finalPath, "C:/aurral/current-song.flac");
+  assert.equal(trackedJob(tracker, sourceJobId).finalPath, "/aurral/current-song.flac");
 
   const replacement = tracker.findActiveUpgradeJob(trackedJob(tracker, sourceJobId));
   assert.ok(replacement);
@@ -203,13 +201,9 @@ test("manual replacement queues the exact candidate without changing the current
   const queued = downloadPipelineQueue
     .list()
     .find((entry) => entry.payload?.jobId === replacement.id);
-  assert.ok(queued != null);
-  assert.ok(queued);
-  assert.ok(queued.payload != null);
+  assert.ok(queued?.payload != null);
   assert.equal(queued.payload.manualSelection, true);
-  assert.ok(queued.payload != null);
   assert.deepEqual(queued.payload.allowedSources, ["deemix"]);
-  assert.ok(queued.payload != null);
   assert.deepEqual(queued.payload.candidates, [candidate]);
 });
 
@@ -228,7 +222,7 @@ test("failed manual replacement handoff leaves the current track intact", () => 
     "replacement-test",
   );
   assert.ok(sourceJobId != null);
-  tracker.setDone(sourceJobId, "C:/aurral/current-song.flac", "Current Album");
+  tracker.setDone(sourceJobId, "/aurral/current-song.flac", "Current Album");
 
   assert.equal(
     tracker.enqueueManualReplacementSelection(sourceJobId, {
@@ -240,7 +234,7 @@ test("failed manual replacement handoff leaves the current track intact", () => 
   const sourceJob = tracker.getJob(sourceJobId);
   assert.ok(sourceJob != null);
   assert.equal(sourceJob.status, "done");
-  assert.equal(sourceJob.finalPath, "C:/aurral/current-song.flac");
+  assert.equal(sourceJob.finalPath, "/aurral/current-song.flac");
   assert.equal(tracker.findActiveUpgradeJob(sourceJob), null);
 });
 
@@ -319,6 +313,29 @@ test("manual selection overrides the automatic quality floor but still requires 
       .valid,
     false,
   );
+
+  const tracker = trackerModule.downloadTracker;
+  const sourceJobId = createTrackedJob(
+    tracker,
+    { artistName: "An Artist", trackName: "Upgraded Song" },
+    "manual-upgrade-test",
+  );
+  tracker.setDone(sourceJobId, "/aurral/upgraded-song.flac", "Album");
+  tracker.updateQuality(sourceJobId, { tier: "flac-standard" });
+  assert.equal(
+    qualityService.validateParsedQuality(parsed, "track.mp3", {
+      upgradeForJobId: sourceJobId,
+      manualSelection: false,
+    }).valid,
+    false,
+  );
+  assert.equal(
+    qualityService.validateParsedQuality(parsed, "track.mp3", {
+      upgradeForJobId: sourceJobId,
+      manualSelection: true,
+    }).valid,
+    true,
+  );
 });
 
 test("manual selection trusts the chosen track identity after technical audio checks", async () => {
@@ -351,110 +368,99 @@ test("manual selection trusts the chosen track identity after technical audio ch
   assert.equal(unreadable.valid, false);
 });
 
-function parseFrom(parsedByPath: Map<string, ReturnType<typeof audioMetadata>>) {
-  return async (filePath: string) => {
-    const parsed = parsedByPath.get(filePath);
-    assert.ok(parsed, `Unexpected file ${filePath}`);
-    return parsed;
-  };
-}
-
-test("manual Usenet releases choose the requested file without rejecting the selected release", async () => {
-  const parsedByPath = new Map([
-    [
-      "01 Other Song.mp3",
+function selectManualUsenetFile(
+  entries: [string, { title: string; trackNumber: number; duration: number }][],
+) {
+  const parsedByPath = new Map(
+    entries.map(([filePath, { title, trackNumber, duration }]) => [
+      filePath,
       audioMetadata({
-        common: { title: "Other Song", trackNumber: 1 },
-        format: { container: "MPEG", lossless: false, bitrate: 128000, duration: 180 },
+        common: { title, trackNumber },
+        format: { container: "MPEG", lossless: false, bitrate: 128000, duration },
       }),
-    ],
-    [
-      "02 Expected Song.mp3",
-      audioMetadata({
-        common: { title: "Expected Song", trackNumber: 2 },
-        format: { container: "MPEG", lossless: false, bitrate: 128000, duration: 200 },
-      }),
-    ],
-  ]);
-  const selected = await postDownloadValidator.selectVerifiedDownloadedFile({
+    ]),
+  );
+  return postDownloadValidator.selectVerifiedDownloadedFile({
     request: { artistName: "Expected Artist", trackName: "Expected Song", trackNumber: 2 },
     filePaths: [...parsedByPath.keys()],
     candidate: { raw: { release: { title: "Selected Album" } } },
     source: "usenet" as const,
     options: {
       manualSelection: true,
-      parseFile: parseFrom(parsedByPath),
+      parseFile: async (filePath: string) => {
+        const parsed = parsedByPath.get(filePath);
+        assert.ok(parsed, `Unexpected file ${filePath}`);
+        return parsed;
+      },
     },
   });
+}
+
+test("manual Usenet releases choose the requested file without rejecting the selected release", async () => {
+  const selected = await selectManualUsenetFile([
+    ["01 Other Song.mp3", { title: "Other Song", trackNumber: 1, duration: 180 }],
+    ["02 Expected Song.mp3", { title: "Expected Song", trackNumber: 2, duration: 200 }],
+  ]);
   assert.equal(selected.filePath, "02 Expected Song.mp3");
   assert.equal(selected.validation.valid, true);
 });
 
 test("manual Usenet file selection prefers title evidence over a coincidental track number", async () => {
-  const parsedByPath = new Map([
-    [
-      "02 Unrelated Song.mp3",
-      audioMetadata({
-        common: { title: "Unrelated Song", trackNumber: 2 },
-        format: { container: "MPEG", lossless: false, bitrate: 128000, duration: 180 },
-      }),
-    ],
-    [
-      "Expected Song.mp3",
-      audioMetadata({
-        common: { title: "Expected Song", trackNumber: 7 },
-        format: { container: "MPEG", lossless: false, bitrate: 128000, duration: 200 },
-      }),
-    ],
+  const selected = await selectManualUsenetFile([
+    ["02 Unrelated Song.mp3", { title: "Unrelated Song", trackNumber: 2, duration: 180 }],
+    ["Expected Song.mp3", { title: "Expected Song", trackNumber: 7, duration: 200 }],
   ]);
-  const selected = await postDownloadValidator.selectVerifiedDownloadedFile({
-    request: { artistName: "Expected Artist", trackName: "Expected Song", trackNumber: 2 },
-    filePaths: [...parsedByPath.keys()],
-    candidate: { raw: { release: { title: "Selected Album" } } },
-    source: "usenet" as const,
-    options: {
-      manualSelection: true,
-      parseFile: parseFrom(parsedByPath),
-    },
-  });
-
   assert.equal(selected.filePath, "Expected Song.mp3");
   assert.equal(selected.validation.valid, true);
 });
 
 test("manual Usenet release fails when none of its files match the requested title", async () => {
-  const parsedByPath = new Map([
-    [
-      "02 Unrelated Song.mp3",
-      audioMetadata({
-        common: { title: "Unrelated Song", trackNumber: 2 },
-        format: { container: "MPEG", lossless: false, bitrate: 128000, duration: 180 },
-      }),
-    ],
-    [
-      "07 Another Track.mp3",
-      audioMetadata({
-        common: { title: "Another Track", trackNumber: 7 },
-        format: { container: "MPEG", lossless: false, bitrate: 128000, duration: 200 },
-      }),
-    ],
+  const selected = await selectManualUsenetFile([
+    ["02 Unrelated Song.mp3", { title: "Unrelated Song", trackNumber: 2, duration: 180 }],
+    ["07 Another Track.mp3", { title: "Another Track", trackNumber: 7, duration: 200 }],
   ]);
-  const selected = await postDownloadValidator.selectVerifiedDownloadedFile({
-    request: { artistName: "Expected Artist", trackName: "Expected Song", trackNumber: 2 },
-    filePaths: [...parsedByPath.keys()],
-    candidate: { raw: { release: { title: "Selected Album" } } },
-    source: "usenet" as const,
-    options: {
-      manualSelection: true,
-      parseFile: parseFrom(parsedByPath),
-    },
-  });
-
   assert.equal(selected.filePath, null);
   assert.ok(selected.validation != null);
   assert.equal(selected.validation.valid, false);
-  assert.ok(selected.validation != null);
-  assert.match(selected.validation.reason!, /does not contain a file matching/i);
+  assert.match(selected.validation.reason ?? "", /does not contain a file matching/i);
+});
+
+test("manual search offers Usenet a search text and hands the typed text to it", async () => {
+  dbOps.updateSettings({
+    integrations: {
+      prowlarr: { enabled: true, url: "http://prowlarr.local", apiKey: "prowlarr-key" },
+      nzbget: { enabled: true, url: "http://nzbget.local" },
+      ytdlp: { enabled: false },
+    },
+  });
+  const search = vi.spyOn(prowlarrClient, "search").mockResolvedValue([]);
+  const tracker = trackerModule.downloadTracker;
+  const jobId = createTrackedJob(
+    tracker,
+    { artistName: "Erika Beispiel", trackName: "Nordwind", albumName: "Der Leuchtturm" },
+    "manual-test",
+  );
+  tracker.setFailed(jobId, "Automatic search found nothing");
+  const job = trackedJob(tracker, jobId);
+
+  assert.ok(usenetSource.manualInput?.label);
+  assert.deepEqual(
+    searchService.getManualDownloadSources(job, "missing").find(({ id }) => id === "usenet"),
+    { id: "usenet", label: "Usenet", source: "usenet", input: usenetSource.manualInput },
+  );
+  for (const input of ["  Der Leuchtturm  ", "   "]) {
+    await searchService.createManualMissingSearch({
+      job,
+      sourceId: "usenet",
+      actorId: "user",
+      input,
+    });
+  }
+
+  assert.deepEqual(
+    search.mock.calls.map(([query]) => query),
+    ["Der Leuchtturm", "Erika Beispiel Der Leuchtturm"],
+  );
 });
 
 test("manual Soulseek search retains ownership after an uncertain creation response", async () => {
@@ -509,4 +515,78 @@ test("manual Soulseek search retains ownership after an uncertain creation respo
     dbOps.updateSettings(settings);
     await mock.close();
   }
+});
+
+test("manual deemix search falls back to artist aliases and title-only queries when mixed-script search is empty (#2426)", async (t) => {
+  const { deemixSource } = await import("../../backend/services/deemixSource.ts");
+  const { getDownloadClient } =
+    await import("../../backend/services/download/downloadClientSettings.ts");
+  const deemix = getDownloadClient("deemix");
+  const queries: string[] = [];
+  vi.spyOn(deemix, "search").mockImplementation(async (query: string) => {
+    queries.push(query);
+    if (query === "Grazhdanskaya Oborona Дембельская Лунный переворот") {
+      return [
+        {
+          id: "dz-cover",
+          title: "Дембельская (Acoustic Cover)",
+          artist: "Random Cover Band",
+          album: "Tribute Covers",
+          albumId: "dz-alb-cover",
+          albumUrl: "https://www.deezer.com/album/cover",
+          durationSec: 220,
+          url: "https://www.deezer.com/track/cover",
+          readable: true,
+        },
+      ];
+    }
+    if (query === 'artist:"Grazhdanskaya Oborona" track:"Дембельская"') {
+      throw new Error("deemix search timeout");
+    }
+    if (query === 'artist:"Гражданская Оборона" track:"Дембельская"') {
+      return [
+        {
+          id: "dz-1",
+          title: "Дембельская",
+          artist: "Гражданская Оборона",
+          album: "Лунный переворот",
+          albumId: "dz-alb-1",
+          albumUrl: "https://www.deezer.com/album/1",
+          durationSec: 185,
+          url: "https://www.deezer.com/track/1",
+          readable: true,
+        },
+      ];
+    }
+    return [];
+  });
+  t.onTestFinished(() => {
+    vi.restoreAllMocks();
+  });
+
+  const results = await deemixSource.tracks.manualSearch({
+    artistName: "Grazhdanskaya Oborona",
+    artistAliases: ["Гражданская Оборона"],
+    trackName: "Дембельская",
+    albumName: "Лунный переворот",
+    artistMbid: null,
+    albumMbid: null,
+    releaseMbid: null,
+    trackMbid: null,
+    recordingMbidAliases: [],
+    releaseYear: "2005",
+    durationMs: 185000,
+    trackNumber: null,
+    discNumber: null,
+    albumTrackCount: null,
+    albumTrackTitles: [],
+    manualReplacementSearch: false,
+    upgradeForJobId: null,
+  });
+
+  assert.deepEqual(
+    results.map((entry) => entry.id),
+    ["dz-cover", "dz-1"],
+  );
+  assert.ok(queries.includes('artist:"Гражданская Оборона" track:"Дембельская"'));
 });

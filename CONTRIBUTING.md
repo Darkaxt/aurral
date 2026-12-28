@@ -6,9 +6,11 @@ Opening a pull request does not guarantee a review or a merge. We may close it, 
 
 ## Aurral's direction
 
-Aurral is opinionated. It is for people who want an easy, reliable way to get music and play it in a modern, Spotify-like app. It does not compete with Lidarr. Power users who want control over every release, profile, and setting already have Lidarr, and it serves them well.
+Read [Product scope](https://docs.aurral.org/scope/) (`docs/src/content/docs/scope.mdx`) before proposing or building anything.
 
-So we choose one good default over a new setting, and a feature needs a better reason than "Lidarr has it."
+Aurral exists to get your friends and family off streaming apps and onto self-hosting. Our north star is the average person replacing Spotify: install Aurral Desktop (or a single Docker container), optionally turn on Aurral Connect, and have a music app that just works.
+
+We are not Navidrome, we are not Lidarr, and we are not MusicBrainz Picard. We choose one good default over a new setting, one clear path over multiple overlapping ones, and polish over feature count. Niche workflows, specialized integrations, and power-user actions belong in [plugins](https://docs.aurral.org/admin/plugins/), not core — and existing core features that no longer fit can be sunset so someone can maintain them as a plugin.
 
 ## Start with the right place
 
@@ -39,7 +41,7 @@ Pull requests receive one automatic `size:*` label based on changed lines.
 
 We are most likely to accept:
 
-- Small, focused bug fixes.
+- Small, focused bug fixes that solve the problem at its root or boundary rather than tacking on workarounds.
 - Reliability and performance fixes.
 - Tests, documentation, and focused maintenance.
 - A feature that has been discussed and approved before implementation.
@@ -50,10 +52,12 @@ Keep each pull request about one problem or one closely related change. If you h
 
 We are unlikely to accept:
 
+- Bandaids that hide a symptom instead of fixing the root cause or boundary, such as caching around a slow query, bypassing a limit instead of fixing the scheduler, or layering special-case filters and fallback glue on top of a broken design.
 - Several new features bundled into one pull request.
 - Unapproved feature work.
 - New settings where one good default would do.
-- Features whose main case is matching Lidarr.
+- Duplicate ways to do something Aurral already does, or extra context-menu / UI clutter for narrow use cases.
+- Power-user features whose main case is matching Navidrome, Lidarr, or MusicBrainz Picard, or that belong in a plugin instead of core.
 - Large rewrites or opinionated refactors.
 - Drive-by formatting or unrelated cleanup.
 - New dependencies without a clear need.
@@ -102,7 +106,7 @@ Aurral is written in TypeScript and Node runs the `.ts` files directly, so use o
 
 Type checking is strict, including `noUncheckedIndexedAccess`, so `record[key]` and `array[i]` can be `undefined`. Handle the missing case, and prefer a `Map` or a union-keyed record over narrowing each read. Any type error fails `pnpm run check`.
 
-An `any` that reaches code without a type error, such as a `JSON.parse` result, goes just as unchecked. `lint-any-baseline.json` counts the `no-unsafe-*` lint findings in each TypeScript file, and `pnpm run check` fails when a file has more. Type the value as `unknown` and narrow it instead. Run `pnpm run lint:any --update` after you clear some. Never raise the baseline.
+An `any` that reaches code without a type error, such as a `JSON.parse` result, goes just as unchecked. The `typescript/no-unsafe-*` lint rules reject unsafe `any` uses in TypeScript source files. Type the value as `unknown` and narrow it instead.
 
 To try a change against real services, run `pnpm eden dev`. It starts Aurral with a seeded Library and local copies of the services it connects to, and `pnpm eden test` runs the end-to-end journeys against them. See the [Eden test lab](https://docs.aurral.org/development/eden/).
 

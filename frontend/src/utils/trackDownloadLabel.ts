@@ -1,14 +1,26 @@
-const TRACK_DOWNLOAD_ACTION_LABELS: Partial<Record<string, string>> = {
-  submitting: "Adding to search queue…",
-  pending: "Queued for search",
-  processing: "Searching for track…",
-  searching: "Searching for track…",
-  downloading: "Downloading track…",
-  moving: "Adding to library…",
-  blocked: "Needs review",
-  completed: "Downloaded; waiting for library refresh",
-  failed: "Retry download track",
-};
+import type { DownloadStatus } from "./activeDownloads";
+import type { downloadTrackToLibrary } from "./api/endpoints/library.ts";
 
-export const trackDownloadActionLabel = (status: string | null | undefined) =>
-  TRACK_DOWNLOAD_ACTION_LABELS[status ?? ""] || "Download track";
+export const downloadStatusLabels = {
+  submitting: "Adding…",
+  pending: "Queued",
+  downloading: "Downloading",
+  failed: "Download failed",
+  blocked: "Needs review",
+} satisfies Record<DownloadStatus, string>;
+
+export function trackDownloadActionLabel(status?: DownloadStatus | null, canControl = false) {
+  if (!status) return "Add to Library";
+  if (canControl && status === "failed") return "Retry download";
+  if (canControl && status === "blocked") return "Review download";
+  return downloadStatusLabels[status];
+}
+
+export function formatTrackDownloadMessage(
+  trackName: string,
+  result: Awaited<ReturnType<typeof downloadTrackToLibrary>>,
+) {
+  if (result.alreadyOwned) return `${trackName} is already in your Library`;
+  if (result.queued) return `Download queued for ${trackName}`;
+  return `Added ${trackName} to your Library`;
+}

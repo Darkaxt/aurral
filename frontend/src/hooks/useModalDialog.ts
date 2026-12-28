@@ -1,4 +1,7 @@
 import { useEffect, useRef, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
+import { dismissTooltips } from "../components/tooltip-interaction.ts";
+
+export const MODAL_INITIAL_FOCUS_ATTRIBUTE = "data-modal-initial-focus";
 
 const FOCUSABLE_SELECTOR = [
   "a[href]",
@@ -84,26 +87,19 @@ function restoreElement(element: InertableElement) {
   isolatedElementState.delete(element);
 }
 
-function isolateDialogBackground(dialog: HTMLElement) {
+function isolateDialogBackground(dialog: HTMLElement, keepActive: string) {
   const isolated: InertableElement[] = [];
   let branch = dialog;
 
-  while (branch?.parentElement && branch.parentElement !== document.body) {
+  while (branch.parentElement) {
     const parent = branch.parentElement;
     for (const sibling of parent.children) {
-      if (sibling === branch || sibling.contains(dialog)) continue;
+      if (sibling === branch || sibling.matches(keepActive)) continue;
       isolateElement(sibling);
       isolated.push(sibling);
     }
+    if (parent === document.body) break;
     branch = parent;
-  }
-
-  if (branch?.parentElement === document.body) {
-    for (const sibling of document.body.children) {
-      if (sibling === branch || sibling.contains(dialog)) continue;
-      isolateElement(sibling);
-      isolated.push(sibling);
-    }
   }
 
   return () => {
@@ -115,7 +111,32 @@ interface ModalDialogOptions {
   open: boolean;
   onClose?: () => void;
   closeDisabled?: boolean;
+  include?: string;
   initialFocusRef?: RefObject<HTMLElement | null>;
+}
+
+function trapFocusInDialog(dialog: HTMLElement, event: KeyboardEvent, keepActive: string) {
+  const focusable = [
+    ...getFocusableElements(dialog),
+    ...Array.from(document.querySelectorAll<HTMLElement>(keepActive)).flatMap(getFocusableElements),
+  ];
+  const first = focusable[0];
+  const last = focusable.at(-1);
+  if (!first || !last) {
+    event.preventDefault();
+    dialog.focus({ preventScroll: true });
+    return;
+  }
+  const activeElement =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const activeIndex = activeElement ? focusable.indexOf(activeElement) : -1;
+  event.preventDefault();
+  if (activeIndex < 0) {
+    (event.shiftKey ? last : first).focus();
+    return;
+  }
+  const nextIndex = (activeIndex + (event.shiftKey ? -1 : 1) + focusable.length) % focusable.length;
+  focusable[nextIndex]?.focus();
 }
 
 export function useModalDialog({
@@ -123,14 +144,18 @@ export function useModalDialog({
   onClose,
   closeDisabled = false,
   initialFocusRef,
+  include,
 }: ModalDialogOptions) {
+  const keepActive = include ? `.app-toast-container, ${include}` : ".app-toast-container";
   const dialogRef = useRef<HTMLDivElement>(null);
   const dialogIdRef = useRef(Symbol("modal-dialog"));
   const onCloseRef = useRef(onClose);
   const closeDisabledRef = useRef(closeDisabled);
 
-  onCloseRef.current = onClose;
-  closeDisabledRef.current = closeDisabled;
+  useEffect(() => {
+    onCloseRef.current = onClose;
+    closeDisabledRef.current = closeDisabled;
+  });
 
   useEffect(() => {
     if (!open) return undefined;
@@ -139,6 +164,7 @@ export function useModalDialog({
     const dialogId = dialogIdRef.current;
     openDialogStack.push(dialogId);
     lockBodyScroll();
+    dismissTooltips();
 
     let restoreBackground: (() => void) | null = null;
     const focusTimer = window.setTimeout(() => {
@@ -147,8 +173,11 @@ export function useModalDialog({
       const preferredFocus =
         initialFocusRef?.current || dialog.querySelector<HTMLElement>("[autofocus]");
       const nextFocus = preferredFocus || getFocusableElements(dialog)[0] || dialog;
+      // The initial focus is programmatic, so a tooltip trigger must not open its tooltip.
+      nextFocus.setAttribute(MODAL_INITIAL_FOCUS_ATTRIBUTE, "");
       nextFocus.focus({ preventScroll: true });
-      restoreBackground = isolateDialogBackground(dialog);
+      nextFocus.removeAttribute(MODAL_INITIAL_FOCUS_ATTRIBUTE);
+      restoreBackground = isolateDialogBackground(dialog, keepActive);
     }, 0);
 
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -162,24 +191,7 @@ export function useModalDialog({
         return;
       }
 
-      if (event.key !== "Tab") return;
-      const focusable = getFocusableElements(dialog);
-      const first = focusable[0];
-      const last = focusable.at(-1);
-      if (!first || !last) {
-        event.preventDefault();
-        dialog.focus({ preventScroll: true });
-        return;
-      }
-
-      const activeElement = document.activeElement;
-      if (event.shiftKey && (activeElement === first || !dialog.contains(activeElement))) {
-        event.preventDefault();
-        last.focus({ preventScroll: true });
-      } else if (!event.shiftKey && (activeElement === last || !dialog.contains(activeElement))) {
-        event.preventDefault();
-        first.focus({ preventScroll: true });
-      }
+      if (event.key === "Tab") trapFocusInDialog(dialog, event, keepActive);
     };
 
     document.addEventListener("keydown", handleKeyDown);
@@ -194,7 +206,7 @@ export function useModalDialog({
         previouslyFocused.focus({ preventScroll: true });
       }
     };
-  }, [initialFocusRef, open]);
+  }, [initialFocusRef, keepActive, open]);
 
   const handleBackdropClick = (event: ReactMouseEvent) => {
     const isTopmost = openDialogStack[openDialogStack.length - 1] === dialogIdRef.current;

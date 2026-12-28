@@ -3,35 +3,35 @@ import { useQuery } from "@tanstack/react-query";
 import { parseResponse } from "hono/client";
 import { queryClient, queryKeys } from "../queryClient.ts";
 import { libraryDownloadsClient } from "../utils/api/clients/libraryDownloads.ts";
-import { clearLibraryPageCache } from "../utils/api/endpoints/library.ts";
-import type { ActiveDownloadTrack } from "../utils/activeDownloads.ts";
+import { refreshTrackAvailability } from "../utils/libraryScanRefresh";
+import { isWebSocketOpen } from "../utils/webSocketConnection";
+import type { ActiveDownloadTrack, ActiveDownloads } from "../utils/activeDownloads.ts";
 import {
-  finishedActiveDownloads,
+  ACTIVE_DOWNLOAD_POLL_MS,
+  activeDownloadsPollInterval,
   hasActiveDownloads,
   indexActiveDownloads,
   isAlbumDownloading,
   isArtistDownloading,
   isTrackDownloading,
+  trackDownload,
   normalizeActiveDownloads,
+  shouldRefetchActiveDownloads,
 } from "../utils/activeDownloads.ts";
-
-const ACTIVE_POLL_MS = 5_000;
-
-const refreshFinishedDownloads = () => {
-  clearLibraryPageCache();
-  void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix });
-  void queryClient.invalidateQueries({ queryKey: ["search"] });
-  void queryClient.invalidateQueries({ queryKey: queryKeys.artistDetailsPrefix });
-};
+import { useWebSocketStatus } from "./useWebSocket.ts";
 
 const fetchActiveDownloads = async ({ signal }: { signal: AbortSignal }) => {
-  const previous = queryClient.getQueryData(queryKeys.activeDownloads);
+  const previous = queryClient.getQueryData<ActiveDownloads>(queryKeys.activeDownloads);
   const next = normalizeActiveDownloads(
     await parseResponse(
-      libraryDownloadsClient.downloads.active.$get(undefined, { init: { signal } }),
+      libraryDownloadsClient.downloads.state.$get(undefined, { init: { signal } }),
     ),
   );
-  if (previous && finishedActiveDownloads(previous, next)) refreshFinishedDownloads();
+  if (!isWebSocketOpen() && previous?.tracks.length) {
+    const index = sharedIndex(next);
+    if (previous.tracks.some((track) => !isTrackDownloading(index, track)))
+      refreshTrackAvailability();
+  }
   return next;
 };
 
@@ -46,12 +46,32 @@ const sharedIndex = (data: Parameters<typeof indexActiveDownloads>[0]) => {
   return index;
 };
 
+export const refetchActiveDownloads = (reconnected = false) => {
+  if (typeof document !== "undefined" && !shouldRefetchActiveDownloads(document.visibilityState)) {
+    return;
+  }
+  if (
+    reconnected &&
+    queryClient.getQueryData<ActiveDownloads>(queryKeys.activeDownloads)?.tracks.length
+  )
+    refreshTrackAvailability();
+  void queryClient.invalidateQueries({ queryKey: queryKeys.activeDownloads });
+};
+
+export function currentTrackDownload(track: ActiveDownloadTrack) {
+  const current = queryClient.getQueryData<ActiveDownloads>(queryKeys.activeDownloads);
+  return current && trackDownload(sharedIndex(current), track);
+}
+
 export function useActiveDownloads() {
+  const isConnected = useWebSocketStatus();
+
   const { data } = useQuery({
     queryKey: queryKeys.activeDownloads,
     queryFn: fetchActiveDownloads,
-    staleTime: ACTIVE_POLL_MS,
-    refetchInterval: (query) => (hasActiveDownloads(query.state.data) ? ACTIVE_POLL_MS : false),
+    staleTime: ACTIVE_DOWNLOAD_POLL_MS,
+    refetchInterval: (query) =>
+      activeDownloadsPollInterval(isConnected, hasActiveDownloads(query.state.data)),
   });
   return useMemo(() => {
     const index = sharedIndex(data);
@@ -60,8 +80,7 @@ export function useActiveDownloads() {
         isAlbumDownloading(index, albumMbid),
       isArtistDownloading: (artistMbid: string | null | undefined) =>
         isArtistDownloading(index, artistMbid),
-      isTrackDownloading: (track: ActiveDownloadTrack | null | undefined) =>
-        isTrackDownloading(index, track),
+      trackDownload: (track: ActiveDownloadTrack) => trackDownload(index, track),
     };
   }, [data]);
 }

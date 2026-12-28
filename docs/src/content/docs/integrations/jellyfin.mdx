@@ -3,7 +3,7 @@ title: Jellyfin
 description: Point Jellyfin at the Aurral Library folder and its playlist files, and import Jellyfin plays.
 ---
 
-Jellyfin is optional. Jellyfin scans the Library folder and imports the playlist files that Aurral writes for every flow and static playlist. Aurral does not connect to Jellyfin for this. To bring your Jellyfin plays into Wrapped and recommendations, connect it in **Settings > Listening**.
+Jellyfin is optional. Jellyfin scans the Library folder and imports the playlist files that Aurral writes for every flow and static playlist. Aurral does not connect to Jellyfin for this. To bring your Jellyfin plays into Wrapped and recommendations, connect it in **Settings > Listening > Bring your own history**.
 
 ## Setup
 
@@ -18,7 +18,7 @@ Aurral writes an M3U file for each enabled flow and each static playlist to `_pl
 
 - Jellyfin imports each file as a playlist that every Jellyfin user can see.
 - Jellyfin applies a change a minute or two after the file changes. Aurral writes each changed file again a few minutes later, so tracks that Jellyfin was still indexing appear too.
-- The files list each track by its full path in Aurral. Jellyfin must see the Library folder and your read-only folders at the same paths.
+- Tracks in the Library folder use paths relative to the playlist file, so Jellyfin can mount the Library folder at any path. Tracks from read-only folders use their full path in Aurral, so mount read-only folders at the same path in both containers.
 - When a playlist is deleted or its flow is turned off, Aurral removes its file and Jellyfin removes the playlist.
 
 Edit these playlists in Aurral, not in Jellyfin.
@@ -29,12 +29,11 @@ Jellyfin keeps no play history that Aurral can read on its own. The **Playback R
 
 1. In the Jellyfin dashboard, install **Playback Reporting** from the plugin catalog, then restart Jellyfin.
 2. In the dashboard, open **API Keys** and create a key for Aurral.
-3. In Aurral, open **Settings > Listening > Jellyfin**.
-4. Enter the **Server URL**, your Jellyfin **Username**, and the **API key**.
-5. Select **Connect Jellyfin**.
+3. In Aurral, an admin opens **Settings > Listening > Bring your own history > Jellyfin**, enters the **Server URL**, and selects **Save server**.
+4. Each Aurral user opens **Settings > Listening > Bring your own history > Jellyfin**, enters their Jellyfin **Username** and **API key**, and selects **Connect Jellyfin**.
 
-Aurral imports the plays that Playback Reporting recorded for that user, then checks for new plays every hour. Playback Reporting starts recording when it is installed, so plays from before then are not imported. Each Aurral user connects their own Jellyfin username. Only admins can connect a server. **Disconnect** removes the plays that Aurral imported.
+Aurral imports the plays that Playback Reporting recorded for that user, then checks for new plays every hour. Playback Reporting starts recording when it is installed, so plays from before then are not imported. Only admins can set the server URL; once configured, each Aurral user connects their own Jellyfin username. **Disconnect** stops importing and keeps the plays Aurral imported unless you choose to delete them.
 
 ## Bring a Jellyfin playlist into Aurral
 
-Jellyfin cannot export a playlist as M3U on its own. Use a Jellyfin plugin or client that exports M3U files. Then, in Aurral, open **Library > Playlists**, open the create menu, select **Import playlist**, and select **M3U**.
+Jellyfin cannot export a playlist as M3U on its own. Use a Jellyfin plugin or client that exports M3U files. Then, in Aurral, open **Playlists**, open the create menu, select **Import playlist**, and select **M3U**.

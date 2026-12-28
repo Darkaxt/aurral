@@ -1,16 +1,21 @@
 import { useState, type ComponentProps, type ReactNode } from "react";
+import { Music } from "./icons";
 import ArtworkImage from "./ArtworkImage";
 
 type ReleaseCoverImageProps = Omit<ComponentProps<typeof ArtworkImage>, "src" | "onError"> & {
   src?: string | null;
   fallback?: string | null;
-  placeholder: ReactNode;
+  placeholder?: ReactNode;
 };
 
 export function ReleaseCoverImage({
   src,
   fallback,
-  placeholder,
+  placeholder = (
+    <span className="artist-media-placeholder--discover" aria-hidden="true">
+      <Music className="artist-icon-lg" />
+    </span>
+  ),
   ...props
 }: ReleaseCoverImageProps) {
   const [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set());

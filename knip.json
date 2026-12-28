@@ -1,0 +1,38 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "ignoreBinaries": ["ffmpeg", "cloudflared", "wrangler", "hyprctl"],
+  "ignoreDependencies": ["electron-builder", "wrangler"],
+  "workspaces": {
+    ".": {
+      "entry": [
+        "scripts/*.{ts,mts}",
+        "vitest.oracle.config.ts",
+        ".tests/**/*.oracle.ts",
+        "eden/catalogue/record.ts",
+        "eden/core.ts",
+        "eden/standins/*.ts",
+        "eden/plugins/**/*.js",
+        "web/*.js",
+        "web/functions/l/[[path]].js",
+        ".tests/track-matching/native-evaluation.mts"
+      ]
+    },
+    "backend": {
+      "entry": [
+        "services/backgroundWorkerProcess.ts",
+        "services/plugins/pluginRunner.ts",
+        "services/audioProfiles/profileAnalyzer.ts",
+        "services/databaseCompactor.ts"
+      ]
+    },
+    "frontend": {
+      "entry": ["src/hosted/entry.ts", "public/*.js"]
+    },
+    "docs": {
+      "entry": ["functions/_middleware.js", "src/scripts/*.js"]
+    },
+    "hosted": {
+      "entry": ["asset-worker.ts"]
+    }
+  }
+}

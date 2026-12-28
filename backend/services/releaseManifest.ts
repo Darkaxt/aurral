@@ -92,28 +92,28 @@ function sameTitle(left: string | null | undefined, right: string | null | undef
 }
 
 function groupArtists(group: ManifestGroupInput) {
-  const artists = (Array.isArray(group?.artists) ? group.artists : [])
+  const artists = (Array.isArray(group.artists) ? group.artists : [])
     .map((artist) => ({
-      id: id(artist?.id),
-      name: text(artist?.name || artist?.artistname),
-      aliases: unique(artist?.aliases || []),
+      id: id(artist.id),
+      name: text(artist.name || artist.artistname),
+      aliases: unique(artist.aliases || []),
     }))
     .filter((artist) => artist.name);
-  const lead = id(group?.artistId);
+  const lead = id(group.artistId);
   return artists.toSorted((left, right) => Number(right.id === lead) - Number(left.id === lead));
 }
 
 function parseTrack(track: ManifestTrackInput, index: number) {
   return {
     index,
-    title: text(track?.title),
-    trackNumber: positive(track?.trackPosition ?? track?.trackNumber),
-    discNumber: positive(track?.mediumNumber ?? track?.discNumber) || 1,
-    durationMs: positive(track?.durationMs),
-    recordingMbid: text(track?.recordingId || track?.recordingMbid) || null,
-    recordingMbidAliases: unique(track?.oldRecordingIds || track?.recordingMbidAliases || []),
-    artistId: id(track?.artistId || track?.artistMbid),
-    artistName: text(track?.artistName),
+    title: text(track.title),
+    trackNumber: positive(track.trackPosition ?? track.trackNumber),
+    discNumber: positive(track.mediumNumber ?? track.discNumber) || 1,
+    durationMs: positive(track.durationMs),
+    recordingMbid: text(track.recordingId || track.recordingMbid) || null,
+    recordingMbidAliases: unique(track.oldRecordingIds || track.recordingMbidAliases || []),
+    artistId: id(track.artistId || track.artistMbid),
+    artistName: text(track.artistName),
   };
 }
 
@@ -138,18 +138,34 @@ function isWhole(tracks: ParsedTrack[]) {
   );
 }
 
+function collectTrackRecordingAliases(
+  track: NonNullable<ManifestReleaseInput["tracks"]>[number],
+  collected: Map<string, Set<string>>,
+) {
+  const key = id(track.recordingId || track.recordingMbid);
+  const raw = track.oldRecordingIds || track.recordingMbidAliases;
+  if (!key || !raw?.length) return;
+  let set = collected.get(key);
+  if (!set) {
+    set = new Set<string>();
+    collected.set(key, set);
+  }
+  for (const alias of raw) {
+    const cleaned = text(alias);
+    if (cleaned) set.add(cleaned);
+  }
+}
+
 // MusicBrainz keeps the IDs of recordings merged into another, and files
 // tagged before the merge still carry them, whichever release listed them.
 function recordingAliases(group: ManifestGroupInput) {
-  const aliases = new Map<string, string[]>();
-  for (const release of group?.releases || []) {
-    for (const track of (release?.tracks || []).map(parseTrack)) {
-      const key = id(track.recordingMbid);
-      if (key && track.recordingMbidAliases.length)
-        aliases.set(key, [...(aliases.get(key) || []), ...track.recordingMbidAliases]);
+  const collected = new Map<string, Set<string>>();
+  for (const release of group.releases || []) {
+    for (const track of release.tracks || []) {
+      collectTrackRecordingAliases(track, collected);
     }
   }
-  return aliases;
+  return new Map([...collected].map(([key, set]) => [key, [...set]]));
 }
 
 // A release's tracks in running order, with the recording IDs merged into
@@ -162,13 +178,15 @@ function tracklist(
   if (!text(release?.id || release?.releaseMbid) || !listsEveryTrack(release)) return null;
   const parsed = inRunningOrder(listed.map(parseTrack));
   if (parsed.some((track) => !track.title) || !isWhole(parsed)) return null;
-  return parsed.map((track) => ({
-    ...track,
-    recordingMbidAliases: unique([
-      ...track.recordingMbidAliases,
-      ...(aliases.get(id(track.recordingMbid)) || []),
-    ]),
-  }));
+  return parsed.map((track) => {
+    const shared = aliases.get(id(track.recordingMbid));
+    return {
+      ...track,
+      recordingMbidAliases: shared
+        ? unique([...track.recordingMbidAliases, ...shared])
+        : track.recordingMbidAliases,
+    };
+  });
 }
 
 // The releases of a group that hold the job's track, placed as a manifest
@@ -178,10 +196,95 @@ export function releasesHolding<Release extends ManifestReleaseInput>(
   job: ManifestJobInput,
 ) {
   const aliases = recordingAliases(group);
-  return (group?.releases || []).filter((release) => {
+  return (group.releases || []).filter((release) => {
     const tracks = tracklist(release, aliases);
     return tracks && manifestIndexFor({ tracks }, job) != null;
   });
+}
+
+function buildManifestArtistContext(group: ManifestGroupInput, release: ManifestReleaseInput) {
+  const artists = groupArtists(group);
+  const artistNames = artists.length
+    ? artists.map((artist) => artist.name)
+    : unique([release.artistName, group.artistName]);
+  const compilation =
+    artistNames.some((name) => isVariousArtistsCredit(name)) ||
+    artists.some((artist) => isVariousArtistsCredit(artist.name, artist.id));
+  const albumArtists = artists.filter((artist) => !isVariousArtistsCredit(artist.name, artist.id));
+  const lead = id(group.artistId) || albumArtists[0]?.id || "";
+  const byId = new Map(artists.map((artist) => [artist.id, artist] as const));
+  const fallbackArtists = albumArtists
+    .map((artist) => artist.name)
+    .concat(artists.length ? [] : artistNames)
+    .filter(Boolean);
+  const fallbackAliases = unique(albumArtists.flatMap((artist) => artist.aliases));
+  const creditFor = (track: { artistName: string; artistId: string }) => {
+    if (track.artistName && !isVariousArtistsCredit(track.artistName)) {
+      return {
+        artists: [track.artistName],
+        artistAliases: byId.get(track.artistId)?.aliases || [],
+      };
+    }
+    const credited = track.artistId && byId.get(track.artistId);
+    if (credited && !isVariousArtistsCredit(credited.name, credited.id)) {
+      return {
+        artists: [credited.name],
+        artistAliases: credited.aliases,
+      };
+    }
+    // An unknown credit, or a compilation's, would be contradicted by the
+    // album artist, so the track names no artist.
+    if (compilation || (track.artistId && track.artistId !== lead)) {
+      return { artists: [], artistAliases: [] };
+    }
+    return { artists: fallbackArtists, artistAliases: fallbackAliases };
+  };
+  return { artistNames, compilation, creditFor };
+}
+
+const isOfficialRelease = (release: { status?: unknown } | null | undefined) =>
+  text(release?.status).toLowerCase() === "official";
+
+const isPseudoRelease = (release: { status?: unknown } | null | undefined) =>
+  text(release?.status).toLowerCase() === "pseudo-release";
+
+function officialPseudoAliases(
+  group: ManifestGroupInput,
+  release: ManifestReleaseInput,
+  manifestTitle: string,
+) {
+  if (!isPseudoRelease(release)) {
+    return {
+      albumAliases: [] as string[],
+      trackTitlesByRecording: new Map<string, string[]>(),
+    };
+  }
+  const officialReleases = (group.releases || []).filter(isOfficialRelease);
+  const titleKey = normalizeMatchText(manifestTitle);
+  const albumAliases = unique([
+    text(group.title),
+    ...officialReleases.map((entry) => entry.title),
+  ]).filter((title) => normalizeMatchText(title) !== titleKey);
+
+  const trackTitlesByRecording = new Map<string, string[]>();
+  for (const official of officialReleases) {
+    for (const track of official.tracks || []) {
+      const trackTitle = text(track.title);
+      if (!trackTitle) continue;
+      const ids = unique([
+        track.recordingId,
+        track.recordingMbid,
+        ...(track.oldRecordingIds || []),
+        ...(track.recordingMbidAliases || []),
+      ]).map(id);
+      for (const recording of ids) {
+        const list = trackTitlesByRecording.get(recording) || [];
+        if (!list.includes(trackTitle)) list.push(trackTitle);
+        trackTitlesByRecording.set(recording, list);
+      }
+    }
+  }
+  return { albumAliases, trackTitlesByRecording };
 }
 
 // The boundary parser for the exact edition a download must deliver. It takes
@@ -199,7 +302,7 @@ export function toReleaseManifest(
   if (!listed) return null;
   // A release keeps the lengths it lists, since a rip of it matches those.
   // A length it lacks is the median of its pressings' lengths.
-  const lengths = pressingLengths(group?.releases || [], release, aliases);
+  const lengths = pressingLengths(group.releases || [], release, aliases);
   const tracks = listed.map((track, index) => ({
     ...track,
     durationMs: track.durationMs ?? median(lengths[index] ?? []),
@@ -207,58 +310,42 @@ export function toReleaseManifest(
   const otherLengths = lengths.map((found, index) => [
     ...new Set(found.filter((length) => length !== tracks[index]?.durationMs)),
   ]);
-
-  const artists = groupArtists(group);
-  const artistNames = artists.length
-    ? artists.map((artist) => artist.name)
-    : unique([release?.artistName, group?.artistName]);
-  const compilation =
-    artistNames.some((name) => isVariousArtistsCredit(name)) ||
-    artists.some((artist) => isVariousArtistsCredit(artist.name, artist.id));
-  const albumArtists = artists.filter((artist) => !isVariousArtistsCredit(artist.name, artist.id));
-  const lead = id(group?.artistId) || albumArtists[0]?.id || "";
-  const byId = new Map(artists.map((artist) => [artist.id, artist] as const));
-  const creditFor = (track: (typeof tracks)[number]) => {
-    if (track.artistName && !isVariousArtistsCredit(track.artistName)) {
-      return {
-        artists: [track.artistName],
-        artistAliases: byId.get(track.artistId)?.aliases || [],
-      };
-    }
-    const credited = track.artistId && byId.get(track.artistId);
-    if (credited && !isVariousArtistsCredit(credited.name, credited.id)) {
-      return { artists: [credited.name], artistAliases: credited.aliases };
-    }
-    // An unknown credit, or a compilation's, would be contradicted by the
-    // album artist, so the track names no artist.
-    if (compilation || (track.artistId && track.artistId !== lead))
-      return { artists: [], artistAliases: [] };
-    return {
-      artists: albumArtists
-        .map((artist) => artist.name)
-        .concat(artists.length ? [] : artistNames)
-        .filter(Boolean),
-      artistAliases: unique(albumArtists.flatMap((artist) => artist.aliases)),
-    };
-  };
-
+  const { artistNames, compilation, creditFor } = buildManifestArtistContext(group, release);
+  const groupTitle = text(group.title);
+  const manifestTitle = text(release.title || release.albumName || groupTitle);
+  const { albumAliases, trackTitlesByRecording } = officialPseudoAliases(
+    group,
+    release,
+    manifestTitle,
+  );
   return {
     releaseMbid,
-    releaseGroupMbid: text(group?.id || release?.releaseGroupMbid) || null,
-    title: text(release?.title || release?.albumName || group?.title),
+    releaseGroupMbid: text(group.id || release.releaseGroupMbid) || null,
+    title: manifestTitle,
+    ...(groupTitle && { groupTitle }),
+    ...(albumAliases.length && { albumAliases }),
     artistNames,
     compilation,
-    secondaryTypes: unique(group?.secondaryTypes || []),
-    tracks: tracks.map((track, index) => ({
-      title: track.title,
-      ...creditFor(track),
-      durationMs: track.durationMs,
-      pressingDurationsMs: otherLengths[index],
-      trackNumber: track.trackNumber,
-      discNumber: track.discNumber,
-      recordingMbid: track.recordingMbid,
-      recordingMbidAliases: track.recordingMbidAliases,
-    })),
+    secondaryTypes: unique(group.secondaryTypes || []),
+    tracks: tracks.map((track, index) => {
+      const trackKey = normalizeMatchText(track.title);
+      const titleAliases = unique(
+        [track.recordingMbid, ...track.recordingMbidAliases]
+          .map(id)
+          .flatMap((recording) => trackTitlesByRecording.get(recording) || []),
+      ).filter((alias) => normalizeMatchText(alias) !== trackKey);
+      return {
+        title: track.title,
+        ...(titleAliases.length && { titleAliases }),
+        ...creditFor(track),
+        durationMs: track.durationMs,
+        pressingDurationsMs: otherLengths[index],
+        trackNumber: track.trackNumber,
+        discNumber: track.discNumber,
+        recordingMbid: track.recordingMbid,
+        recordingMbidAliases: track.recordingMbidAliases,
+      };
+    }),
   };
 }
 
@@ -273,21 +360,21 @@ type PlacedTrack = Pick<
 type PlaceableManifest = { tracks: PlacedTrack[] };
 
 function recordingIds(track: PlacedTrack) {
-  return [track.recordingMbid, ...(track.recordingMbidAliases || [])].map(id).filter(Boolean);
+  return [track.recordingMbid, ...track.recordingMbidAliases].map(id).filter(Boolean);
 }
 
 function jobRecordings(job: ManifestJobInput) {
-  return [job?.trackMbid, job?.recordingMbid, ...(job?.recordingMbidAliases || [])]
+  return [job.trackMbid, job.recordingMbid, ...(job.recordingMbidAliases || [])]
     .map(id)
     .filter(Boolean);
 }
 
 function positionScore(job: ManifestJobInput, track: PlacedTrack) {
-  const trackNumber = positive(job?.trackNumber);
+  const trackNumber = positive(job.trackNumber);
   if (!trackNumber) return 0;
   return (
     (track.trackNumber === trackNumber ? 2 : 0) +
-    ((track.discNumber || 1) === (positive(job?.discNumber) || 1) ? 1 : 0)
+    ((track.discNumber || 1) === (positive(job.discNumber) || 1) ? 1 : 0)
   );
 }
 
@@ -312,9 +399,9 @@ function pick(manifest: PlaceableManifest, job: ManifestJobInput, taken: Set<num
       positionScore(job, entry.track) > positionScore(job, best.track) ? entry : best,
     ).index;
   }
-  const title = text(job?.trackName);
+  const title = text(job.trackName);
   const compatible = open.filter(({ track }) => !contradicts(job, track));
-  const trackNumber = positive(job?.trackNumber);
+  const trackNumber = positive(job.trackNumber);
   const placed = trackNumber
     ? compatible.find(
         ({ track }) => positionScore(job, track) === 3 && sameTitle(track.title, title),
@@ -337,23 +424,36 @@ export function mapRequest(manifest: PlaceableManifest | null | undefined, jobs:
   const wanted = new Map<number, string>();
   const offManifest: string[] = [];
   const list = Array.isArray(jobs) ? jobs : [];
-  if (!manifest?.tracks?.length) return { wanted, offManifest: list.map((job) => job.id) };
+  if (!manifest?.tracks.length) {
+    return {
+      wanted,
+      offManifest: list.map((job) => job.id),
+    };
+  }
   const specificity = (job: ManifestJobInput) =>
-    (jobRecordings(job).length ? 2 : 0) + (positive(job?.trackNumber) ? 1 : 0);
+    (jobRecordings(job).length ? 2 : 0) + (positive(job.trackNumber) ? 1 : 0);
   const ordered = list.toSorted((left, right) => specificity(right) - specificity(left));
   for (const job of ordered) {
     const index = pick(manifest, job, new Set(wanted.keys()));
     if (index == null) offManifest.push(job.id);
     else wanted.set(index, job.id);
   }
-  return { wanted: new Map([...wanted].sort(([left], [right]) => left - right)), offManifest };
+  return {
+    wanted: new Map([...wanted].sort(([left], [right]) => left - right)),
+    offManifest,
+  };
 }
 
 export function manifestIndexFor(
   manifest: PlaceableManifest | null | undefined,
   job: ManifestJobInput,
 ) {
-  const { wanted } = mapRequest(manifest, [{ ...job, id: job?.id ?? "request" }]);
+  const { wanted } = mapRequest(manifest, [
+    {
+      ...job,
+      id: job.id ?? "request",
+    },
+  ]);
   return [...wanted.keys()][0] ?? null;
 }
 
@@ -365,7 +465,7 @@ export function trackRequestFor(
   manifest: ReleaseManifest,
   index: number | null = manifestIndexFor(manifest, job),
 ) {
-  const track = index == null ? null : manifest?.tracks?.[index];
+  const track = index == null ? null : manifest.tracks[index];
   if (!track) return null;
   const base = buildResolvedJobTrack(job);
   const requested = jobRecordings(job);
@@ -381,14 +481,12 @@ export function trackRequestFor(
     pressingDurationsMs: track.pressingDurationsMs || [],
     trackNumber: track.trackNumber,
     discNumber: track.discNumber,
+    titleAliases: track.titleAliases || [],
+    albumAliases: manifest.albumAliases || [],
     albumTrackCount: manifest.tracks.length,
     albumTrackTitles: manifest.tracks.map((entry) => entry.title),
     secondaryTypes: manifest.secondaryTypes,
-    artistAliases: unique([
-      ...(base.artistAliases || []),
-      ...track.artists,
-      ...track.artistAliases,
-    ]).filter(
+    artistAliases: unique([...base.artistAliases, ...track.artists, ...track.artistAliases]).filter(
       (name) =>
         !isVariousArtistsCredit(name) &&
         normalizeMatchText(name) !== normalizeMatchText(base.artistName),

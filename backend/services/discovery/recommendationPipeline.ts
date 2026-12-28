@@ -173,6 +173,9 @@ interface MergedRecommendation extends DiscoveryRecommendation {
 
 export const STARTER_SEED_SOURCE = "charts";
 
+export const hasPersonalSeeds = (seeds: { source?: string }[] = []) =>
+  seeds.some(({ source }) => source && source !== "library" && source !== STARTER_SEED_SOURCE);
+
 export const isChartPick = ({ sourceTypes = [] }: Pick<DiscoveryRecommendation, "sourceTypes">) =>
   sourceTypes.length > 0 && sourceTypes.every((source) => source === STARTER_SEED_SOURCE);
 
@@ -273,17 +276,54 @@ const normalizeTagList = (tags: string[] = []) =>
 
 const normalizeArtistIdentityKeys = (artist: ArtistIdentity) => {
   const keys: string[] = [];
-  const mbids = [artist?.id, artist?.mbid, artist?.foreignArtistId]
-    .map(normalizeMbid)
-    .filter(Boolean);
+  const mbids = [artist.id, artist.mbid, artist.foreignArtistId].map(normalizeMbid).filter(Boolean);
   for (const mbid of mbids) {
     keys.push(`mbid:${mbid}`);
   }
-  const names = [artist?.name, artist?.artistName].map(normalizeText).filter(Boolean);
+  const names = [artist.name, artist.artistName].map(normalizeText).filter(Boolean);
   for (const name of names) {
     keys.push(`name:${name}`);
   }
   return [...new Set(keys)];
+};
+
+const computeTagAffinity = (
+  normalizedTags: string[],
+  profileTagWeights: Map<string, number>,
+  tagAffinityMultiplier: number,
+) => {
+  const matchedTagWeights = new Map<string, number>();
+  for (const tag of normalizedTags) {
+    const weight = profileTagWeights.get(tag);
+    if (weight !== undefined) matchedTagWeights.set(tag, Number(weight || 0));
+  }
+  const matchedTags = topKeysFromMap(matchedTagWeights, 4);
+  const tagWeightSum = matchedTags.reduce(
+    (sum, tag) => sum + Number(profileTagWeights.get(tag) || 0),
+    0,
+  );
+  const scoreTagAffinity =
+    Math.min(45, tagWeightSum * 6 + matchedTags.length * 3) * tagAffinityMultiplier;
+  return { matchedTags, scoreTagAffinity };
+};
+
+const computeHydratedTagScore = (
+  recommendation: DiscoveryRecommendation,
+  normalizedTags: string[],
+  profileTagWeights: Map<string, number>,
+  overrideMultiplier?: number,
+) => {
+  const defaultMultiplier = Number(recommendation.discoveryDepth || 1) >= 2 ? 0.55 : 1;
+  const tagAffinityMultiplier = clamp(Number(overrideMultiplier ?? defaultMultiplier), 0, 1);
+  const { matchedTags, scoreTagAffinity } = computeTagAffinity(
+    normalizedTags,
+    profileTagWeights,
+    tagAffinityMultiplier,
+  );
+  const previousScoreTagAffinity = Number(recommendation.scoreTagAffinity || 0);
+  const previousTotal = Number(recommendation.scoreTotal || recommendation.score || 0);
+  const scoreTotal = Math.round(previousTotal - previousScoreTagAffinity + scoreTagAffinity);
+  return { matchedTags, scoreTagAffinity: Math.round(scoreTagAffinity), scoreTotal };
 };
 
 export const applyHydratedCandidateTags = (
@@ -293,49 +333,33 @@ export const applyHydratedCandidateTags = (
   options: { source?: string; tagAffinityMultiplier?: number } = {},
 ) => {
   const normalizedTags = normalizeTagList(candidateTags);
-  if (!recommendation || normalizedTags.length === 0) return recommendation;
+  if (normalizedTags.length === 0) return recommendation;
 
+  const tagSource = options.source || "artist";
   if (!(profileTagWeights instanceof Map) || profileTagWeights.size === 0) {
     return {
       ...recommendation,
       tags: normalizedTags,
       candidateTagsHydrated: true,
-      tagSource: options.source || "artist",
+      tagSource,
     };
   }
 
-  const matchedTagWeights = new Map<string, number>();
-  for (const tag of normalizedTags) {
-    if (!profileTagWeights.has(tag)) continue;
-    matchedTagWeights.set(tag, Number(profileTagWeights.get(tag) || 0));
-  }
-  const matchedTags = topKeysFromMap(matchedTagWeights, 4);
-  const tagWeightSum = matchedTags.reduce(
-    (sum, tag) => sum + Number(profileTagWeights.get(tag) || 0),
-    0,
+  const { matchedTags, scoreTagAffinity, scoreTotal } = computeHydratedTagScore(
+    recommendation,
+    normalizedTags,
+    profileTagWeights,
+    options.tagAffinityMultiplier,
   );
-  const tagAffinityMultiplier = clamp(
-    Number(
-      options.tagAffinityMultiplier ?? (Number(recommendation.discoveryDepth || 1) >= 2 ? 0.55 : 1),
-    ),
-    0,
-    1,
-  );
-  const scoreTagAffinity =
-    Math.min(45, tagWeightSum * 6 + matchedTags.length * 3) * tagAffinityMultiplier;
-  const previousScoreTagAffinity = Number(recommendation.scoreTagAffinity || 0);
-  const previousTotal = Number(recommendation.scoreTotal || recommendation.score || 0);
-  const scoreTotal = Math.round(previousTotal - previousScoreTagAffinity + scoreTagAffinity);
-
   return {
     ...recommendation,
     tags: normalizedTags,
     matchedTags,
-    scoreTagAffinity: Math.round(scoreTagAffinity),
+    scoreTagAffinity,
     scoreTotal,
     score: scoreTotal,
     candidateTagsHydrated: true,
-    tagSource: options.source || "artist",
+    tagSource,
   };
 };
 
@@ -343,7 +367,7 @@ const calculateSeedWeight = (
   seed: { source?: string; playcount?: number | null },
   index: number,
 ) => {
-  const source = normalizeText(seed?.source) || "library";
+  const source = normalizeText(seed.source) || "library";
   const baseWeight = (isOwnKey(SOURCE_BASE_WEIGHTS, source) ? SOURCE_BASE_WEIGHTS[source] : 0) || 1;
 
   if (source === "library") {
@@ -351,10 +375,62 @@ const calculateSeedWeight = (
     return Number((baseWeight + recencyBoost).toFixed(4));
   }
 
-  const playcount = Math.max(0, Number(seed?.playcount || 0));
+  const playcount = Math.max(0, Number(seed.playcount || 0));
   const playcountBoost = playcount > 0 ? Math.min(1.4, Math.log10(playcount + 1) * 0.4) : 0.15;
   return Number((baseWeight + playcountBoost).toFixed(4));
 };
+
+const parseSeedArtist = (artist: SeedArtistInput | undefined, index: number) => {
+  if (!artist) return null;
+  const artistName = String(artist.artistName || artist.name || "").trim();
+  if (!artistName) return null;
+  const mbid = normalizeMbid(artist.mbid || artist.id || artist.foreignArtistId);
+  const source = normalizeText(artist.source) || "library";
+  const playcount = Math.max(0, Number(artist.playcount || 0));
+  const weight = calculateSeedWeight({ source, playcount }, source === "library" ? index : 0);
+  const affinityInput = Number(artist.affinityWeight || 0);
+  return {
+    mbid,
+    artistName,
+    source,
+    identityKeys: buildSeedIdentityKeys(mbid, artistName),
+    playcount,
+    weight,
+    affinityInput,
+    profileBucket: normalizeText(artist.profileBucket) || null,
+  };
+};
+
+type ParsedSeedArtist = NonNullable<ReturnType<typeof parseSeedArtist>>;
+
+const mergeSeedIntoExisting = (
+  existing: DiscoverySeed,
+  parsed: ParsedSeedArtist,
+  seedsByKey: Map<string, DiscoverySeed>,
+) => {
+  existing.weight = Math.max(existing.weight, parsed.weight);
+  existing.playcount = Math.max(existing.playcount, parsed.playcount);
+  existing.affinityWeight = Math.max(existing.affinityWeight, parsed.affinityInput);
+  if (existing.source === "library" && parsed.source !== "library") {
+    existing.source = parsed.source;
+  }
+  if (!existing.profileBucket && parsed.profileBucket) {
+    existing.profileBucket = parsed.profileBucket;
+  }
+  if (!existing.mbid && parsed.mbid) {
+    existing.mbid = parsed.mbid;
+  }
+  for (const key of parsed.identityKeys) {
+    if (!existing.identityKeys.includes(key)) existing.identityKeys.push(key);
+    seedsByKey.set(key, existing);
+  }
+};
+
+const compareDiscoverySeeds = (left: DiscoverySeed, right: DiscoverySeed) =>
+  right.affinityWeight - left.affinityWeight ||
+  right.weight - left.weight ||
+  right.playcount - left.playcount ||
+  left.artistName.localeCompare(right.artistName);
 
 export const buildDiscoverySeedList = ({
   libraryArtists = [],
@@ -368,141 +444,78 @@ export const buildDiscoverySeedList = ({
   const seeds: DiscoverySeed[] = [];
 
   for (let index = 0; index < combined.length; index += 1) {
-    const artist = combined[index];
-    const mbid = normalizeMbid(artist?.mbid || artist?.id || artist?.foreignArtistId);
-    const artistName = String(artist?.artistName || artist?.name || "").trim();
-    if (!artistName) continue;
+    const parsed = parseSeedArtist(combined[index], index);
+    if (!parsed) continue;
 
-    const identityKeys = buildSeedIdentityKeys(mbid, artistName);
-    const source = normalizeText(artist?.source) || "library";
-    const nextWeight = calculateSeedWeight(
-      {
-        source,
-        playcount: artist?.playcount,
-      },
-      source === "library" ? index : 0,
-    );
-    const profileBucket = normalizeText(artist?.profileBucket) || null;
-
-    const existing = identityKeys.map((key) => seedsByKey.get(key)).find(Boolean);
+    const existing = parsed.identityKeys.map((key) => seedsByKey.get(key)).find(Boolean);
     if (existing) {
-      existing.weight = Math.max(existing.weight, nextWeight);
-      existing.playcount = Math.max(
-        Number(existing.playcount || 0),
-        Number(artist?.playcount || 0),
-      );
-      existing.affinityWeight = Math.max(
-        Number(existing.affinityWeight || 0),
-        Number(artist?.affinityWeight || 0),
-      );
-      if (existing.source === "library" && source !== "library") {
-        existing.source = source;
-      }
-      if (!existing.profileBucket && profileBucket) {
-        existing.profileBucket = profileBucket;
-      }
-      for (const key of identityKeys) {
-        if (!existing.identityKeys.includes(key)) {
-          existing.identityKeys.push(key);
-        }
-        seedsByKey.set(key, existing);
-      }
-      if (!existing.mbid && mbid) {
-        existing.mbid = mbid;
-      }
+      mergeSeedIntoExisting(existing, parsed, seedsByKey);
       continue;
     }
 
     const seed: DiscoverySeed = {
-      mbid,
-      artistName,
-      source,
-      identityKeys,
-      playcount: Math.max(0, Number(artist?.playcount || 0)),
-      weight: nextWeight,
-      affinityWeight: Math.max(nextWeight, Number(artist?.affinityWeight || 0) || nextWeight),
-      profileBucket,
+      mbid: parsed.mbid,
+      artistName: parsed.artistName,
+      source: parsed.source,
+      identityKeys: parsed.identityKeys,
+      playcount: parsed.playcount,
+      weight: parsed.weight,
+      affinityWeight: Math.max(parsed.weight, parsed.affinityInput || parsed.weight),
+      profileBucket: parsed.profileBucket,
     };
-    identityKeys.forEach((key) => seedsByKey.set(key, seed));
+    parsed.identityKeys.forEach((key) => seedsByKey.set(key, seed));
     seeds.push(seed);
   }
 
-  return seeds.sort((left, right) => {
-    if (right.affinityWeight !== left.affinityWeight) {
-      return right.affinityWeight - left.affinityWeight;
-    }
-    if (right.weight !== left.weight) {
-      return right.weight - left.weight;
-    }
-    if (right.playcount !== left.playcount) {
-      return right.playcount - left.playcount;
-    }
-    return left.artistName.localeCompare(right.artistName);
-  });
+  return seeds.sort(compareDiscoverySeeds);
 };
 
 const LIKED_SEED_SHARE = 0.2;
-const HISTORY_SEED_SHARE = 0.6;
 const LIKED_SEED_AFFINITY = 2.4;
 const STARTER_SEED_TARGET = 24;
 
 export const selectDiscoverySeeds = ({
   likedArtists = [],
   historyArtists = [],
-  libraryArtists = [],
-  starterArtists = [],
+  getLibraryArtists,
+  getStarterArtists,
   limit = 50,
   excludedKeys = new Set(),
 }: {
   likedArtists?: SeedArtistInput[];
   historyArtists?: SeedArtistInput[];
-  libraryArtists?: SeedArtistInput[];
-  starterArtists?: SeedArtistInput[];
+  getLibraryArtists: () => SeedArtistInput[];
+  getStarterArtists: () => SeedArtistInput[];
   limit?: number;
   excludedKeys?: Set<string>;
-} = {}) => {
+}) => {
   const isAllowed = (artist: SeedArtistInput) => !matchesArtistKeys(artist, excludedKeys);
-  const liked = likedArtists.filter(isAllowed);
   const history = historyArtists.filter(isAllowed);
-  const library = libraryArtists.filter(isAllowed);
-
-  const likedCount = Math.min(liked.length, Math.max(1, Math.round(limit * LIKED_SEED_SHARE)));
-  const remaining = Math.max(0, limit - likedCount);
-  const historyTarget = library.length > 0 ? Math.ceil(remaining * HISTORY_SEED_SHARE) : remaining;
-  const libraryCount = Math.min(
-    library.length,
-    remaining - Math.min(history.length, historyTarget),
-  );
-  const historyCount = Math.min(history.length, remaining - libraryCount);
-
+  const liked = likedArtists
+    .filter(isAllowed)
+    .slice(0, Math.max(1, Math.round(limit * LIKED_SEED_SHARE), limit - history.length))
+    .map((artist) => ({
+      ...artist,
+      source: "feedback",
+      profileBucket: "liked",
+      affinityWeight: LIKED_SEED_AFFINITY,
+    }));
   const personal = buildDiscoverySeedList({
-    historyArtists: [
-      ...liked.slice(0, likedCount).map((artist) => ({
-        ...artist,
-        source: "feedback",
-        profileBucket: "liked",
-        affinityWeight: LIKED_SEED_AFFINITY,
-      })),
-      ...history.slice(0, historyCount),
-    ],
-    libraryArtists: library.slice(0, libraryCount),
-  }).slice(0, limit);
+    historyArtists: [...liked, ...history].slice(0, limit),
+  });
+  if (personal.length) return personal;
 
-  const starterCount = Math.min(limit, STARTER_SEED_TARGET) - personal.length;
-  if (starterCount <= 0) return personal;
-  const takenKeys = new Set(personal.flatMap((seed) => seed.identityKeys));
-  const starters = starterArtists
-    .filter((artist) => {
-      const keys = normalizeArtistIdentityKeys(artist);
-      if (keys.some((key) => takenKeys.has(key)) || matchesArtistKeys(artist, excludedKeys)) {
-        return false;
-      }
-      keys.forEach((key) => takenKeys.add(key));
-      return true;
-    })
-    .slice(0, starterCount)
-    .map((artist) => ({ ...artist, source: STARTER_SEED_SOURCE, profileBucket: "starter" }));
-  return [...personal, ...buildDiscoverySeedList({ historyArtists: starters })];
+  const library = buildDiscoverySeedList({
+    libraryArtists: getLibraryArtists().filter(isAllowed).slice(0, limit),
+  });
+  if (library.length) return library;
+
+  return buildDiscoverySeedList({
+    historyArtists: getStarterArtists()
+      .filter(isAllowed)
+      .slice(0, Math.min(limit, STARTER_SEED_TARGET))
+      .map((artist) => ({ ...artist, source: STARTER_SEED_SOURCE, profileBucket: "starter" })),
+  });
 };
 
 const buildReasonCodes = ({
@@ -528,7 +541,7 @@ const buildReasonCodes = ({
   if (seedCoverage >= 3) codes.push("multi_seed");
   else if (seedCoverage >= 2) codes.push("seed_consensus");
   if (discoveryDepth >= 2) codes.push("two_hop");
-  if ((sourceTypes || []).some((entry) => entry !== "library")) {
+  if (sourceTypes.some((entry) => entry !== "library")) {
     codes.push("history_aligned");
   }
   if (scoreNovelty >= 18) codes.push("deeper_pick");
@@ -536,6 +549,138 @@ const buildReasonCodes = ({
   if (discoveryMode === "deeper") codes.push("mode_deeper");
   if (discoveryMode === "safer") codes.push("mode_safer");
   return [...new Set(codes)];
+};
+
+const scoreCandidateContribution = (
+  candidate: RecommendationCandidate,
+  seed: RecommendationSeed,
+  sourceTags: string[],
+  profileTagWeights: Map<string, number>,
+) => {
+  const seedWeight = Number(seed.weight || 1);
+  const affinityWeight = Math.max(seedWeight, Number(seed.affinityWeight || 0));
+  const matchScore = clamp(Number(candidate.match || 0), 0, 1);
+  const similarityMultiplier = clamp(
+    Number(candidate.similarityMultiplier ?? seed.similarityMultiplier ?? 1),
+    0,
+    1,
+  );
+  const tagAffinityMultiplier = clamp(
+    Number(candidate.tagAffinityMultiplier ?? seed.tagAffinityMultiplier ?? 1),
+    0,
+    1,
+  );
+  const discoveryDepth = Math.max(
+    1,
+    Math.round(Number(candidate.discoveryDepth ?? seed.discoveryDepth ?? 1) || 1),
+  );
+  const normalizedTags = normalizeTagList(sourceTags);
+  const matchedTags = normalizedTags.filter((tag) => profileTagWeights.has(tag));
+  const tagWeightSum = matchedTags.reduce(
+    (sum, tag) => sum + Number(profileTagWeights.get(tag) || 0),
+    0,
+  );
+  const scoreSimilarity = Math.max(0, matchScore * 100 * seedWeight * similarityMultiplier);
+  const scoreTagAffinity =
+    Math.min(45, tagWeightSum * 6 + matchedTags.length * 3) * tagAffinityMultiplier;
+  return {
+    seedWeight,
+    matchScore,
+    discoveryDepth,
+    normalizedTags,
+    matchedTags,
+    scoreSimilarity,
+    scoreTagAffinity,
+    perSeedContribution: scoreSimilarity + scoreTagAffinity + affinityWeight * 4,
+  };
+};
+
+type CandidateContribution = ReturnType<typeof scoreCandidateContribution>;
+
+const buildSupportingSeed = (seed: RecommendationSeed, seedWeight: number): SupportingSeed => ({
+  artistName: seed.artistName,
+  source: seed.source || "library",
+  weight: seedWeight,
+  profileBucket: seed.profileBucket || null,
+});
+
+const mergeCandidateIntoExisting = (
+  existing: RecommendationAccumulatorEntry,
+  candidate: RecommendationCandidate,
+  mbid: string | null,
+  seed: RecommendationSeed,
+  scored: CandidateContribution,
+  profileTagWeights: Map<string, number>,
+) => {
+  const seedSource = seed.source || "library";
+  existing.scoreSimilarity += scored.scoreSimilarity;
+  existing.scoreTagAffinity += scored.scoreTagAffinity;
+  existing.rawContribution += scored.perSeedContribution;
+  existing.bestMatch = Math.max(existing.bestMatch, scored.matchScore);
+  existing.tagOverlapCount += scored.matchedTags.length;
+  existing.seedWeights.push(scored.seedWeight);
+  existing.supportingSeeds.set(seed.artistName, buildSupportingSeed(seed, scored.seedWeight));
+  existing.sourceTypes.add(seedSource);
+  for (const tag of scored.matchedTags) {
+    existing.matchedTagWeights.set(
+      tag,
+      Math.max(
+        Number(existing.matchedTagWeights.get(tag) || 0),
+        Number(profileTagWeights.get(tag) || 0),
+      ),
+    );
+  }
+  if (!existing.image && candidate.image) existing.image = candidate.image;
+  mergeTags(existing.tags, scored.normalizedTags);
+  if (mbid && !existing.id) existing.id = mbid;
+  existing.discoveryDepth = Math.min(
+    Number(existing.discoveryDepth || scored.discoveryDepth),
+    scored.discoveryDepth,
+  );
+};
+
+const createCandidateAccumulatorEntry = (
+  candidate: RecommendationCandidate,
+  mbid: string | null,
+  name: string,
+  seed: RecommendationSeed,
+  scored: CandidateContribution,
+  profileTagWeights: Map<string, number>,
+): RecommendationAccumulatorEntry => {
+  const tags = new Set<string>();
+  mergeTags(tags, scored.normalizedTags);
+  const matchedTagWeights = new Map<string, number>();
+  for (const tag of scored.matchedTags) {
+    matchedTagWeights.set(tag, Number(profileTagWeights.get(tag) || 0));
+  }
+  return {
+    id: mbid,
+    name,
+    type: "Artist",
+    image: candidate.image || null,
+    bestMatch: scored.matchScore,
+    rawContribution: scored.perSeedContribution,
+    scoreSimilarity: scored.scoreSimilarity,
+    scoreTagAffinity: scored.scoreTagAffinity,
+    tagOverlapCount: scored.matchedTags.length,
+    tags,
+    seedWeights: [scored.seedWeight],
+    matchedTagWeights,
+    discoveryDepth: scored.discoveryDepth,
+    sourceTypes: new Set([seed.source || "library"]),
+    supportingSeeds: new Map([[seed.artistName, buildSupportingSeed(seed, scored.seedWeight)]]),
+  };
+};
+
+const resolveCandidateIdentity = (
+  candidate: RecommendationCandidate,
+  existingArtistKeys: Set<string>,
+) => {
+  const name = String(candidate.name || "").trim();
+  const mbid = normalizeMbid(candidate.mbid);
+  if (!name && !mbid) return null;
+  if (matchesArtistKeys({ mbid, name }, existingArtistKeys)) return null;
+  return { name, mbid, candidateKey: mbid || `name:${normalizeText(name)}` };
 };
 
 export const addRecommendationCandidate = (
@@ -554,118 +699,28 @@ export const addRecommendationCandidate = (
     existingArtistKeys?: Set<string>;
   } = {},
 ) => {
-  if (!accumulator || !candidate || !seed) return;
+  if (!candidate || !seed) return;
 
-  const name = String(candidate?.name || "").trim();
-  const mbid = normalizeMbid(candidate?.mbid);
-  if (!name && !mbid) return;
+  const identity = resolveCandidateIdentity(candidate, existingArtistKeys);
+  if (!identity) return;
 
-  if (matchesArtistKeys({ mbid, name }, existingArtistKeys)) return;
-
-  const candidateKey = mbid || `name:${normalizeText(name)}`;
-  if (!candidateKey) return;
-
-  const seedWeight = Number(seed?.weight || 1);
-  const affinityWeight = Math.max(seedWeight, Number(seed?.affinityWeight || 0));
-  const matchScore = clamp(Number(candidate?.match || 0), 0, 1);
-  const similarityMultiplier = clamp(
-    Number(candidate?.similarityMultiplier ?? seed?.similarityMultiplier ?? 1),
-    0,
-    1,
-  );
-  const tagAffinityMultiplier = clamp(
-    Number(candidate?.tagAffinityMultiplier ?? seed?.tagAffinityMultiplier ?? 1),
-    0,
-    1,
-  );
-  const discoveryDepth = Math.max(
-    1,
-    Math.round(Number(candidate?.discoveryDepth ?? seed?.discoveryDepth ?? 1) || 1),
-  );
-  const normalizedTags = (Array.isArray(sourceTags) ? sourceTags : [])
-    .map(normalizeText)
-    .filter(Boolean);
-  const matchedTags = normalizedTags.filter((tag) => profileTagWeights.has(tag));
-  const tagWeightSum = matchedTags.reduce(
-    (sum, tag) => sum + Number(profileTagWeights.get(tag) || 0),
-    0,
-  );
-  const scoreSimilarity = Math.max(0, matchScore * 100 * seedWeight * similarityMultiplier);
-  const scoreTagAffinity =
-    Math.min(45, tagWeightSum * 6 + matchedTags.length * 3) * tagAffinityMultiplier;
-  const perSeedContribution = scoreSimilarity + scoreTagAffinity + affinityWeight * 4;
-
+  const { name, mbid, candidateKey } = identity;
+  const scored = scoreCandidateContribution(candidate, seed, sourceTags, profileTagWeights);
   const existing = accumulator.get(candidateKey);
   if (existing) {
-    existing.scoreSimilarity += scoreSimilarity;
-    existing.scoreTagAffinity += scoreTagAffinity;
-    existing.rawContribution += perSeedContribution;
-    existing.bestMatch = Math.max(existing.bestMatch, matchScore);
-    existing.tagOverlapCount += matchedTags.length;
-    existing.seedWeights.push(seedWeight);
-    existing.supportingSeeds.set(seed.artistName, {
-      artistName: seed.artistName,
-      source: seed.source || "library",
-      weight: seedWeight,
-      profileBucket: seed.profileBucket || null,
-    });
-    existing.sourceTypes.add(seed.source || "library");
-    matchedTags.forEach((tag) => {
-      existing.matchedTagWeights.set(
-        tag,
-        Math.max(
-          Number(existing.matchedTagWeights.get(tag) || 0),
-          Number(profileTagWeights.get(tag) || 0),
-        ),
-      );
-    });
-    if (!existing.image && candidate?.image) {
-      existing.image = candidate.image;
-    }
-    mergeTags(existing.tags, normalizedTags);
-    if (mbid && !existing.id) {
-      existing.id = mbid;
-    }
-    existing.discoveryDepth = Math.min(
-      Number(existing.discoveryDepth || discoveryDepth),
-      discoveryDepth,
-    );
+    mergeCandidateIntoExisting(existing, candidate, mbid, seed, scored, profileTagWeights);
     return;
   }
 
-  const tags = new Set<string>();
-  mergeTags(tags, normalizedTags);
-  const matchedTagWeights = new Map<string, number>();
-  matchedTags.forEach((tag) => {
-    matchedTagWeights.set(tag, Number(profileTagWeights.get(tag) || 0));
-  });
-  accumulator.set(candidateKey, {
-    id: mbid,
-    name,
-    type: "Artist",
-    image: candidate?.image || null,
-    bestMatch: matchScore,
-    rawContribution: perSeedContribution,
-    scoreSimilarity,
-    scoreTagAffinity,
-    tagOverlapCount: matchedTags.length,
-    tags,
-    seedWeights: [seedWeight],
-    matchedTagWeights,
-    discoveryDepth,
-    sourceTypes: new Set([seed.source || "library"]),
-    supportingSeeds: new Map([
-      [
-        seed.artistName,
-        {
-          artistName: seed.artistName,
-          source: seed.source || "library",
-          weight: seedWeight,
-          profileBucket: seed.profileBucket || null,
-        },
-      ],
-    ]),
-  });
+  accumulator.set(
+    candidateKey,
+    createCandidateAccumulatorEntry(candidate, mbid, name, seed, scored, profileTagWeights),
+  );
+};
+
+const resolveDiscoveryTier = (scoreNovelty: number, bestMatch: number) => {
+  if (scoreNovelty >= 18) return "deeper";
+  return bestMatch >= 0.72 ? "safer" : "balanced";
 };
 
 const finalizeRecommendationEntry = (
@@ -712,8 +767,7 @@ const finalizeRecommendationEntry = (
     20,
     98,
   );
-  const discoveryTier =
-    scoreNovelty >= 18 ? "deeper" : entry.bestMatch >= 0.72 ? "safer" : "balanced";
+  const discoveryTier = resolveDiscoveryTier(scoreNovelty, entry.bestMatch);
 
   const baseTotal =
     entry.scoreSimilarity +
@@ -759,7 +813,7 @@ export const finalizeRecommendationAccumulator = (
   limit = 100,
   options: { discoveryMode?: string } = {},
 ) => {
-  const discoveryMode = normalizeDiscoveryMode(options?.discoveryMode);
+  const discoveryMode = normalizeDiscoveryMode(options.discoveryMode);
   return [...accumulator.values()]
     .map((entry) => finalizeRecommendationEntry(entry, discoveryMode))
     .filter((entry) => entry.name)
@@ -785,7 +839,7 @@ const FEEDBACK_ACTIONS = new Set<string | null | undefined>([
 ]);
 
 const isActiveFeedback = (entry: RecommendationFeedback, now: number) => {
-  if (!entry || typeof entry !== "object" || !FEEDBACK_ACTIONS.has(entry.action)) return false;
+  if (!FEEDBACK_ACTIONS.has(entry.action)) return false;
   if (!entry.expiresAt) return true;
   const time = new Date(entry.expiresAt).getTime();
   return Number.isFinite(time) ? time > now : true;
@@ -818,8 +872,8 @@ const feedbackAdjustmentForCandidate = (
   if (signals.length === 0) return { adjustment: 0, hidden: false };
   const candidateKeys = artistProbeKeys(candidate);
   const candidateTags = [...new Set(normalizeTagList(candidate.matchedTags))];
-  const candidateSeeds = (candidate.supportingSeeds || [])
-    .map((seed) => normalizeText(seed?.artistName))
+  const candidateSeeds = candidate.supportingSeeds
+    .map((seed) => normalizeText(seed.artistName))
     .filter(Boolean);
   let adjustment = 0;
 
@@ -843,119 +897,183 @@ const feedbackAdjustmentForCandidate = (
   return { adjustment, hidden: false };
 };
 
-const normalizeRerankEntry = (entry: DiscoveryRecommendation, mode: string) => ({
-  ...entry,
-  matchedTags: Array.isArray(entry?.matchedTags)
-    ? [...entry.matchedTags]
-    : Array.isArray(entry?.tags)
-      ? [...entry.tags].slice(0, 4)
-      : [],
-  supportingSeeds: Array.isArray(entry?.supportingSeeds)
-    ? [...entry.supportingSeeds]
-    : Array.isArray(entry?.sourceArtists)
-      ? entry.sourceArtists.map((artistName) => ({
-          artistName,
-          source: entry?.sourceType || "library",
-          weight: 1,
-        }))
-      : [],
-  sourceTypes: Array.isArray(entry?.sourceTypes)
-    ? [...entry.sourceTypes]
-    : entry?.sourceType
-      ? [entry.sourceType]
-      : [],
-  sourceMix: Array.isArray(entry?.sourceMix)
-    ? [...entry.sourceMix]
-    : Array.isArray(entry?.sourceTypes)
-      ? [...entry.sourceTypes]
-      : entry?.sourceType
-        ? [entry.sourceType]
-        : [],
-  reasonCodes: Array.isArray(entry?.reasonCodes) ? [...entry.reasonCodes] : [],
-  discoveryTier: entry?.discoveryTier || mode,
-  discoveryDepth: Number(entry?.discoveryDepth || 1) || 1,
-  confidence: Number(entry?.confidence || 0) || 0,
-});
+const resolveMatchedTags = (entry: DiscoveryRecommendation) => {
+  if (Array.isArray(entry.matchedTags)) return [...entry.matchedTags];
+  return Array.isArray(entry.tags) ? entry.tags.slice(0, 4) : [];
+};
+
+const resolveSupportingSeeds = (entry: DiscoveryRecommendation) => {
+  if (Array.isArray(entry.supportingSeeds)) return [...entry.supportingSeeds];
+  if (!Array.isArray(entry.sourceArtists)) return [];
+  const source = entry.sourceType || "library";
+  return entry.sourceArtists.map((artistName) => ({ artistName, source, weight: 1 }));
+};
+
+const resolveStringArrayWithFallback = (
+  primary: string[] | undefined,
+  fallback: string | null | undefined,
+) => {
+  if (Array.isArray(primary)) return [...primary];
+  return fallback ? [fallback] : [];
+};
+
+const normalizeRerankEntry = (entry: DiscoveryRecommendation, mode: string) => {
+  const sourceTypes = resolveStringArrayWithFallback(entry.sourceTypes, entry.sourceType);
+  return {
+    ...entry,
+    matchedTags: resolveMatchedTags(entry),
+    supportingSeeds: resolveSupportingSeeds(entry),
+    sourceTypes,
+    sourceMix: Array.isArray(entry.sourceMix) ? [...entry.sourceMix] : sourceTypes,
+    reasonCodes: Array.isArray(entry.reasonCodes) ? [...entry.reasonCodes] : [],
+    discoveryTier: entry.discoveryTier || mode,
+    discoveryDepth: Number(entry.discoveryDepth || 1) || 1,
+    confidence: Number(entry.confidence || 0) || 0,
+  };
+};
 
 type RerankEntry = ReturnType<typeof normalizeRerankEntry>;
 
+const storedEntryScore = (entry: RerankEntry) => Number(entry.scoreTotal || entry.score || 0);
+
 const compareByStoredScore = (left: RerankEntry, right: RerankEntry) => {
-  const leftScore = Number(left.scoreTotal || left.score || 0);
-  const rightScore = Number(right.scoreTotal || right.score || 0);
-  if (rightScore !== leftScore) return rightScore - leftScore;
-  if ((right.seedCount || 0) !== (left.seedCount || 0)) {
-    return (right.seedCount || 0) - (left.seedCount || 0);
-  }
+  const scoreDiff = storedEntryScore(right) - storedEntryScore(left);
+  if (scoreDiff !== 0) return scoreDiff;
+  const seedDiff = (right.seedCount || 0) - (left.seedCount || 0);
+  if (seedDiff !== 0) return seedDiff;
   return String(left.name || "").localeCompare(String(right.name || ""));
 };
 
-export const rerankRecommendations = (
-  recommendations: DiscoveryRecommendation[] = [],
-  limit = 100,
-  options: { discoveryMode?: string; feedback?: RecommendationFeedback[] } = {},
-) => {
-  const mode = normalizeDiscoveryMode(options.discoveryMode);
-  const multipliers = DISCOVERY_MODE_MULTIPLIERS[mode];
-  const feedbackSignals = buildFeedbackSignals(options.feedback);
-  const pool = [];
+const computeRerankBaseScore = (entry: RerankEntry, multipliers: DiscoveryModeMultipliers) =>
+  Number(entry.scoreSimilarity || 0) * multipliers.similarity +
+  Number(entry.scoreTagAffinity || 0) * multipliers.tagAffinity +
+  Number(entry.scoreSeedCoverage || 0) * multipliers.seedCoverage +
+  Number(entry.scoreNovelty || 0) * multipliers.novelty -
+  Number(entry.scorePopularityPenalty || 0) * multipliers.popularityPenalty +
+  Number(entry.scoreFreshnessBoost || 0) -
+  Number(entry.scoreAgingPenalty || 0);
 
+const OPENING_PICKS = 10;
+const EXPLORE_AFTER = 36;
+const CLOSE_MATCH_INTERVAL = 6;
+
+function feedMix(position: number) {
+  if (position < OPENING_PICKS) return position / OPENING_PICKS - 1;
+  if ((position + 1) % CLOSE_MATCH_INTERVAL === 0) return -1;
+  return Math.min(1, (position - OPENING_PICKS) / (EXPLORE_AFTER - OPENING_PICKS));
+}
+
+const buildRerankPool = (
+  recommendations: DiscoveryRecommendation[],
+  mode: string,
+  multipliers: DiscoveryModeMultipliers,
+  feedbackSignals: ReturnType<typeof buildFeedbackSignals>,
+  progressive: boolean,
+) => {
+  const pool = [];
   for (const recommendation of Array.isArray(recommendations) ? recommendations : []) {
     const entry = normalizeRerankEntry(recommendation, mode);
     const { adjustment, hidden } = feedbackAdjustmentForCandidate(entry, feedbackSignals);
     if (hidden) continue;
+    const baseScore = computeRerankBaseScore(entry, multipliers);
     pool.push({
       entry,
       feedbackAdjustment: adjustment,
-      baseScore:
-        Number(entry.scoreSimilarity || 0) * multipliers.similarity +
-        Number(entry.scoreTagAffinity || 0) * multipliers.tagAffinity +
-        Number(entry.scoreSeedCoverage || 0) * multipliers.seedCoverage +
-        Number(entry.scoreNovelty || 0) * multipliers.novelty -
-        Number(entry.scorePopularityPenalty || 0) * multipliers.popularityPenalty +
-        Number(entry.scoreFreshnessBoost || 0) -
-        Number(entry.scoreAgingPenalty || 0),
+      baseScore,
+      closer: progressive
+        ? computeRerankBaseScore(entry, DISCOVERY_MODE_MULTIPLIERS.safer) - baseScore
+        : 0,
+      further: progressive
+        ? computeRerankBaseScore(entry, DISCOVERY_MODE_MULTIPLIERS.deeper) - baseScore
+        : 0,
       tags: [...new Set(normalizeTagList(entry.matchedTags))],
       seeds: [
         ...new Set(
-          entry.supportingSeeds.map((seed) => normalizeText(seed?.artistName)).filter(Boolean),
+          entry.supportingSeeds.map((seed) => normalizeText(seed.artistName)).filter(Boolean),
         ),
       ],
     });
   }
-  pool.sort((left, right) => compareByStoredScore(left.entry, right.entry));
+  return pool.sort((left, right) => compareByStoredScore(left.entry, right.entry));
+};
 
-  const maxSelected = Math.max(1, Number(limit) || 100);
-  const selectedTagCounts = new Map<string, number>();
-  const selectedSeedCounts = new Map<string, number>();
-  const diversityPenaltyFor = (candidate: { tags: string[]; seeds: string[] }) => {
+type RerankPoolCandidate = ReturnType<typeof buildRerankPool>[number];
+
+const pickNextRerankCandidate = (
+  pool: RerankPoolCandidate[],
+  diversityPenalty: number,
+  mix: number,
+  selectedTagCounts: Map<string, number>,
+  selectedSeedCounts: Map<string, number>,
+) => {
+  let bestIndex = -1;
+  let bestScore = 0;
+  let bestPenalty = 0;
+  for (const [index, candidate] of pool.entries()) {
     let penalty = 0;
     for (const tag of candidate.tags) penalty += (selectedTagCounts.get(tag) || 0) * 1.8;
     for (const seed of candidate.seeds) penalty += (selectedSeedCounts.get(seed) || 0) * 2.6;
-    return penalty;
-  };
+    const score = Math.round(
+      candidate.baseScore +
+        Math.abs(mix) * (mix < 0 ? candidate.closer : candidate.further) -
+        penalty * diversityPenalty +
+        candidate.feedbackAdjustment,
+    );
+    if (bestIndex === -1 || score > bestScore) {
+      bestIndex = index;
+      bestScore = score;
+      bestPenalty = penalty;
+    }
+  }
+  return { bestIndex, bestScore, bestPenalty };
+};
+
+type RankingOptions = {
+  discoveryMode?: string;
+  feedback?: RecommendationFeedback[];
+  feedPosition?: number;
+};
+
+function countSelection(counts: Map<string, number>, keys: string[]) {
+  for (const key of keys) counts.set(key, (counts.get(key) ?? 0) + 1);
+}
+
+export const rerankRecommendations = (
+  recommendations: DiscoveryRecommendation[] = [],
+  limit = 100,
+  options: RankingOptions = {},
+) => {
+  const { feedPosition } = options;
+  const mode =
+    feedPosition === undefined ? normalizeDiscoveryMode(options.discoveryMode) : "balanced";
+  const multipliers = DISCOVERY_MODE_MULTIPLIERS[mode];
+  const pool = buildRerankPool(
+    recommendations,
+    mode,
+    multipliers,
+    buildFeedbackSignals(options.feedback),
+    feedPosition !== undefined,
+  );
+  const maxSelected = Math.max(1, Number(limit) || 100);
+  const selectedTagCounts = new Map<string, number>();
+  const selectedSeedCounts = new Map<string, number>();
   const selected = [];
 
   while (pool.length > 0 && selected.length < maxSelected) {
-    let bestIndex = -1;
-    let bestScore = 0;
-    let bestPenalty = 0;
-    for (const [index, candidate] of pool.entries()) {
-      const penalty = diversityPenaltyFor(candidate);
-      const score = Math.round(
-        candidate.baseScore - penalty * multipliers.diversityPenalty + candidate.feedbackAdjustment,
-      );
-      if (bestIndex === -1 || score > bestScore) {
-        bestIndex = index;
-        bestScore = score;
-        bestPenalty = penalty;
-      }
-    }
-
+    const mix = feedPosition === undefined ? 0 : feedMix(feedPosition + selected.length);
+    const target = mix < 0 ? DISCOVERY_MODE_MULTIPLIERS.safer : DISCOVERY_MODE_MULTIPLIERS.deeper;
+    const { bestIndex, bestScore, bestPenalty } = pickNextRerankCandidate(
+      pool,
+      multipliers.diversityPenalty +
+        Math.abs(mix) * (target.diversityPenalty - multipliers.diversityPenalty),
+      mix,
+      selectedTagCounts,
+      selectedSeedCounts,
+    );
     const [best] = pool.splice(bestIndex, 1);
     if (!best) break;
-    for (const tag of best.tags) selectedTagCounts.set(tag, (selectedTagCounts.get(tag) || 0) + 1);
-    for (const seed of best.seeds)
-      selectedSeedCounts.set(seed, (selectedSeedCounts.get(seed) || 0) + 1);
+    countSelection(selectedTagCounts, best.tags);
+    countSelection(selectedSeedCounts, best.seeds);
     selected.push({
       ...best.entry,
       scoreDiversityPenalty: Math.round(bestPenalty),
@@ -968,8 +1086,8 @@ export const rerankRecommendations = (
 };
 
 export const withArtistRouteId = (recommendation: DiscoveryRecommendation) => {
-  const mbid = normalizeMbid(recommendation?.id) || normalizeMbid(recommendation?.navigateTo);
-  return recommendation?.id === mbid && recommendation?.navigateTo === mbid
+  const mbid = normalizeMbid(recommendation.id) || normalizeMbid(recommendation.navigateTo);
+  return recommendation.id === mbid && recommendation.navigateTo === mbid
     ? recommendation
     : { ...recommendation, id: mbid, navigateTo: mbid };
 };
@@ -986,15 +1104,9 @@ const matchPercentForRank = (index: number, count: number) =>
 
 export const serveRecommendations = (
   recommendations: DiscoveryRecommendation[] = [],
-  {
-    feedback = [],
-    discoveryMode,
-  }: { feedback?: RecommendationFeedback[]; discoveryMode?: string } = {},
+  options: RankingOptions = {},
 ) => {
-  const ranked = rerankRecommendations(recommendations, recommendations.length, {
-    feedback,
-    discoveryMode,
-  });
+  const ranked = rerankRecommendations(recommendations, recommendations.length, options);
   return ranked.map((recommendation, index) => ({
     ...withArtistRouteId(recommendation),
     matchPercent: matchPercentForRank(index, ranked.length),
@@ -1011,7 +1123,7 @@ const parseTimeMs = (value: string | null | undefined, fallback = Date.now()) =>
 const getRecommendationPoolKeys = (recommendation: DiscoveryRecommendation) => {
   const keys = normalizeArtistIdentityKeys(recommendation);
   if (keys.length > 0) return keys;
-  const name = normalizeText(recommendation?.name);
+  const name = normalizeText(recommendation.name);
   return name ? [`name:${name}`] : [];
 };
 
@@ -1050,6 +1162,23 @@ const findRecommendationPoolMetadata = (
   return null;
 };
 
+const resolvePoolTimestamps = (
+  recommendation: DiscoveryRecommendation,
+  metadata: RecommendationPoolMetadata | null,
+  runStartedAt: string,
+  fresh: boolean,
+) => {
+  const firstDiscoveredAt =
+    metadata?.firstDiscoveredAt ||
+    recommendation.firstDiscoveredAt ||
+    recommendation.discoveredAt ||
+    runStartedAt;
+  const lastRecommendedAt = fresh
+    ? runStartedAt
+    : metadata?.lastRecommendedAt || recommendation.lastRecommendedAt || firstDiscoveredAt;
+  return { firstDiscoveredAt, lastRecommendedAt };
+};
+
 const applyRecommendationPoolMetadata = (
   recommendation: DiscoveryRecommendation,
   {
@@ -1066,11 +1195,12 @@ const applyRecommendationPoolMetadata = (
     runStartedMs: number;
   },
 ) => {
-  const firstDiscoveredAt =
-    metadata?.firstDiscoveredAt ||
-    recommendation.firstDiscoveredAt ||
-    recommendation.discoveredAt ||
-    runStartedAt;
+  const { firstDiscoveredAt, lastRecommendedAt } = resolvePoolTimestamps(
+    recommendation,
+    metadata,
+    runStartedAt,
+    fresh,
+  );
   const firstDiscoveredMs = parseTimeMs(firstDiscoveredAt, runStartedMs);
   const ageDays = Math.max(0, (runStartedMs - firstDiscoveredMs) / DAY_MS);
   const agingPenalty = fresh ? 0 : Math.min(80, Math.round(ageDays * 0.45));
@@ -1080,13 +1210,26 @@ const applyRecommendationPoolMetadata = (
     ...recommendation,
     firstDiscoveredAt,
     discoveredAt: recommendation.discoveredAt || firstDiscoveredAt,
-    lastRecommendedAt: fresh
-      ? runStartedAt
-      : metadata?.lastRecommendedAt || recommendation.lastRecommendedAt || firstDiscoveredAt,
+    lastRecommendedAt,
     recommendationPoolState: fresh ? "fresh" : "retained",
     scoreFreshnessBoost: Number(freshnessBoost.toFixed(2)),
     scoreAgingPenalty: Number(agingPenalty.toFixed(2)),
   };
+};
+
+export const canRetainRecommendations = (
+  previous: { source?: string }[],
+  current: { source: string }[],
+) => {
+  const origin = (source?: string) =>
+    source === "library" || source === STARTER_SEED_SOURCE ? source : "personal";
+  const next = origin(current[0]?.source);
+  return (
+    current.length > 0 &&
+    previous.length > 0 &&
+    next !== STARTER_SEED_SOURCE &&
+    previous.every(({ source }) => source && origin(source) === next)
+  );
 };
 
 export const mergeRetainedRecommendationPool = ({
@@ -1119,22 +1262,14 @@ export const mergeRetainedRecommendationPool = ({
         runStartedMs,
       }),
   );
-  const existing = Array.isArray(existingRecommendations) ? existingRecommendations : [];
-  const chartPickNames = new Set(existing.filter(isChartPick).map(({ name }) => name));
-  const viaChartPicks = ({ sourceTypes = [], sourceArtists = [] }: DiscoveryRecommendation) =>
-    sourceTypes.every((source) => source === "similar") &&
-    sourceArtists.length > 0 &&
-    sourceArtists.every((name) => chartPickNames.has(name));
-  const retained = existing
-    .filter((recommendation) => !isChartPick(recommendation) && !viaChartPicks(recommendation))
-    .map((recommendation, index) =>
-      applyRecommendationPoolMetadata(recommendation, {
-        fresh: false,
-        index,
-        runStartedAt,
-        runStartedMs,
-      }),
-    );
+  const retained = existingRecommendations.map((recommendation, index) =>
+    applyRecommendationPoolMetadata(recommendation, {
+      fresh: false,
+      index,
+      runStartedAt,
+      runStartedMs,
+    }),
+  );
   const merged = mergeResolvedRecommendations([...fresh, ...retained], existingArtistKeys);
 
   return rerankRecommendations(merged, normalizedLimit, {
@@ -1146,197 +1281,187 @@ export const mergeRetainedRecommendationPool = ({
   }));
 };
 
+const recommendationMbidOf = (recommendation: DiscoveryRecommendation) =>
+  normalizeMbid(recommendation.id) ||
+  normalizeMbid(recommendation.navigateTo) ||
+  normalizeMbid(recommendation.mbid) ||
+  normalizeMbid(recommendation.foreignArtistId);
+
+const copyArray = <T>(value: T[] | undefined) => (Array.isArray(value) ? [...value] : []);
+
+const maxNumber = (left: number | null | undefined, right: number | null | undefined) =>
+  Math.max(Number(left || 0), Number(right || 0));
+
+const mergeUniqueStrings = (existing: string[], incoming: string[]) => [
+  ...new Set([...existing, ...incoming]),
+];
+
+const createMergedEntry = (
+  recommendation: DiscoveryRecommendation,
+  recommendationMbid: string | null,
+): MergedRecommendation => ({
+  ...recommendation,
+  id: recommendationMbid,
+  navigateTo: recommendationMbid,
+  tags: copyArray(recommendation.tags),
+  matchedTags: copyArray(recommendation.matchedTags),
+  sourceArtists: copyArray(recommendation.sourceArtists),
+  sourceTypes: resolveStringArrayWithFallback(
+    recommendation.sourceTypes,
+    recommendation.sourceType,
+  ),
+  supportingSeeds: copyArray(recommendation.supportingSeeds),
+  sourceMix: copyArray(recommendation.sourceMix),
+  reasonCodes: copyArray(recommendation.reasonCodes),
+  popularityLabel: recommendation.popularityLabel || null,
+  popularityRank: recommendation.popularityRank || null,
+  listeners: Number(recommendation.listeners || 0) || 0,
+  playcount: Number(recommendation.playcount || 0) || 0,
+  discoveryDepth: Number(recommendation.discoveryDepth || 1) || 1,
+});
+
+const mergeNumericFields = (
+  existing: MergedRecommendation,
+  recommendation: DiscoveryRecommendation,
+) => {
+  existing.listeners = maxNumber(existing.listeners, recommendation.listeners);
+  existing.playcount = maxNumber(existing.playcount, recommendation.playcount);
+  existing.score = maxNumber(existing.score, recommendation.score);
+  existing.scoreTotal = maxNumber(
+    existing.scoreTotal,
+    recommendation.scoreTotal || recommendation.score,
+  );
+  existing.scoreSimilarity = maxNumber(existing.scoreSimilarity, recommendation.scoreSimilarity);
+  existing.scoreTagAffinity = maxNumber(existing.scoreTagAffinity, recommendation.scoreTagAffinity);
+  existing.scoreSeedCoverage = maxNumber(
+    existing.scoreSeedCoverage,
+    recommendation.scoreSeedCoverage,
+  );
+  existing.scoreNovelty = maxNumber(existing.scoreNovelty, recommendation.scoreNovelty);
+  existing.scorePopularityPenalty = maxNumber(
+    existing.scorePopularityPenalty,
+    recommendation.scorePopularityPenalty,
+  );
+  existing.seedCount = maxNumber(existing.seedCount, recommendation.seedCount);
+  existing.confidence = maxNumber(existing.confidence, recommendation.confidence);
+  existing.discoveryDepth = Math.min(
+    Number(existing.discoveryDepth || recommendation.discoveryDepth || 1) || 1,
+    Number(recommendation.discoveryDepth || 1) || 1,
+  );
+};
+
+const mergeListFields = (
+  existing: MergedRecommendation,
+  recommendation: DiscoveryRecommendation,
+) => {
+  existing.sourceArtists = mergeUniqueStrings(
+    existing.sourceArtists,
+    resolveStringArrayWithFallback(recommendation.sourceArtists, recommendation.sourceArtist),
+  );
+  existing.sourceTypes = mergeUniqueStrings(
+    existing.sourceTypes,
+    resolveStringArrayWithFallback(recommendation.sourceTypes, recommendation.sourceType),
+  );
+  existing.sourceMix = mergeUniqueStrings(existing.sourceMix, copyArray(recommendation.sourceMix));
+  existing.reasonCodes = mergeUniqueStrings(
+    existing.reasonCodes,
+    copyArray(recommendation.reasonCodes),
+  );
+  existing.tags = mergeUniqueStrings(existing.tags, copyArray(recommendation.tags));
+  existing.matchedTags = mergeUniqueStrings(
+    existing.matchedTags,
+    copyArray(recommendation.matchedTags),
+  );
+  existing.supportingSeeds = [
+    ...new Map(
+      [...existing.supportingSeeds, ...copyArray(recommendation.supportingSeeds)]
+        .filter((seed) => seed.artistName)
+        .map((seed) => [normalizeText(seed.artistName), seed]),
+    ).values(),
+  ];
+};
+
+const mergeIntoExistingRecommendation = (
+  existing: MergedRecommendation,
+  recommendation: DiscoveryRecommendation,
+  recommendationMbid: string | null,
+) => {
+  existing.id = existing.id || recommendationMbid;
+  existing.navigateTo = existing.navigateTo || recommendationMbid;
+  existing.image = existing.image || recommendation.image || null;
+  existing.popularityLabel = existing.popularityLabel || recommendation.popularityLabel || null;
+  existing.popularityRank = existing.popularityRank || recommendation.popularityRank || null;
+  existing.discoveryTier = existing.discoveryTier || recommendation.discoveryTier || "balanced";
+  mergeNumericFields(existing, recommendation);
+  mergeListFields(existing, recommendation);
+};
+
+const resolveMergeIdentity = (
+  recommendationMbid: string | null,
+  nameKey: string,
+  state: {
+    merged: Map<string, MergedRecommendation>;
+    byMbid: Map<string, string>;
+    byName: Map<string, string>;
+    unidentifiedByName: Map<string, string>;
+  },
+) => {
+  const identity = recommendationMbid
+    ? (state.byMbid.get(recommendationMbid) ??
+      state.unidentifiedByName.get(nameKey) ??
+      recommendationMbid)
+    : (state.byName.get(nameKey) ?? nameKey);
+  if (recommendationMbid) {
+    state.byMbid.set(recommendationMbid, identity);
+    if (state.unidentifiedByName.get(nameKey) === identity) {
+      state.unidentifiedByName.delete(nameKey);
+    }
+  } else if (!state.merged.has(identity)) {
+    state.unidentifiedByName.set(nameKey, identity);
+  }
+  if (!state.byName.has(nameKey)) state.byName.set(nameKey, identity);
+  return identity;
+};
+
+const finalizeMergedRecommendation = (entry: MergedRecommendation) => {
+  const sourceMix = entry.sourceMix.length > 0 ? entry.sourceMix : entry.sourceTypes;
+  const matchedTags =
+    entry.matchedTags.length > 0 ? entry.matchedTags.slice(0, 4) : entry.tags.slice(0, 4);
+  return {
+    ...entry,
+    sourceArtist: summarizeSourceArtists(entry.sourceArtists),
+    sourceType: entry.sourceTypes.length === 1 ? entry.sourceTypes[0] : "blended",
+    sourceMix,
+    matchedTags,
+    supportingSeeds: entry.supportingSeeds
+      .sort((left, right) => Number(right.weight || 0) - Number(left.weight || 0))
+      .slice(0, 4),
+  };
+};
+
 export const mergeResolvedRecommendations = (
   recommendations: DiscoveryRecommendation[] = [],
   existingArtistKeys: Set<string> = new Set(),
 ) => {
-  const merged = new Map<string, MergedRecommendation>();
-  const byMbid = new Map<string, string>();
-  const byName = new Map<string, string>();
-  const unidentifiedByName = new Map<string, string>();
+  const state = {
+    merged: new Map<string, MergedRecommendation>(),
+    byMbid: new Map<string, string>(),
+    byName: new Map<string, string>(),
+    unidentifiedByName: new Map<string, string>(),
+  };
 
   for (const recommendation of Array.isArray(recommendations) ? recommendations : []) {
     if (matchesArtistKeys(recommendation, existingArtistKeys)) continue;
-    const recommendationMbid =
-      normalizeMbid(recommendation?.id) ||
-      normalizeMbid(recommendation?.navigateTo) ||
-      normalizeMbid(recommendation?.mbid) ||
-      normalizeMbid(recommendation?.foreignArtistId);
-
-    const nameKey = `name:${normalizeText(recommendation?.name)}`;
-    const identity = recommendationMbid
-      ? (byMbid.get(recommendationMbid) ?? unidentifiedByName.get(nameKey) ?? recommendationMbid)
-      : (byName.get(nameKey) ?? nameKey);
-    if (recommendationMbid) {
-      byMbid.set(recommendationMbid, identity);
-      if (unidentifiedByName.get(nameKey) === identity) unidentifiedByName.delete(nameKey);
-    } else if (!merged.has(identity)) {
-      unidentifiedByName.set(nameKey, identity);
-    }
-    if (!byName.has(nameKey)) byName.set(nameKey, identity);
-
-    const existing = merged.get(identity);
+    const recommendationMbid = recommendationMbidOf(recommendation);
+    const nameKey = `name:${normalizeText(recommendation.name)}`;
+    const identity = resolveMergeIdentity(recommendationMbid, nameKey, state);
+    const existing = state.merged.get(identity);
     if (!existing) {
-      const entry = {
-        ...recommendation,
-        id: recommendationMbid,
-        navigateTo: recommendationMbid,
-        tags: Array.isArray(recommendation?.tags) ? [...recommendation.tags] : [],
-        matchedTags: Array.isArray(recommendation?.matchedTags)
-          ? [...recommendation.matchedTags]
-          : [],
-        sourceArtists: Array.isArray(recommendation?.sourceArtists)
-          ? [...recommendation.sourceArtists]
-          : [],
-        sourceTypes: Array.isArray(recommendation?.sourceTypes)
-          ? [...recommendation.sourceTypes]
-          : recommendation?.sourceType
-            ? [recommendation.sourceType]
-            : [],
-        supportingSeeds: Array.isArray(recommendation?.supportingSeeds)
-          ? [...recommendation.supportingSeeds]
-          : [],
-        sourceMix: Array.isArray(recommendation?.sourceMix) ? [...recommendation.sourceMix] : [],
-        reasonCodes: Array.isArray(recommendation?.reasonCodes)
-          ? [...recommendation.reasonCodes]
-          : [],
-        popularityLabel: recommendation?.popularityLabel || null,
-        popularityRank: recommendation?.popularityRank || null,
-        listeners: Number(recommendation?.listeners || 0) || 0,
-        playcount: Number(recommendation?.playcount || 0) || 0,
-        discoveryDepth: Number(recommendation?.discoveryDepth || 1) || 1,
-      };
-      merged.set(identity, entry);
+      state.merged.set(identity, createMergedEntry(recommendation, recommendationMbid));
       continue;
     }
-
-    existing.id = existing.id || recommendationMbid;
-    existing.navigateTo = existing.navigateTo || recommendationMbid;
-    existing.image = existing.image || recommendation.image || null;
-    existing.popularityLabel = existing.popularityLabel || recommendation.popularityLabel || null;
-    existing.popularityRank = existing.popularityRank || recommendation.popularityRank || null;
-    existing.listeners = Math.max(
-      Number(existing.listeners || 0),
-      Number(recommendation.listeners || 0),
-    );
-    existing.playcount = Math.max(
-      Number(existing.playcount || 0),
-      Number(recommendation.playcount || 0),
-    );
-    existing.score = Math.max(Number(existing.score || 0), Number(recommendation.score || 0));
-    existing.scoreTotal = Math.max(
-      Number(existing.scoreTotal || 0),
-      Number(recommendation.scoreTotal || recommendation.score || 0),
-    );
-    existing.scoreSimilarity = Math.max(
-      Number(existing.scoreSimilarity || 0),
-      Number(recommendation.scoreSimilarity || 0),
-    );
-    existing.scoreTagAffinity = Math.max(
-      Number(existing.scoreTagAffinity || 0),
-      Number(recommendation.scoreTagAffinity || 0),
-    );
-    existing.scoreSeedCoverage = Math.max(
-      Number(existing.scoreSeedCoverage || 0),
-      Number(recommendation.scoreSeedCoverage || 0),
-    );
-    existing.scoreNovelty = Math.max(
-      Number(existing.scoreNovelty || 0),
-      Number(recommendation.scoreNovelty || 0),
-    );
-    existing.scorePopularityPenalty = Math.max(
-      Number(existing.scorePopularityPenalty || 0),
-      Number(recommendation.scorePopularityPenalty || 0),
-    );
-    existing.seedCount = Math.max(
-      Number(existing.seedCount || 0),
-      Number(recommendation.seedCount || 0),
-    );
-    existing.confidence = Math.max(
-      Number(existing.confidence || 0),
-      Number(recommendation.confidence || 0),
-    );
-    existing.discoveryTier = existing.discoveryTier || recommendation.discoveryTier || "balanced";
-    existing.discoveryDepth = Math.min(
-      Number(existing.discoveryDepth || recommendation.discoveryDepth || 1) || 1,
-      Number(recommendation.discoveryDepth || 1) || 1,
-    );
-    existing.sourceArtists = [
-      ...new Set([
-        ...existing.sourceArtists,
-        ...(Array.isArray(recommendation?.sourceArtists)
-          ? recommendation.sourceArtists
-          : recommendation?.sourceArtist
-            ? [recommendation.sourceArtist]
-            : []),
-      ]),
-    ];
-    existing.sourceTypes = [
-      ...new Set([
-        ...existing.sourceTypes,
-        ...(Array.isArray(recommendation?.sourceTypes)
-          ? recommendation.sourceTypes
-          : recommendation?.sourceType
-            ? [recommendation.sourceType]
-            : []),
-      ]),
-    ];
-    existing.sourceMix = [
-      ...new Set([
-        ...(existing.sourceMix || []),
-        ...(Array.isArray(recommendation?.sourceMix) ? recommendation.sourceMix : []),
-      ]),
-    ];
-    existing.reasonCodes = [
-      ...new Set([
-        ...(existing.reasonCodes || []),
-        ...(Array.isArray(recommendation?.reasonCodes) ? recommendation.reasonCodes : []),
-      ]),
-    ];
-    existing.tags = [
-      ...new Set([
-        ...existing.tags,
-        ...(Array.isArray(recommendation?.tags) ? recommendation.tags : []),
-      ]),
-    ];
-    existing.matchedTags = [
-      ...new Set([
-        ...(existing.matchedTags || []),
-        ...(Array.isArray(recommendation?.matchedTags) ? recommendation.matchedTags : []),
-      ]),
-    ];
-    existing.supportingSeeds = [
-      ...new Map(
-        [...(existing.supportingSeeds || []), ...(recommendation.supportingSeeds || [])]
-          .filter((seed) => seed?.artistName)
-          .map((seed) => [normalizeText(seed.artistName), seed]),
-      ).values(),
-    ];
+    mergeIntoExistingRecommendation(existing, recommendation, recommendationMbid);
   }
 
-  return [...merged.values()].map((entry) => ({
-    ...entry,
-    sourceArtist: summarizeSourceArtists(entry.sourceArtists || []),
-    sourceType:
-      Array.isArray(entry.sourceTypes) && entry.sourceTypes.length === 1
-        ? entry.sourceTypes[0]
-        : "blended",
-    sourceMix:
-      Array.isArray(entry.sourceMix) && entry.sourceMix.length > 0
-        ? entry.sourceMix
-        : Array.isArray(entry.sourceTypes)
-          ? entry.sourceTypes
-          : [],
-    matchedTags:
-      Array.isArray(entry.matchedTags) && entry.matchedTags.length > 0
-        ? entry.matchedTags.slice(0, 4)
-        : Array.isArray(entry.tags)
-          ? entry.tags.slice(0, 4)
-          : [],
-    supportingSeeds: Array.isArray(entry.supportingSeeds)
-      ? entry.supportingSeeds
-          .sort((left, right) => Number(right.weight || 0) - Number(left.weight || 0))
-          .slice(0, 4)
-      : [],
-  }));
+  return [...state.merged.values()].map(finalizeMergedRecommendation);
 };

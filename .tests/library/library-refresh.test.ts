@@ -25,6 +25,7 @@ const {
   scheduleLibraryScan,
   stopLibraryScanWorker,
 } = await import("../../backend/services/libraryScanWorker.ts");
+const { createLibraryScanProgress } = await import("../../backend/services/libraryScanProgress.ts");
 const { dbOps } = await import("../../backend/db/helpers/index.ts");
 const { db } = await import("../../backend/config/db-sqlite.ts");
 const libraryStore = await import("../../backend/services/libraryMediaStore.ts");
@@ -34,7 +35,10 @@ const { processSystemTask } = await import("../../backend/services/systemTaskWor
 const { saveReadOnlyFolderPaths } = await import("../../backend/services/libraryFolders.ts");
 const { libraryScanQueue } = await import("../../backend/services/jobs/queues.ts");
 const { SCHEDULES } = await import("../../backend/services/jobs/schedules.ts");
-const { createLibraryFileWatcher } = await import("../../backend/services/libraryFileWatcher.ts");
+const { createLibraryFileWatcher, resolveLibraryWatchRoots } =
+  await import("../../backend/services/libraryFileWatcher.ts");
+const { getStoredDownloadFolderPath, syncDownloadFolderPath } =
+  await import("../../backend/services/downloadFolderConfig.ts");
 
 test("library scans are not scheduled as a recurring background task", () => {
   assert.equal(
@@ -451,11 +455,18 @@ test("paths queued during a full scan follow it as a targeted scan", () => {
     assert.equal(claimScheduledLibraryScanJob(fullJob), true);
     beginLibraryScanJob(fullJob, { force: true, includeReadOnly: true, changedPaths: null });
     scheduleLibraryScan({ includeReadOnly: false, changedPaths: ["/data/music/Album"] });
+    createLibraryScanProgress(fullJob, 1).part("aurral").total(7);
+    assert.deepEqual(getLibraryScanStatus(fullJob)?.progress, {
+      stage: "files",
+      done: 0,
+      total: 7,
+    });
     assert.equal(claimed.ack(), true);
     assert.equal(getLibraryScanStatus(fullJob)?.status, "running");
 
     onLibraryScanSuccess(null, { id: fullJob });
     assert.equal(getLibraryScanStatus(fullJob)?.status, "completed");
+    assert.equal(getLibraryScanStatus(fullJob)?.progress, null);
 
     followUp = getScheduledLibraryScanJobId();
     const payload = v.parse(
@@ -760,6 +771,29 @@ for (const outcome of ["close", "error"]) {
     assert.equal(errors.length, outcome === "error" ? 1 : 0);
   });
 }
+
+test("resolveLibraryWatchRoots skips an unconfigured missing default folder but keeps configured ones", (t) => {
+  const prevStored = getStoredDownloadFolderPath();
+  const envKeys = ["LIBRARY_FOLDER", "PLAYLIST_FOLDER", "WEEKLY_FLOW_FOLDER", "DOWNLOAD_FOLDER"];
+  const prevEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  t.onTestFinished(() => {
+    syncDownloadFolderPath(prevStored);
+    for (const key of envKeys) {
+      if (prevEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = prevEnv[key];
+    }
+  });
+
+  syncDownloadFolderPath(null);
+  for (const key of envKeys) delete process.env[key];
+  const fallback = resolveDownloadRoot();
+  fs.rmSync(fallback, { recursive: true, force: true });
+  assert.equal(resolveLibraryWatchRoots().includes(fallback), false);
+
+  const configuredMissing = path.join(os.tmpdir(), `aurral-missing-configured-${Date.now()}`);
+  syncDownloadFolderPath(configuredMissing);
+  assert.equal(resolveLibraryWatchRoots().includes(configuredMissing), true);
+});
 
 function requireValue<T>(value: T | null | undefined): T {
   assert.ok(value != null);
