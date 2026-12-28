@@ -37,8 +37,8 @@ type SoulseekOptions = {
 };
 
 type PreparedSoulseekRequest = {
-  normalizedAlbumName: string;
   normalizedTrackName: string;
+  normalizedAlbumName: string;
   hasAlbumContext: boolean;
   ambiguousTitleAlbum: boolean;
   titleIsAlbum: boolean;
@@ -80,14 +80,14 @@ function prepareSoulseekRequest(
 ): PreparedSoulseekRequest {
   const albumName = stripReleaseTypeSuffix(request.albumName);
   const normalizedAlbumName = getNormalizedText(albumName);
-  const normalizedTrackName = getNormalizedText(request.trackName);
-  const titleIsAlbum = Boolean(normalizedAlbumName) && normalizedAlbumName === normalizedTrackName;
+  const titleIsAlbum =
+    Boolean(normalizedAlbumName) && normalizedAlbumName === getNormalizedText(request.trackName);
   const names = artistNames(request);
   const normalizedArtistNames = names.map(getNormalizedText).filter(Boolean);
   const titles = Array.isArray(request.albumTrackTitles) ? request.albumTrackTitles : [];
   return {
+    normalizedTrackName: getNormalizedText(request.trackName),
     normalizedAlbumName,
-    normalizedTrackName,
     titleIsAlbum,
     upgrade,
     hasAlbumContext: Boolean(albumName),
@@ -263,20 +263,6 @@ function extractLeadingTrackPrefix(raw: string) {
   };
 }
 
-function isExactWantedTitle(withoutNumber: string, prepared: PreparedSoulseekRequest) {
-  return Boolean(
-    prepared.normalizedTrackName &&
-    withoutNumber &&
-    getNormalizedText(withoutNumber) === prepared.normalizedTrackName,
-  );
-}
-
-function isKnownSoulseekArtist(name: string, prepared: PreparedSoulseekRequest) {
-  return prepared.normalizedArtistSet.size === 0
-    ? !isNumericSegment(name)
-    : prepared.normalizedArtistSet.has(artistLabel(name));
-}
-
 // Parses "Artist - Title" file names. When a leading track number is
 // consumed, that number is returned so the candidate can carry the track
 // number. A parsed artist that does not match the request is kept as
@@ -287,31 +273,18 @@ function parseFilenameArtistTitle(baseName: string, prepared: PreparedSoulseekRe
   const { leadingTrackNumber, withoutNumber } = extractLeadingTrackPrefix(raw);
   const scene = splitSceneArtistTitle(withoutNumber, prepared.artistNames);
   if (scene) return { ...scene, matched: true, trackNumber: leadingTrackNumber };
+  const isKnownArtist = (name: string) =>
+    prepared.normalizedArtistSet.size === 0
+      ? !isNumericSegment(name)
+      : prepared.normalizedArtistSet.has(artistLabel(name));
   const withoutNumberParse = withoutNumber !== raw ? splitArtistTitlePair(withoutNumber) : null;
-  if (withoutNumberParse && isKnownSoulseekArtist(withoutNumberParse.artist, prepared)) {
+  if (withoutNumberParse && isKnownArtist(withoutNumberParse.artist)) {
     return { ...withoutNumberParse, matched: true, trackNumber: leadingTrackNumber };
   }
   const fullParse = splitArtistTitlePair(raw);
-  if (fullParse && isKnownSoulseekArtist(fullParse.artist, prepared)) {
+  if (fullParse && isKnownArtist(fullParse.artist)) {
     return { ...fullParse, matched: true, trackNumber: null };
   }
-  if (isExactWantedTitle(withoutNumber, prepared)) {
-    return { artist: null, title: withoutNumber, matched: false, trackNumber: leadingTrackNumber };
-  }
-  return parseUnmatchedFilenameArtistTitle(
-    withoutNumberParse,
-    fullParse,
-    leadingTrackNumber,
-    withoutNumber,
-  );
-}
-
-function parseUnmatchedFilenameArtistTitle(
-  withoutNumberParse: ReturnType<typeof splitArtistTitlePair>,
-  fullParse: ReturnType<typeof splitArtistTitlePair>,
-  leadingTrackNumber: number | null,
-  withoutNumber: string,
-) {
   if (withoutNumberParse) {
     return { ...withoutNumberParse, matched: false, trackNumber: leadingTrackNumber };
   }
@@ -324,6 +297,20 @@ function parseUnmatchedFilenameArtistTitle(
     return { artist: null, title: withoutNumber, matched: false, trackNumber: leadingTrackNumber };
   }
   return null;
+}
+
+// minipc fork: a file named exactly like the wanted song names no artist, also when the title
+// has a dash in it.
+function parseFilename(baseName: string, prepared: PreparedSoulseekRequest) {
+  const { leadingTrackNumber, withoutNumber } = extractLeadingTrackPrefix(baseName.trim());
+  if (
+    !prepared.normalizedTrackName ||
+    getNormalizedText(withoutNumber) !== prepared.normalizedTrackName
+  ) {
+    return parseFilenameArtistTitle(baseName, prepared);
+  }
+  if (leadingTrackNumber == null) return null;
+  return { artist: null, title: withoutNumber, matched: false, trackNumber: leadingTrackNumber };
 }
 
 function readAdvertisedDurationMs(item: SlskdFile) {
@@ -431,7 +418,7 @@ function prepareSoulseekFolder<File extends SlskdFile>(
   if (plausibleOnly && prepared.hasAlbumContext && delta > 5) return null;
   const parsedFiles = group.audioFiles.map((item) => {
     const baseName = getFileBaseName(String(item.file || ""));
-    return { item, baseName, parsed: parseFilenameArtistTitle(baseName, prepared) };
+    return { item, baseName, parsed: parseFilename(baseName, prepared) };
   });
   const folder = buildFolderEvidence(group, prepared, parsedFiles);
   folder.plausible = !prepared.hasAlbumContext || (delta <= 5 && hasAlbumEvidence(folder));
