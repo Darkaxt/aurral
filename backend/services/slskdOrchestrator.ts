@@ -623,19 +623,8 @@ function pickBestFileMatch(matches: FileMatch[], expectedSizeBytes: number | nul
     : newest(matches);
 }
 
-function buildDownloadSearchRoots(
-  slskdRoot: string | null | undefined,
-  playlistRoot: string | null | undefined,
-) {
-  const searchRoots: string[] = [];
-  if (slskdRoot) searchRoots.push(slskdRoot);
-  if (playlistRoot) {
-    const resolvedPlaylist = path.resolve(playlistRoot);
-    const trimmedSlskd = String(slskdRoot || "").trim();
-    const resolvedSlskd = trimmedSlskd ? path.resolve(trimmedSlskd) : "";
-    if (!resolvedSlskd || resolvedPlaylist !== resolvedSlskd) searchRoots.push(playlistRoot);
-  }
-  return searchRoots;
+function buildDownloadSearchRoots(slskdRoot: string | null | undefined) {
+  return slskdRoot ? [slskdRoot] : [];
 }
 
 async function locateInRoots(
@@ -689,7 +678,7 @@ export async function locateCompletedDownload(
     if (matched) return matched;
   }
   return locateInRoots(
-    buildDownloadSearchRoots(slskdRoot, playlistRoot),
+    buildDownloadSearchRoots(slskdRoot),
     renamed ? options.localFilename : remoteFile,
     expectedSizeBytes,
     options.hintDir,
