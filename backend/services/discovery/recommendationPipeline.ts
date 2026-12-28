@@ -1409,6 +1409,7 @@ const mergeListFields = (
     ...existing.supportingSeeds,
     ...copyArray(recommendation.supportingSeeds),
   ]);
+  existing.seedCount = maxNumber(existing.seedCount, existing.supportingSeeds.length);
 };
 
 const mergeIntoExistingRecommendation = (

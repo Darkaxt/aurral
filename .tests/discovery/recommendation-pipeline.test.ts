@@ -150,6 +150,13 @@ test("two seed artists of one name both count, in the score and after a merge", 
     mergeResolvedRecommendations([suggested(first), suggested(second), suggested(null)])[0],
   );
   assert.deepEqual(merged.supportingSeeds?.map((seed) => seed.mbid).sort(), [first, second]);
+  assert.equal(merged.seedCount, 2);
+  const counted = (seedCount: number, mbid: string) => ({ ...suggested(mbid), seedCount });
+  assert.equal(
+    mergeResolvedRecommendations([counted(1, first), counted(6, second)])[0]?.seedCount,
+    6,
+  );
+  assert.equal(mergeResolvedRecommendations([suggested(first), suggested(null)])[0]?.seedCount, 1);
 });
 
 test("mergeResolvedRecommendations collapses name and mbid variants of the same artist, but not a namesake with another MBID", () => {
