@@ -299,3 +299,47 @@ test("full scans with small changes sync search incrementally and keep FTS trigg
   );
   assert.equal(getLibraryPage({ kind: "tracks", query: "After Full Scan", pageSize: 10 }).total, 1);
 });
+
+test("short searches match accented names through folded search documents", async () => {
+  const { getLibraryPage } = await import("../../backend/services/libraryQueryService.ts");
+  const artist = libraryStore.upsertLibraryArtist({
+    identityKey: "short-accent:artist",
+    name: "Édith Piaf",
+    syncSearch: true,
+  });
+  const album = libraryStore.upsertLibraryAlbum({
+    identityKey: "short-accent:album",
+    artistId: artist.id,
+    title: "Chansons",
+    albumArtist: artist.name,
+    syncSearch: true,
+  });
+  const track = libraryStore.upsertLibraryTrack({
+    identityKey: "short-accent:track",
+    title: "La Vie en Rose",
+    artistName: artist.name,
+    syncSearch: true,
+  });
+  libraryStore.linkLibraryAlbumTrack({
+    albumId: album.id,
+    trackId: track.id,
+    syncSearch: true,
+  });
+  libraryStore.upsertLibraryMediaFile({
+    trackId: track.id,
+    albumId: album.id,
+    source: "aurral",
+    path: "/short-accent/la-vie.flac",
+  });
+
+  const asciiShort = getLibraryPage({ kind: "artists", query: "ed", pageSize: 10 });
+  assert.deepEqual(
+    asciiShort.items.map((item) => item.name),
+    ["Édith Piaf"],
+  );
+  const accentedShort = getLibraryPage({ kind: "artists", query: "éd", pageSize: 10 });
+  assert.deepEqual(
+    accentedShort.items.map((item) => item.name),
+    ["Édith Piaf"],
+  );
+});

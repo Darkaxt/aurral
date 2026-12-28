@@ -326,8 +326,8 @@ function defaultPageMedia(input: PageQueryInput) {
 
 function buildPageQuery(input: PageQueryInput, media = defaultPageMedia(input)) {
   const search = parseLibrarySearch(input.query);
-  const searchMatch = search?.match ? search : null;
-  const source = buildEntitySource(input, Boolean(searchMatch));
+  const searchIndexed = search?.indexed ? search : null;
+  const source = buildEntitySource(input, Boolean(searchIndexed));
 
   const where = [media.sql, ...source.where];
   const parameters: unknown[] = [...media.parameters, ...source.parameters];
@@ -345,17 +345,20 @@ function buildPageQuery(input: PageQueryInput, media = defaultPageMedia(input)) 
       ),
     );
   }
-  if (searchMatch) {
+  if (searchIndexed) {
     from += `
       JOIN library_search_documents AS search_document
         ON search_document.entity_kind = '${entityKind}'
-        AND search_document.entity_id = ${idExpression}
+        AND search_document.entity_id = ${idExpression}`;
+    if (searchIndexed.match) {
+      from += `
       JOIN library_search_fts AS search_fts
         ON search_fts.rowid = search_document.id
         AND library_search_fts MATCH ?`;
-    joinParameters.push(searchMatch.match);
-    where.push(searchTermsSql(searchMatch));
-    parameters.push(...searchMatch.terms);
+      joinParameters.push(searchIndexed.match);
+    }
+    where.push(searchTermsSql(searchIndexed));
+    parameters.push(...searchIndexed.terms);
   } else if (input.query) {
     const filter = likeFilter(source.searchableFields, input.query);
     where.push(filter.sql);
