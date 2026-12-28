@@ -845,6 +845,36 @@ test("an upgrade replaces a hardlinked file without touching its other link", as
   assert.equal(requireValue(downloadTracker.getJob(jobId)).finalPath, libraryPath);
 });
 
+test("an upgrade to a different basename keeps both lyrics sidecars when the target already has one", async () => {
+  const oldPath = await makeTrack(path.join(root, "Sidecar", "Album", "01 - Low.mp3"), {
+    title: "Low",
+  });
+  const oldLrc = path.join(root, "Sidecar", "Album", "01 - Low.lrc");
+  await writeFile(oldLrc, "[00:00.00]old lyrics");
+  const upgraded = await makeTrack(
+    path.join(root, "Sidecar", "Album", "01 - Low (Remastered).flac"),
+    { title: "Low" },
+  );
+  const upgradedLrc = path.join(root, "Sidecar", "Album", "01 - Low (Remastered).lrc");
+  await writeFile(upgradedLrc, "[00:00.00]new lyrics");
+  const jobId = downloadTracker.addJob({ artistName: "Sidecar", trackName: "Low" }, "library");
+  assert.ok(jobId != null);
+  downloadTracker.setDone(jobId, oldPath, "Album");
+  const upgradeId = downloadTracker.addUpgradeJob(downloadTracker.getJob(jobId));
+
+  await finalizeQualityUpgradeSuccess(requireValue(downloadTracker.getJob(upgradeId)), upgraded, {
+    tier: "flac-standard",
+    format: "flac",
+    bitrateKbps: null,
+    sampleRate: null,
+    bitDepth: null,
+  });
+
+  assert.equal(await readFile(upgradedLrc, "utf8"), "[00:00.00]new lyrics");
+  assert.equal(await exists(oldLrc), true);
+  assert.equal(await readFile(oldLrc, "utf8"), "[00:00.00]old lyrics");
+});
+
 test("an upgrade with MusicBrainz tags keeps the Library track, its favorites, its monitoring, and saved play queues", async () => {
   const oldPath = await makeTrack(path.join(root, "Tagless", "Album", "01 - Low.mp3"), {
     artist: "Tagless",

@@ -14,7 +14,7 @@ import { recordTrackJobActivity } from "./aurralHistoryService.ts";
 import { adoptLibraryFileIdentity } from "./libraryFiles/fileIdentity.ts";
 import { playlistManager } from "./playlists/playlistManager.ts";
 import { scheduleLibraryScan } from "./libraryScanWorker.ts";
-import { removeSidecars, transferSidecars } from "./libraryFiles/fileTransfer.ts";
+import { transferSidecars } from "./libraryFiles/fileTransfer.ts";
 
 type AudioQuality = ReturnType<typeof classifyAudioQuality>;
 
@@ -46,16 +46,12 @@ async function takeReplacedFileName(oldPath: string, newPath: string) {
 }
 
 // The replaced file's lyrics are the upgrade's lyrics. Under the same name
-// they already sit beside it; otherwise they move to it.
+// they already sit beside it; otherwise they move to it,
+// and any the upgrade already has its own of stay where they are.
 async function keepReplacedSidecars(oldPath: string, newPath: string) {
   const base = (filePath: string) => filePath.slice(0, -path.extname(filePath).length);
   if (base(oldPath) === base(newPath)) return;
-  try {
-    await transferSidecars(oldPath, newPath, "move");
-  } catch {
-    return;
-  }
-  await removeSidecars(oldPath).catch(() => {});
+  await transferSidecars(oldPath, newPath, "move").catch(() => {});
 }
 
 // An upgrade whose original is gone, or one queued from a flow's link to a
