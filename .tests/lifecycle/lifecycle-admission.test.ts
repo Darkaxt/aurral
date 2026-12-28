@@ -495,6 +495,14 @@ test("a torrent counts as abandoned only when every job that wanted it ended wit
   );
   assert.deepEqual(await abandoned(async () => false), []);
   assert.equal(waiting(), all);
+  // Retry puts a job back in the queue while the client is asked.
+  const retried = async (tag: string) => {
+    if (tag === "aurral-failed") statuses.failed = "pending";
+    return tag === "aurral-failed";
+  };
+  assert.deepEqual(await abandoned(retried), []);
+  assert.equal(waiting(), all);
+  statuses.failed = "failed";
   assert.deepEqual(await abandoned(async (tag) => tag !== "aurral-deleted"), ended.slice(0, 2));
   assert.equal(waiting(), Number(all) - 2);
 });

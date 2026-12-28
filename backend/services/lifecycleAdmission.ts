@@ -336,8 +336,10 @@ export async function abandonedTorrentsInDatabase(
   statusOf: (id: string) => string | undefined,
   present: (tag: string) => Promise<boolean>,
 ) {
-  for (const { identity, tag } of endedTorrents(db, "dispatching", statusOf))
-    if (await present(tag))
+  const lost = () => endedTorrents(db, "dispatching", statusOf);
+  for (const { identity, tag } of lost())
+    // Asked again after the wait: a retry may have put the job back in the queue meanwhile.
+    if ((await present(tag)) && lost().some((row) => row.identity === identity))
       db.prepare(
         "UPDATE reservations SET phase='active' WHERE identity=? AND phase='dispatching'",
       ).run(identity);
