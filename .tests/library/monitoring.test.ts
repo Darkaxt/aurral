@@ -112,6 +112,7 @@ type MetadataGate = { started: () => void; release: Promise<void> };
 const metadataState: {
   artistFails: boolean;
   extraReleases: ReleaseFixture[];
+  topTracks: { recordingId: string; title: string }[];
   otherReleases: ReleaseFixture[];
   albumGate: MetadataGate | null;
   artistGate: MetadataGate | null;
@@ -122,6 +123,7 @@ const metadataState: {
   artistRequests: [],
   artistFails: false,
   extraReleases: [],
+  topTracks: [],
   otherReleases: [],
   albumGate: null,
   artistGate: null,
@@ -144,6 +146,7 @@ function artistPayload(mbid: string = artistMbid) {
       releaseStatuses: release.statuses || ["Official"],
       firstReleaseDate: release.date,
     })),
+    topTracks: mbid === artistMbid ? metadataState.topTracks : [],
   };
 }
 
@@ -349,6 +352,7 @@ beforeEach(() => {
   vi.spyOn(systemTaskQueue, "start").mockImplementation(async () => undefined);
   metadataState.artistFails = false;
   metadataState.extraReleases = [];
+  metadataState.topTracks = [];
   metadataState.otherReleases = [];
   metadataState.albumGate = null;
   metadataState.artistGate = null;
@@ -1266,6 +1270,33 @@ test("top tracks queue the artist's popular songs that monitored releases do not
   assert.ok(deezerRequests.length > 0);
 });
 
+test("an excluded recording does not take the place of another one with its title, in either order", async () => {
+  await addArtist();
+  const [excluded, other, wanted] = [1, 2, 3].map(
+    (index) => `bbbb${index}111-1111-4111-8111-111111111111`,
+  ) as [string, string, string];
+  for (const mbid of [excluded, other])
+    monitoringStore.addMonitoringExclusion({
+      kind: "track",
+      mbid,
+      artistMbid,
+      artistName: "Monitor Artist",
+      title: "Shared Song",
+    });
+  const plan = async (recordings: string[]) => {
+    metadataState.topTracks = recordings.map((id) => ({ recordingId: id, title: "Shared Song" }));
+    clearMetadataProviderCaches();
+    const { monitoring } = (await monitorWith(customRules({ catalog: "none", topTracks: 5 }))).body;
+    return [monitoring.topTracks.map((track) => track.mbid), monitoring.skippedTracks];
+  };
+  assert.deepEqual(await plan([excluded, other, wanted]), [[wanted], []]);
+  assert.deepEqual(await plan([wanted, excluded]), [[wanted], []]);
+  assert.deepEqual(await plan([excluded, other]), [
+    [],
+    [{ title: "Shared Song", reason: "excluded" }],
+  ]);
+});
+
 test("the expanded edition downloads the longer tracklist of an album", async () => {
   await addArtist();
   const deluxe = {
@@ -1399,7 +1430,7 @@ function getJob(id: Parameters<typeof downloadTracker.getJob>[0]) {
 type MonitoringSummary = {
   releaseGroupIds: string[];
   skipped: unknown[];
-  topTracks: { title: string }[];
+  topTracks: { title: string; mbid?: string | null }[];
   skippedTracks: unknown[];
 };
 type RouteBody = {

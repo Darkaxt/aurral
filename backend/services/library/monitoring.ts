@@ -222,11 +222,12 @@ async function planTopTracks(
   if (!entries) return;
   const { findQueuedLibraryTrackJob } = await import("../libraryTrackRequests.ts");
   const seen = new Set<string>();
+  // minipc fork: another recording of a skipped title may still be wanted.
+  const skipped = new Map<string, MonitoringPlan["skippedTracks"][number]>();
   for (const entry of entries.slice(0, rules.topTracks)) {
     const title = entry.name.trim();
     const key = getNormalizedText(title);
     if (!title || seen.has(key)) continue;
-    seen.add(key);
     const mbid = entry.mbid?.trim() || null;
     const reason = skipReasonForTopTrack(
       artist.name,
@@ -238,8 +239,10 @@ async function planTopTracks(
       findQueuedLibraryTrackJob,
     );
     if (reason) {
-      plan.skippedTracks.push({ title, reason });
+      if (!skipped.has(key)) skipped.set(key, { title, reason });
     } else {
+      seen.add(key);
+      skipped.delete(key);
       plan.topTracks.push({
         title,
         albumName: entry.albumName?.trim() || null,
@@ -248,6 +251,7 @@ async function planTopTracks(
       });
     }
   }
+  plan.skippedTracks.push(...skipped.values());
 }
 
 async function evaluateReleaseForPlan(
