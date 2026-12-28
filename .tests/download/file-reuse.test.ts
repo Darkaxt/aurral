@@ -1,6 +1,7 @@
 import { createTrackedJob, trackedJob } from "./fixtures.ts";
 import { afterAll, beforeEach, test, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
+import Database from "better-sqlite3";
 import fs from "fs/promises";
 import path from "path";
 import * as v from "valibot";
@@ -739,6 +740,57 @@ test("reuseTrackForPlaylist path-shares flow files until refresh relocates them"
   assert.equal(downloadTracker.getJob(result.jobId)?.finalPath, expectedPath);
   assert.equal(await fs.readFile(expectedPath, "utf8"), "audio");
   await assert.rejects(fs.access(sourcePath));
+});
+
+test("a shared flow file that a person's Navidrome playlist uses keeps its path", async () => {
+  const keepers = flowPlaylistConfig.createFlow({ name: "Keepers", size: 10 });
+  const folder = path.join(downloadRoot, "_flows", "owner-flow", "Burial", "Untrue");
+  await fs.mkdir(folder, { recursive: true });
+  const jobs: Record<string, string> = {};
+  for (const trackName of ["Loved", "Plain", "Not Indexed"]) {
+    const track = { artistName: "Burial", trackName, albumName: "Untrue" };
+    const file = path.join(folder, `${trackName}.flac`);
+    await fs.writeFile(file, "audio");
+    jobs[trackName] = createTrackedJob(downloadTracker, track, keepers.id);
+    downloadTracker.setDone(jobs[trackName], file, track.albumName);
+  }
+  const navidromeFile = path.join(isolatedState.baseDir, "navidrome.db");
+  const navidrome = new Database(navidromeFile);
+  navidrome.exec(`CREATE TABLE media_file(id TEXT, path TEXT, album_id TEXT, artist_id TEXT, album_artist_id TEXT, missing INTEGER);
+    CREATE TABLE album(id TEXT, mbz_album_id TEXT, mbz_release_group_id TEXT);
+    CREATE TABLE artist(id TEXT, mbz_artist_id TEXT);
+    CREATE TABLE media_file_artists(media_file_id TEXT, artist_id TEXT, role TEXT);
+    CREATE TABLE user(id TEXT, user_name TEXT);
+    CREATE TABLE annotation(user_id TEXT, item_type TEXT, item_id TEXT, starred INTEGER);
+    CREATE TABLE playlist(id TEXT, owner_id TEXT);
+    CREATE TABLE playlist_tracks(playlist_id TEXT, media_file_id TEXT);
+    INSERT INTO album VALUES('a1','',''),('a2','','');
+    INSERT INTO media_file VALUES('t1','_flows/owner-flow/Burial/Untrue/Loved.flac','a1','x','x',0),
+      ('t2','_flows/owner-flow/Burial/Untrue/Plain.flac','a2','y','y',0);
+    INSERT INTO user VALUES('u1','person'); INSERT INTO playlist VALUES('p1','u1');
+    INSERT INTO playlist_tracks VALUES('p1','t1');`);
+  navidrome.close();
+  const config = path.join(isolatedState.baseDir, "lifecycle-config.json");
+  await fs.writeFile(config, JSON.stringify({ aurral_music_root: downloadRoot }));
+  vi.stubEnv("AURRAL_LIFECYCLE_ENABLED", "true");
+  vi.stubEnv("AURRAL_LIFECYCLE_CONFIG", config);
+  vi.stubEnv("AURRAL_LIFECYCLE_NAVIDROME_DB", navidromeFile);
+  try {
+    await relocateSharedFilesBeforePlaylistRemoval("owner-flow", { downloadRoot });
+  } finally {
+    vi.unstubAllEnvs();
+  }
+  const folderOf = (trackName: string) =>
+    path
+      .relative(
+        path.join(downloadRoot, "_flows"),
+        downloadTracker.getJob(jobs[trackName])?.finalPath ?? "",
+      )
+      .split(path.sep)[0];
+  assert.equal(folderOf("Loved"), "owner-flow");
+  assert.equal(await fs.readFile(path.join(folder, "Loved.flac"), "utf8"), "audio");
+  assert.equal(folderOf("Plain"), keepers.id);
+  assert.equal(folderOf("Not Indexed"), keepers.id);
 });
 
 test("relocateSharedFilesBeforePlaylistRemoval moves a flow file the Library kept into the Library", async () => {

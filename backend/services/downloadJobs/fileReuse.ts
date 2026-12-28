@@ -738,6 +738,10 @@ async function adoptFileIntoPlaylist(
   if (targetRoot === root ? !inFlow : isPathInsideRoot(resolvedSource, targetRoot)) {
     return resolvedSource;
   }
+  // minipc fork: a file somebody relies on in Navidrome stays where it is. One
+  // Navidrome does not know yet has no star or playlist entry to lose.
+  const protection = inFlow ? await lifecycleProtectionReason(resolvedSource) : null;
+  if (protection && protection !== "lifecycle-unindexed-path") return resolvedSource;
 
   const destPath = buildAdoptedDestinationPath(
     resolvedSource,

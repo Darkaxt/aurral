@@ -96,6 +96,35 @@ test("an unreadable Navidrome state keeps every file", async () => {
   );
 });
 
+test("Clean up leaves a duplicate alone when the copy that would take its name is protected", async () => {
+  const { applyCleanupItem, createCleanupContext } =
+    await import("../../backend/services/libraryFiles/cleanup.ts");
+  const music = path.join(state.baseDir, "music");
+  const navidromeFile = path.join(state.baseDir, "navidrome.db");
+  const db = navidrome();
+  db.exec(`INSERT INTO media_file VALUES('t2','Other/Better/01.flac','al2','ar2','ar2',0);
+    INSERT INTO album VALUES('al2','rel2','rg2');
+    INSERT INTO annotation VALUES('u1','media_file','t2',1);`);
+  await db.backup(navidromeFile);
+  db.close();
+  const configFile = path.join(state.baseDir, "protection.json");
+  await fs.writeFile(configFile, JSON.stringify({ aurral_music_root: music }));
+  process.env.AURRAL_LIFECYCLE_ENABLED = "true";
+  process.env.AURRAL_LIFECYCLE_CONFIG = configFile;
+  process.env.AURRAL_LIFECYCLE_NAVIDROME_DB = navidromeFile;
+  const result = await applyCleanupItem(
+    { id: 1 } as never,
+    {
+      sourcePath: path.join(music, "Artist", "Album", "01.flac"),
+      targetPath: path.join(music, "Other", "Better", "01.flac"),
+      details: { action: "remove-source", takesName: true },
+    } as never,
+    createCleanupContext(),
+  );
+  assert.equal(result.status, "skipped");
+  assert.match(JSON.stringify(result), /lifecycle-favourite-album/);
+});
+
 test("a flow folder keeps its protected files and removes the rest", async () => {
   const dir = path.join(state.baseDir, "flow");
   await fs.mkdir(path.join(dir, "Artist"), { recursive: true });

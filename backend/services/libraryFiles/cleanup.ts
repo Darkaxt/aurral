@@ -758,6 +758,13 @@ async function applyCleanupMutations(
   return { status: "done", details };
 }
 
+async function cleanupProtectionReason(item: LibraryFileItem) {
+  const reason = await lifecycleProtectionReason(path.resolve(item.sourcePath));
+  // The better copy is renamed too when it takes the removed one's name.
+  if (reason || item.details.action !== "remove-source" || !item.details.takesName) return reason;
+  return lifecycleProtectionReason(path.resolve(requireTargetPath(item)));
+}
+
 export async function applyCleanupItem(
   operation: LibraryFileOperation,
   item: LibraryFileItem,
@@ -766,9 +773,7 @@ export async function applyCleanupItem(
   // minipc fork: Clean up never renames, retags or removes a protected file.
   // Only when the lifecycle runs: an await here shifts the timing upstream's
   // Clean up (and its tests) were written for.
-  const protection = isLifecycleEnabled()
-    ? await lifecycleProtectionReason(path.resolve(item.sourcePath))
-    : null;
+  const protection = isLifecycleEnabled() ? await cleanupProtectionReason(item) : null;
   if (protection)
     return {
       status: "skipped",
