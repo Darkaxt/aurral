@@ -43,7 +43,11 @@ import { isFlowsPath } from "./downloadPaths.ts";
 import type { DownloadJob } from "./downloadJobs/downloadTracker.ts";
 import type { StaticPlaylist, StaticPlaylistUpdates } from "./playlists/flowPlaylistConfig.ts";
 import type { PlaylistTrack, PlaylistTrackInput } from "./playlists/playlistTracks.ts";
-import { flowPlaylistConfig, isSyncedStaticPlaylist } from "./playlists/flowPlaylistConfig.ts";
+import {
+  flowPlaylistConfig,
+  invalidateFlowPlaylistConfigCache,
+  isSyncedStaticPlaylist,
+} from "./playlists/flowPlaylistConfig.ts";
 import { listPlaylistMembers } from "./playlists/playlistMembers.ts";
 import { normalizePlaylistTrack } from "./playlists/playlistTracks.ts";
 import { playlistManager } from "./playlists/playlistManager.ts";
@@ -2105,6 +2109,9 @@ const replaceSubsonicPlaylistTracks = async (
   playlist: StaticPlaylist,
   tracks: PlaylistTrackInput[],
   updates: StaticPlaylistUpdates = {},
+  // What to keep of the playlist as it is once the lock is held. Throws when the edit is
+  // no longer allowed.
+  keep: (current: StaticPlaylist) => PlaylistTrackInput[] = () => [],
 ) => {
   if (!flowPlaylistConfig.canUserAccessStaticPlaylist(user, playlist)) return null;
   const linked = await linkTracksToLibrary(
@@ -2113,16 +2120,17 @@ const replaceSubsonicPlaylistTracks = async (
   );
   let removedJobIds: (string | undefined)[] = [];
   const updated = await withPlaylistMutationLock(playlist.id, () => {
-    const current = flowPlaylistConfig.getStaticPlaylist(playlist.id);
+    const current = flowPlaylistConfig.getStaticPlaylist(playlist.id, true);
     if (!current) return null;
-    const kept = new Set(linked.tracks.map((track) => track.canonicalJobId));
+    const nextTracks = [...keep(current), ...linked.tracks];
+    const kept = new Set(nextTracks.map((track) => track.canonicalJobId));
     removedJobIds = current.tracks
       .map((track) => track.canonicalJobId)
       .filter((jobId) => !kept.has(jobId));
     return linked.commit(() =>
       flowPlaylistConfig.updateStaticPlaylist(playlist.id, {
         ...updates,
-        tracks: linked.tracks,
+        tracks: nextTracks,
         actorUserId: user?.id ?? null,
       }),
     );
@@ -2267,6 +2275,7 @@ export async function updateSubsonicPlaylist(
   } = {},
 ) {
   return withLock("playlist-operation", async () => {
+    invalidateFlowPlaylistConfigCache();
     if (parseId(playlistId)?.kind === "flow" && playlistFromId(user, playlistId)) {
       throw playlistEditError("SUBSONIC_PLAYLIST_READ_ONLY", "Flows are read-only");
     }
@@ -2275,13 +2284,16 @@ export async function updateSubsonicPlaylist(
       normalizeStaticPlaylistId(playlistId),
     );
     if (!playlist || !hasPermission(user, "accessPlaylists")) return null;
-    validateSubsonicPlaylistEdit(user, playlist, {
-      name,
-      comment,
-      songIds,
-      songIdsToAdd,
-      songIndexesToRemove,
-    });
+    const edit = { name, comment, songIds, songIdsToAdd, songIndexesToRemove };
+    validateSubsonicPlaylistEdit(user, playlist, edit);
+    const updates = buildStaticPlaylistMetadataUpdates(name, comment);
+    if (!subsonicEditChangesTracks(edit)) {
+      const updated = await withPlaylistMutationLock(playlist.id, () =>
+        flowPlaylistConfig.updateStaticPlaylist(playlist.id, updates),
+      );
+      if (updated) refreshSubsonicPlaylist(playlist.id);
+      return updated;
+    }
     const visibleEntries = playlistJobEntries(playlist).filter(({ job }) => isPlayableJob(job));
     const removedEntries = selectRemovedPlaylistEntries(
       visibleEntries,
@@ -2290,15 +2302,19 @@ export async function updateSubsonicPlaylist(
     );
     const resolvedAdds = resolveSubsonicTracks(user, songIds ?? songIdsToAdd);
     if (!resolvedAdds.every((entry) => entry !== null)) return null;
-    const removedIndexes = new Set(removedEntries.map(({ trackIndex }) => trackIndex));
-    const keptTracks =
-      songIds !== undefined ? [] : playlist.tracks.filter((_, index) => !removedIndexes.has(index));
-    const nextTracks = [...keptTracks, ...resolvedAdds.map((entry) => entry.track)];
+    const removed = new Set(
+      removedEntries.map(({ trackIndex }) => playlist.tracks[trackIndex]?.membershipId),
+    );
     return replaceSubsonicPlaylistTracks(
       user,
       playlist,
-      nextTracks,
-      buildStaticPlaylistMetadataUpdates(name, comment),
+      resolvedAdds.map((entry) => entry.track),
+      updates,
+      (current) => {
+        validateSubsonicPlaylistEdit(user, current, edit);
+        if (songIds !== undefined) return [];
+        return current.tracks.filter((track) => !removed.has(track.membershipId));
+      },
     );
   });
 }

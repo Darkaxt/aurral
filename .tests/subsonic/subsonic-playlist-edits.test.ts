@@ -393,3 +393,58 @@ test("Subsonic rejects track edits on synced playlists while allowing owner rena
   });
   assert.equal(renamed?.name, "Synced List Renamed");
 });
+
+test("a Subsonic edit keeps what another process changed while it waited", async () => {
+  const songJob = (trackName: string) => {
+    const jobId = requireFixture(
+      downloadTracker.addJob({ artistName: "Artist", trackName }, "library"),
+    );
+    downloadTracker.setDone(jobId, `/test/${trackName}.flac`, "Album");
+    return { artistName: "Artist", trackName, canonicalJobId: jobId };
+  };
+  const names = ["A", "B", "C", "D"];
+  const tracks = names.map(songJob);
+  const extra = songJob("Extra");
+  const songId = (track: typeof extra) => `shared-song:songs:${track.canonicalJobId}`;
+  flowPlaylistConfig.createStaticPlaylist({
+    id: "songs",
+    name: "Songs",
+    ownerUserId: user.id,
+    tracks: [...tracks, extra],
+  });
+  const getPlaylist = flowPlaylistConfig.getStaticPlaylistForUser.bind(flowPlaylistConfig);
+  const edits = [
+    { edit: { comment: "Changed" }, expected: ["D", "C", "A"] },
+    { edit: { songIndexesToRemove: [2] }, expected: ["D", "A"] },
+    { edit: { songIdsToAdd: [songId(extra)] }, expected: ["D", "C", "A", "Extra"] },
+    { edit: { songIds: [songId(extra)] }, expected: ["Extra"] },
+  ];
+  for (const [index, { edit, expected }] of edits.entries()) {
+    const playlistId = `shared-${index}`;
+    flowPlaylistConfig.createStaticPlaylist({
+      id: playlistId,
+      name: playlistId,
+      ownerUserId: user.id,
+      tracks,
+    });
+    // Stands for the other process: this one has the old list cached when it takes the lock.
+    vi.spyOn(flowPlaylistConfig, "getStaticPlaylistForUser").mockImplementationOnce((...args) => {
+      const playlist = getPlaylist(...args);
+      flowPlaylistConfig.getStaticPlaylists();
+      db.prepare("DELETE FROM playlist_tracks WHERE playlist_id = ? AND track_name = 'B'").run(
+        playlistId,
+      );
+      db.prepare("UPDATE playlist_tracks SET position = 10 - position WHERE playlist_id = ?").run(
+        playlistId,
+      );
+      return playlist;
+    });
+    await subsonic.updateSubsonicPlaylist(user, { playlistId, ...edit });
+    const saved = flowPlaylistConfig.getStaticPlaylist(playlistId, true);
+    assert.deepEqual(
+      saved?.tracks.map((track) => track.trackName),
+      expected,
+    );
+    assert.equal(saved?.description ?? null, "comment" in edit ? "Changed" : null);
+  }
+});

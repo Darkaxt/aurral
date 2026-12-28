@@ -149,6 +149,8 @@ async function syncBulkPlaylists(record: BulkOperationRecord) {
 }
 
 function loadBulkSourceContext(record: BulkOperationRecord) {
+  // Another process may have edited the playlists since this one read them.
+  invalidateFlowPlaylistConfigCache();
   const user = userOps.getUserById(record.ownerUserId);
   const source =
     user?.status === "active"
@@ -197,20 +199,28 @@ export async function processStaticPlaylistBulkOperation(operationId: unknown) {
       }),
     );
   }
+  let present = eligible;
   await withPlaylistMutationLock(source.id, () =>
     persistMembership(() => {
-      const current = flowPlaylistConfig.getStaticPlaylist(source.id);
+      const current = flowPlaylistConfig.getStaticPlaylist(source.id, true);
       if (!current) throw new Error("Source playlist no longer exists");
+      present = eligible.filter((selection) =>
+        isStaticPlaylistSelectionCurrent(
+          selection,
+          current,
+          downloadTracker.getJob(selection.jobId),
+        ),
+      );
       flowPlaylistConfig.updateStaticPlaylist(source.id, {
         tracks: current.tracks.filter((track) => !selected(track)),
       });
       record.outcomes.push(
         ...rejected,
-        ...eligible.map(({ jobId }): BulkOperationOutcome =>
-          target
-            ? { jobId, status: "moved", targetPlaylistId: target.id }
-            : { jobId, status: "removed" },
-        ),
+        ...eligible.map((selection): BulkOperationOutcome => {
+          const { jobId } = selection;
+          if (target) return { jobId, status: "moved", targetPlaylistId: target.id };
+          return { jobId, status: present.includes(selection) ? "removed" : "alreadyAbsent" };
+        }),
       );
       record.outcomes.sort(
         (a, b) =>
@@ -224,7 +234,7 @@ export async function processStaticPlaylistBulkOperation(operationId: unknown) {
   if (!target) {
     await releaseLibraryJobs(
       source.id,
-      eligible.map((selection) => selection.jobId),
+      present.map((selection) => selection.jobId),
     );
   }
   await syncBulkPlaylists(record);

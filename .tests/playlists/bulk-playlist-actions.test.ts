@@ -656,3 +656,36 @@ test("a bulk operation Aurral can't read changes nothing and reads as gone", asy
     undefined,
   );
 });
+
+test("a batch removal keeps what another process changed while it waited", async (t) => {
+  const f = fixture(t, 4);
+  const getPlaylist = config.flowPlaylistConfig.getStaticPlaylistForUser.bind(
+    config.flowPlaylistConfig,
+  );
+  // Stands for the other process: this one has the old list cached when it takes the lock.
+  vi.spyOn(config.flowPlaylistConfig, "getStaticPlaylistForUser").mockImplementationOnce(
+    (...args) => {
+      const playlist = getPlaylist(...args);
+      config.flowPlaylistConfig.getStaticPlaylists();
+      db.prepare("DELETE FROM playlist_tracks WHERE track_name = 'Track 3'").run();
+      db.prepare("UPDATE playlist_tracks SET position = 10 - position").run();
+      return playlist;
+    },
+  );
+  const result = await execute({
+    ownerUserId: f.user.id,
+    sourcePlaylistId: f.source.id,
+    action: "remove",
+    selections: [requireFixture(f.selections[1]), requireFixture(f.selections[3])],
+  });
+  assert.deepEqual(
+    result?.outcomes.map((outcome) => outcome.status),
+    ["removed", "alreadyAbsent"],
+  );
+  assert.deepEqual(
+    config.flowPlaylistConfig
+      .getStaticPlaylist(f.source.id, true)
+      ?.tracks.map((track) => track.trackName),
+    ["Track 2", "Track 0"],
+  );
+});
