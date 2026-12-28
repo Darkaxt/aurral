@@ -774,6 +774,11 @@ test("an incomplete torrent list takes no tag away", async () => {
   await removeSeededTorrents();
   assert.deepEqual(fake.deletedTags, []);
 
+  // Its tag can be read, so it is there, but without a hash nothing can delete it.
+  fake.torrents = [{ hash: null, tags: "other, aurral-hidden" } as unknown as Torrent];
+  await assert.rejects(qbittorrentSource.discard("aurral-hidden"), /still lists/);
+  assert.deepEqual(fake.deletedTags, []);
+
   fake.torrents = [];
   await removeSeededTorrents();
   assert.deepEqual(fake.deletedTags, ["aurral-hidden"]);

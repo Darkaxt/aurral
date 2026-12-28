@@ -375,7 +375,8 @@ export const qbittorrentSource = {
     try {
       const torrents = await qbittorrentClient.torrentsTagged(id);
       // minipc fork: throws unless "none" is certain, as the tag goes below.
-      if (torrents.length === 0) await qbittorrentClient.carriedTags();
+      if (torrents.length === 0 && (await qbittorrentClient.carriedTags()).has(id))
+        throw new Error("qBittorrent still lists the torrent, but not in a readable way");
       for (const torrent of torrents.filter(keepOnDiscard)) {
         await qbittorrentClient.addTag(torrent.hash, REJECTED_TAG);
         if (torrent.progress < 1) {
