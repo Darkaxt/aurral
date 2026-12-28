@@ -10,7 +10,7 @@ type FreshRelease = Awaited<ReturnType<typeof getFreshReleases>>[number];
 const dayOf = (at: number) => new Date(at).toISOString().slice(0, 10);
 
 let snapshot: { fetchedAt: number; releases: FreshRelease[] } | null = null;
-let refreshing: Promise<void> | null = null;
+let refreshing: Promise<boolean> | null = null;
 
 export async function fetchFreshReleases(days: number) {
   const now = Date.now();
@@ -21,16 +21,19 @@ export async function fetchFreshReleases(days: number) {
   );
 }
 
+// minipc fork: resolves to whether the feed answered; after a failure the old snapshot, or none, is served.
 export function refreshFreshReleases() {
   refreshing ??= fetchFreshReleases(SNAPSHOT_DAYS)
     .then((releases) => {
       snapshot = { fetchedAt: Date.now(), releases };
+      return true;
     })
     .catch(() => {
       snapshot = {
         fetchedAt: Date.now() - FRESH_RELEASES_TTL_MS + FRESH_RELEASES_RETRY_MS,
         releases: snapshot?.releases || [],
       };
+      return false;
     })
     .finally(() => {
       refreshing = null;

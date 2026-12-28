@@ -230,7 +230,7 @@ async function newReleases(now: number) {
     .all()
     .map((row) => row.mbid);
   if (!mbids.length) return [];
-  await refreshFreshReleases();
+  const feedAnswered = await refreshFreshReleases();
   const releases = getFreshReleasesByArtists(mbids);
   const today = new Date(now).toISOString().slice(0, 10);
   const recent = releases
@@ -265,7 +265,7 @@ async function newReleases(now: number) {
   });
   const found = picks.filter(isPresent);
   if (recent.length && !found.length) throw new Error("No new release tracks could be loaded");
-  if (failedCount > 0 && found.length < MIN_TRACKS) return null;
+  if ((!feedAnswered || failedCount > 0) && found.length < MIN_TRACKS) return null;
   return found;
 }
 

@@ -12,10 +12,12 @@ const ARTISTS = [
 ] as const;
 const ALBUM_MBID = (index: number) => `aaaa0000-0000-4000-8000-${String(index).padStart(12, "0")}`;
 
+const feed = vi.hoisted(() => ({ answered: true, count: 12 }));
+
 vi.mock("../../backend/services/discovery/freshReleases.ts", () => ({
-  refreshFreshReleases: async () => {},
+  refreshFreshReleases: async () => feed.answered,
   getFreshReleasesByArtists: () =>
-    Array.from({ length: 12 }, (_, index) => ({
+    Array.from({ length: feed.count }, (_, index) => ({
       releaseGroupMbid: ALBUM_MBID(index),
       artistMbid: ARTISTS[0].mbid,
       artistName: ARTISTS[0].name,
@@ -157,6 +159,7 @@ function own(artistName: string, title: string) {
 let userId = 0;
 
 beforeEach(() => {
+  Object.assign(feed, { answered: true, count: 12 });
   resetDatabase(db);
   metadata.clearMetadataProviderCaches();
   store.upsertLibraryArtist({
@@ -290,6 +293,22 @@ test("partial metadata lookup failures keep existing Made for You playlists inst
 
   await buildDiscoveryPlaylists(userId, NOW + 7 * 24 * 60 * 60 * 1000);
   assert.deepEqual(getDiscoveryPlaylist(userId, "new-releases"), before);
+});
+
+test("New Releases is kept while the release feed is down, and goes once the feed answers with too few", async () => {
+  stubMetadata();
+  await buildDiscoveryPlaylists(userId, NOW);
+  const before = getDiscoveryPlaylist(userId, "new-releases");
+  assert.ok(before);
+  // Nothing after a restart, a few from an old snapshot.
+  for (const count of [0, 3]) {
+    Object.assign(feed, { answered: false, count });
+    await buildDiscoveryPlaylists(userId, NOW);
+    assert.deepEqual(getDiscoveryPlaylist(userId, "new-releases"), before);
+  }
+  Object.assign(feed, { answered: true, count: 0 });
+  await buildDiscoveryPlaylists(userId, NOW);
+  assert.equal(getDiscoveryPlaylist(userId, "new-releases"), null);
 });
 
 test("New to You rotates artists and tracks across weekly rebuilds instead of locking to the top 30", async () => {
