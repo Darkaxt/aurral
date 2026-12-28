@@ -70,6 +70,7 @@ function stubParsed(
       trackNumber: tags.track ?? undefined,
       discNumber: tags.disc ?? undefined,
       mbRecordingId: tags.mbid,
+      mbReleaseTrackId: tags.mbReleaseTrackId,
       mbReleaseGroupId: tags.mbReleaseGroupId,
       isrcs: tags.isrc,
     },
@@ -481,6 +482,26 @@ test("trackMbid from a resolved download request is checked as recording identit
   });
   assert.equal(outcome.decision, POST_DOWNLOAD_DECISIONS.CONFLICTED);
   assert.ok(outcome.contradictions?.includes("recording-mbid-conflict"));
+});
+
+test("release-track MBID tag alone is not treated as a conflicting recording MBID", async () => {
+  const outcome = await validateDownloadedTrackFile({
+    request: { ...GET_LUCKY, recordingMbid: "861f126e-c469-4513-8f7e-9f2d74e7cf36" },
+    filePath: "/staging/Get Lucky.flac",
+    source: "soulseek",
+    options: {
+      parseFile: stubParseFile(
+        stubParsed({
+          title: "Get Lucky",
+          artist: "Daft Punk",
+          album: "Random Access Memories",
+          mbReleaseTrackId: "9ee3918a-06c2-47f1-887f-c4adebe929c9",
+        }),
+      ),
+    },
+  });
+  assert.equal(outcome.decision, POST_DOWNLOAD_DECISIONS.VERIFIED);
+  assert.equal(outcome.valid, true);
 });
 
 test("matching embedded recording MBID verifies even with odd tags", async () => {
