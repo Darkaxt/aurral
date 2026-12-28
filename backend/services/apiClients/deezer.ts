@@ -872,8 +872,14 @@ async function loadDeezerAlbumTracks(deezerAlbumId: string | number) {
   });
 }
 
-export const deezerGetAlbumTracks = (deezerAlbumId: string | number) =>
-  loadDeezerAlbumTracks(deezerAlbumId).catch(() => []);
+export const deezerGetAlbumTracks = (
+  deezerAlbumId: string | number,
+  { throwOnError = false }: { throwOnError?: boolean } = {},
+) =>
+  loadDeezerAlbumTracks(deezerAlbumId).catch((error: unknown) => {
+    if (throwOnError) throw error;
+    return [];
+  });
 
 async function resolvePreviewAlbumId(options: {
   artistName: string;

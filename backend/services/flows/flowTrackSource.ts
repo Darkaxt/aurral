@@ -33,6 +33,7 @@ import type { NormalizedTrack } from "../providers/metadataMappers.ts";
 import type { getRecentMissingReleases } from "../discovery/recentReleases.ts";
 import { shuffle } from "../../../lib/shuffle.ts";
 import { getAlbumTracksByAlbumMbid, getArtistByMbid } from "../providers/metadataProvider.ts";
+import { answered, lookupFailures } from "../lookupFailures.ts";
 
 type ArtistTopTrack = {
   name: string;
@@ -285,17 +286,15 @@ export class FlowTrackSource {
     name: string,
     mbid: string | null,
   ): Promise<ArtistTopTrack[]> {
-    const health = { success: 0, failure: 0 };
-    const promise = musicData
-      .getArtistTopTracks({ name, mbid }, { limit: 25, health })
-      .then((trackList) => {
-        if (health.failure > 0) throw new Error(`Could not load top tracks for ${name || mbid}`);
-        this.artistTopTracksCache.set(cacheKey, {
-          trackList,
-          expiresAt: Date.now() + ARTIST_TOP_TRACKS_CACHE_TTL_MS,
-        });
-        return trackList;
+    const promise = answered((options) =>
+      musicData.getArtistTopTracks({ name, mbid }, { limit: 25, ...options }),
+    ).then((trackList) => {
+      this.artistTopTracksCache.set(cacheKey, {
+        trackList,
+        expiresAt: Date.now() + ARTIST_TOP_TRACKS_CACHE_TTL_MS,
       });
+      return trackList;
+    });
     this.artistTopTracksCache.set(cacheKey, { promise });
     try {
       return await promise;
@@ -406,15 +405,19 @@ export class FlowTrackSource {
 
   async _getTagArtists(tag: string, limit: number) {
     if (!tag || limit <= 0) return [];
-    const { artists } = await musicData.getTagArtists(tag, { limit });
+    const { artists } = await answered((options) =>
+      musicData.getTagArtists(tag, { limit, ...options }),
+    );
     return artists;
   }
 
   async _getSimilarArtists(artistKey: string, limit = 25) {
     if (!artistKey || limit <= 0) return [];
-    return musicData.getSimilarArtists(
-      this._isMbid(artistKey) ? { mbid: artistKey } : { name: artistKey },
-      { limit },
+    return answered((options) =>
+      musicData.getSimilarArtists(
+        this._isMbid(artistKey) ? { mbid: artistKey } : { name: artistKey },
+        { limit, ...options },
+      ),
     );
   }
 
@@ -475,7 +478,10 @@ export class FlowTrackSource {
     return null;
   }
 
-  async _getArtistTopTagLists(artists: ArtistMatchFields[]) {
+  async _getArtistTopTagLists(
+    artists: ArtistMatchFields[],
+    onFailure: (error: unknown) => void = () => {},
+  ) {
     const now = Date.now();
     const keys = artists.map(
       (artist) => String(artist.artistMbid || "").trim() || this._artistKey(artist.name),
@@ -484,10 +490,18 @@ export class FlowTrackSource {
       .map((artist, index) => ({ key: keys[index] ?? "", artist }))
       .filter(({ key }) => key && !((this.artistTopTagsCache.get(key)?.expiresAt ?? 0) > now));
     if (missing.length > 0) {
+      const failed = new Set<number>();
       const lists: { name: string }[][] = await musicData.getArtistTagLists(
         missing.map(({ artist }) => ({ mbid: artist.artistMbid, name: artist.name })),
+        {
+          onFailure: (error, position) => {
+            failed.add(position);
+            onFailure(error);
+          },
+        },
       );
       missing.forEach(({ key }, position) => {
+        if (failed.has(position)) return;
         const tags = [
           ...new Map(
             (lists[position] ?? []).map((tag) => [this._artistKey(tag.name), tag.name] as const),
@@ -514,6 +528,7 @@ export class FlowTrackSource {
     entries: T[],
     filters: FlowFilters,
     blockedTags: ReadonlySet<string> | undefined,
+    onFailure?: (error: unknown) => void,
   ) {
     const blocked = blockedTags ?? new Set<string>();
     if (
@@ -526,6 +541,7 @@ export class FlowTrackSource {
     const fetched = missing.length
       ? await this._getArtistTopTagLists(
           missing.map((entry) => ({ name: entry.name, artistMbid: artistMbidOf(entry.artist) })),
+          onFailure,
         )
       : [];
     const fetchedTags = new Map(missing.map((entry, index) => [entry, fetched[index]]));
@@ -551,8 +567,9 @@ export class FlowTrackSource {
       const known = earliest.get(key);
       if (!known || candidate.year < known.year) earliest.set(key, candidate);
     };
+    const lookups = lookupFailures();
     if (artistMbid) {
-      const metadataArtist = await getArtistByMbid(artistMbid).catch(() => null);
+      const metadataArtist = await getArtistByMbid(artistMbid).catch(lookups.note);
       for (const album of metadataArtist?.albums ?? []) {
         addRelease({
           albumMbid: album.id,
@@ -563,7 +580,7 @@ export class FlowTrackSource {
       }
     }
     if (earliest.size === 0) {
-      const artist = await getDeezerArtist(artistName);
+      const artist = await getDeezerArtist(artistName, { throwOnError: true });
       for (const album of artist ? await getDeezerAlbumsForArtist(artist) : []) {
         addRelease({
           albumMbid: null,
@@ -573,6 +590,7 @@ export class FlowTrackSource {
         });
       }
     }
+    lookups.throwIf(earliest.size === 0);
     return [...earliest.values()];
   }
 
@@ -600,9 +618,9 @@ export class FlowTrackSource {
     isOwned: (title: string) => boolean,
   ): Promise<TrackPick | null> {
     if (release.albumMbid) {
-      const albumTracks = (
-        await getAlbumTracksByAlbumMbid(release.albumMbid).catch(() => [])
-      ).filter((track) => track.title && !isOwned(track.title));
+      const albumTracks = (await getAlbumTracksByAlbumMbid(release.albumMbid)).filter(
+        (track) => track.title && !isOwned(track.title),
+      );
       const track = shuffle(albumTracks)[0];
       if (!track) return null;
       return {
@@ -615,9 +633,9 @@ export class FlowTrackSource {
       };
     }
     if (release.deezerId == null) return null;
-    const albumTracks = (await deezerGetAlbumTracks(release.deezerId)).filter(
-      (track) => !isOwned(track.trackName),
-    );
+    const albumTracks = (
+      await deezerGetAlbumTracks(release.deezerId, { throwOnError: true })
+    ).filter((track) => !isOwned(track.trackName));
     const track = [...albumTracks].sort((left, right) => right.rank - left.rank)[0];
     if (!track) return null;
     return {
@@ -644,8 +662,9 @@ export class FlowTrackSource {
         ? byMbid.get(track.albumMbid)
         : byTitle.get(this._releaseKey(track.albumName));
     const isOwned = (title: string) => owned?.ownedTitles.has(title.trim().toLowerCase()) === true;
+    const lookups = lookupFailures();
     const hit = this._pickTrackFromRanges(
-      await this._getArtistTopTrackList(artistName, artistMbid).catch(() => []),
+      await this._getArtistTopTrackList(artistName, artistMbid).catch(lookups.none),
       this._deepDiveRanges(deepDive),
       (track) => Boolean(releaseFor(track)) && !isOwned(track.name),
     );
@@ -661,7 +680,9 @@ export class FlowTrackSource {
       };
     }
     const release = shuffle(releases)[0];
-    return release ? this._pickFallbackTrackFromYearRelease(release, isOwned) : null;
+    const pick = release ? await this._pickFallbackTrackFromYearRelease(release, isOwned) : null;
+    lookups.throwIf(!pick);
+    return pick;
   }
 
   async _pickTrack(
@@ -732,8 +753,7 @@ export class FlowTrackSource {
     const tracks: FlowTrackEntry[] = [];
     const seenArtistKeys = new Set<string>();
     let cursor = 0;
-    let answered = 0;
-    let failure: unknown = null;
+    const lookups = lookupFailures();
     while (tracks.length < limit && cursor < end) {
       const { batch, nextCursor } = this._takeHarvestBatch(
         artists,
@@ -743,19 +763,10 @@ export class FlowTrackSource {
         excludeArtistKeys,
       );
       cursor = nextCursor;
-      const eligible = await this._keepByTags(batch, filters, blockedTags);
+      const eligible = await this._keepByTags(batch, filters, blockedTags, lookups.note);
       const entries = await Promise.all(
         eligible.map(async ({ artist, name }) => {
-          const picked = await pick(artist, name).then(
-            (track) => {
-              answered += 1;
-              return track;
-            },
-            (error: unknown) => {
-              failure = error;
-              return null;
-            },
-          );
+          const picked = await pick(artist, name).catch(lookups.note);
           return picked
             ? this._buildTrackEntry({
                 artistMbid: artistMbidOf(artist),
@@ -770,7 +781,7 @@ export class FlowTrackSource {
         if (entry && tracks.length < limit) tracks.push(entry);
       }
     }
-    if (failure && answered === 0) throw failure;
+    lookups.throwIf(tracks.length === 0);
     return tracks;
   }
 
@@ -890,15 +901,6 @@ export class FlowTrackSource {
         }
       }),
     );
-    // An empty plan would replace the flow's current tracks.
-    if (
-      failures.length > 0 &&
-      failures.length === FLOW_SOURCES.filter((source) => sourceTargets[source] > 0).length
-    ) {
-      throw new Error(`Every source of this flow failed: ${asAppError(failures[0])?.message}`, {
-        cause: failures[0],
-      });
-    }
     const candidateMap: Record<FlowSource, FlowTrackEntry[]> = {
       discover: [],
       mix: [],
@@ -909,13 +911,20 @@ export class FlowTrackSource {
     FLOW_SOURCES.forEach((source, index) => {
       candidateMap[source] = harvested[index] ?? [];
     });
-    return this._assembleFlowPlan({
+    const plan = this._assembleFlowPlan({
       candidateMap,
       excludeArtistKeys,
       lastRunArtistKeys: base.lastRunArtistKeys,
       targetSize,
       sourceTargets,
     });
+    // An empty plan would replace the flow's current tracks.
+    if (failures.length > 0 && plan.primaryTracks.length === 0) {
+      throw new Error(`This flow's sources failed: ${asAppError(failures[0])?.message}`, {
+        cause: failures[0],
+      });
+    }
+    return plan;
   }
 
   async getDiscoverTracks(limit: number, context: Partial<SourceContext> = {}) {
@@ -1076,16 +1085,18 @@ export class FlowTrackSource {
 
   async _buildFocusArtistPool(seeds: string[], limit: number, filters: FlowFilters) {
     const perGroup = Math.min(150, Math.max(limit * 6, 60));
+    const lookups = lookupFailures();
     const groups = await Promise.all([
       ...seeds.map(async (seed) => ({
         reason: `Similar to ${seed}`,
-        artists: await this._getSimilarArtists(seed, perGroup).catch(() => []),
+        artists: await this._getSimilarArtists(seed, perGroup).catch(lookups.none),
       })),
       ...[...filters.tags.values()].map(async (tag) => ({
         reason: `Tagged ${tag}`,
-        artists: await this._getTagArtists(tag, perGroup).catch(() => []),
+        artists: await this._getTagArtists(tag, perGroup).catch(lookups.none),
       })),
     ]);
+    lookups.throwIf(groups.every((group) => group.artists.length === 0));
     const ranked: { artist: HarvestArtist; score: number; groups: Set<number> }[] = [];
     const byKey = new Map<string, (typeof ranked)[number]>();
     const deepest = Math.max(0, ...groups.map((group) => group.artists.length));
@@ -1186,16 +1197,12 @@ export class FlowTrackSource {
   }
 
   async _findTrackInArtistTopTracks(artistName: string, albumTitle: string) {
-    try {
-      const trackList = await this._getArtistTopTrackList(artistName);
-      const albumKey = this._releaseTitleKey(albumTitle);
-      const albumMatch = trackList.find(
-        (entry) => entry.albumName && this._releaseTitleKey(entry.albumName) === albumKey,
-      );
-      return albumMatch ? this._pickTopAlbumTrackInfo([albumMatch])[0] || null : null;
-    } catch {
-      return null;
-    }
+    const trackList = await this._getArtistTopTrackList(artistName);
+    const albumKey = this._releaseTitleKey(albumTitle);
+    const albumMatch = trackList.find(
+      (entry) => entry.albumName && this._releaseTitleKey(entry.albumName) === albumKey,
+    );
+    return albumMatch ? this._pickTopAlbumTrackInfo([albumMatch])[0] || null : null;
   }
 
   async _pickTrackFromRelease({
@@ -1214,14 +1221,18 @@ export class FlowTrackSource {
     if (!normalizedArtist || !normalizedAlbum) return null;
 
     let pick = null;
+    const lookups = lookupFailures();
     if (albumMbid) {
       pick = await this._getMetadataAlbumTrackList(albumMbid)
         .then((tracks) => this._pickTopAlbumTrackInfo(tracks)[0] || null)
-        .catch(() => null);
+        .catch(lookups.note);
     }
     if (!pick) {
-      pick = await this._findTrackInArtistTopTracks(normalizedArtist, normalizedAlbum);
+      pick = await this._findTrackInArtistTopTracks(normalizedArtist, normalizedAlbum).catch(
+        lookups.note,
+      );
     }
+    lookups.throwIf(!pick);
     if (!pick) return null;
     return {
       trackName: pick.trackName,
@@ -1265,6 +1276,7 @@ export class FlowTrackSource {
         filters,
         excludeArtistKeys,
         pick: async (artist) => {
+          const lookups = lookupFailures();
           for (const { album } of albumsByArtist.get(releaseArtistKey(artist)) ?? []) {
             const releaseYear = String(album.releaseDate || "").slice(0, 4) || null;
             if (!this._matchesYearRange(releaseYear, filters.yearFrom, filters.yearTo)) continue;
@@ -1273,9 +1285,10 @@ export class FlowTrackSource {
               albumTitle: album.albumName,
               albumMbid: album.releaseGroupMbid || null,
               releaseYear,
-            });
+            }).catch(lookups.note);
             if (pick) return pick;
           }
+          lookups.throwIf(true);
           return null;
         },
       },

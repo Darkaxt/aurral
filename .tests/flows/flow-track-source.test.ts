@@ -136,7 +136,7 @@ test("a source can fill the whole flow when another source comes up empty", asyn
   assert.equal(plan.primaryTracks.length, 30);
 });
 
-test("a plan fails when every source in the flow failed, and not when one only came up empty", async () => {
+test("an empty plan fails when a source failed, and not when every source answered", async () => {
   const source = new FlowTrackSource();
   source._getLibraryArtistKeySet = async () => new Set<string>();
   source.getDiscoverTracks = async () => {
@@ -147,9 +147,18 @@ test("a plan fails when every source in the flow failed, and not when one only c
   };
   const plan = () => source.buildFlowRunPlan({ size: 2, mix: { discover: 1, mix: 1 } });
 
-  await assert.rejects(plan(), /Every source of this flow failed/);
+  await assert.rejects(plan(), /This flow's sources failed/);
+
+  // Nobody knows what the failed source would have given.
+  source.getMixTracks = async () => [];
+  await assert.rejects(plan(), /This flow's sources failed/);
+
+  source.getMixTracks = async (limit) =>
+    Array.from({ length: limit }, (_, index) => candidate(source, `Artist ${index}`));
+  assert.equal((await plan()).primaryTracks.length, 2);
 
   source.getMixTracks = async () => [];
+  source.getDiscoverTracks = async () => [];
   assert.deepEqual(await plan(), { primaryTracks: [] });
 });
 
@@ -160,11 +169,59 @@ test("a source fails when no artist's tracks could be loaded, and not when they 
   const plan = () => source.buildFlowRunPlan({ size: 1, mix: { discover: 1 } });
   vi.mocked(globalThis.fetch).mockRejectedValue(new TypeError("fetch failed"));
 
-  await assert.rejects(plan(), /Every source of this flow failed/);
+  await assert.rejects(plan(), /This flow's sources failed/);
 
   vi.mocked(globalThis.fetch).mockImplementation(async (input) => respond(new URL(String(input))));
   assert.deepEqual(await plan(), { primaryTracks: [] });
 });
+
+const outageFlows: [string, Parameters<FlowTrackSource["buildFlowRunPlan"]>[0]][] = [
+  ["Focus artists", { size: 1, mix: { focus: 1 }, relatedArtists: ["Outage Seed"] }],
+  ["Focus tags", { size: 1, mix: { focus: 1 }, tags: ["outagecore"] }],
+  ["Discover with a tag", { size: 1, mix: { discover: 1 }, tags: ["outagecore"] }],
+  ["Trending with a tag", { size: 1, mix: { trending: 1 }, tags: ["outagecore"] }],
+  ["Trending with years", { size: 1, mix: { trending: 1 }, yearFrom: 2020 }],
+  ["Library", { size: 1, mix: { mix: 1 } }],
+  ["Library with years", { size: 1, mix: { mix: 1 }, yearFrom: 2020 }],
+  ["New Releases", { size: 1, mix: { newReleases: 1 } }],
+];
+test.each(outageFlows)(
+  "%s fails while no provider answers, and is empty when they have nothing",
+  async (caseName, flow) => {
+    // Answers are cached, so every case has an artist of its own.
+    const place = outageFlows.findIndex(([name]) => name === caseName);
+    const mbid = `44444444-4444-4444-8444-44444444444${place}`;
+    const band = `Outage Band ${place}`;
+    const source = new FlowTrackSource();
+    source._getLibraryArtistKeySet = async () => new Set<string>();
+    source._getLibraryOwnership = async () => ({ ownedTitles: new Set(), ownedAlbums: new Set() });
+    source._getRecommendations = () => [{ name: band, artistMbid: mbid, matchPercent: 90 }];
+    source._getLibraryArtists = () => [{ id: 1, name: band, artistMbid: mbid }];
+    source._getTrendingChart = async () => [
+      { artistName: band, trackName: "Hit", albumName: "Album", durationMs: null },
+    ];
+    source._getRecentReleases = async () => [
+      {
+        artistName: band,
+        artistMbid: mbid,
+        albumName: "Album",
+        releaseGroupMbid: mbid,
+        releaseDate: "2026-01-01",
+      },
+    ];
+    vi.mocked(globalThis.fetch).mockRejectedValue(new TypeError("fetch failed"));
+    await assert.rejects(source.buildFlowRunPlan(flow), /This flow's sources failed/);
+
+    vi.mocked(globalThis.fetch).mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.searchParams.has("query")) return json({ artists: [], count: 0 });
+      if (url.hostname === "musicbrainz.org" || url.hostname === "data.aurral.org")
+        return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+      return respond(url);
+    });
+    assert.deepEqual(await source.buildFlowRunPlan(flow), { primaryTracks: [] });
+  },
+);
 
 test("Library can fill a large flow on its own", async () => {
   const source = new FlowTrackSource();

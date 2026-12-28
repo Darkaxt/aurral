@@ -91,7 +91,7 @@ export function cachedArtistGuess(name: string) {
 // an outage does not hide the artist until the cache expires.
 export async function guessArtistMbid(
   name: string | null | undefined,
-  { album }: { album?: string | null } = {},
+  { album, onFailure }: { album?: string | null; onFailure?: (error: unknown) => void } = {},
 ) {
   const trimmed = String(name || "").trim();
   if (!trimmed) return null;
@@ -102,7 +102,8 @@ export async function guessArtistMbid(
     const mbid = await guess(trimmed, wanted);
     if (wanted.size === 0) dbOps.setMusicbrainzArtistMbidCache(guessKey(trimmed), mbid);
     return mbid;
-  } catch {
+  } catch (error) {
+    if (!cached.mbid) onFailure?.(error);
     return cached.mbid;
   }
 }

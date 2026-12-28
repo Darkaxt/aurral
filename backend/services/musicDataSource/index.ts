@@ -1,3 +1,4 @@
+import { lookupFailures, type FailureListener } from "../lookupFailures.ts";
 import { UUID_REGEX } from "../../../lib/uuid.ts";
 import {
   deezerGetArtistTopTrackList,
@@ -13,6 +14,7 @@ import {
   getArtistByMbid,
   getCachedArtistByMbid,
   getGenreBySlug,
+  isMetadataNotFoundError,
 } from "../providers/metadataProvider.ts";
 import {
   genreSlug,
@@ -50,11 +52,11 @@ const recordHealth = (health: SourceHealth | undefined, ok: boolean) => {
   else health.failure += 1;
 };
 
-const resolveArtistMbid = async (artist: MusicArtistRef) => {
+const resolveArtistMbid = async (artist: MusicArtistRef, onFailure?: (error: unknown) => void) => {
   const mbid = normalizeMbid(artist.mbid);
   if (mbid) return mbid;
   const name = text(artist.name);
-  return name ? guessArtistMbid(name) : null;
+  return name ? guessArtistMbid(name, { onFailure }) : null;
 };
 
 const searchTagArtists = async (
@@ -79,13 +81,14 @@ const searchTagArtists = async (
 
 export const getTagArtists = async (
   tag: string,
-  options?: Parameters<typeof searchTagArtists>[1],
+  options?: Parameters<typeof searchTagArtists>[1] & FailureListener,
 ) => {
+  const lookups = lookupFailures();
   const limit = options?.limit ?? 50;
   const offset = options?.offset ?? 0;
   const slug = genreSlug(tag);
   if (slug && offset < METADATA_GENRE_ARTISTS_CAP) {
-    const genre = await getGenreBySlug(slug).catch(() => null);
+    const genre = await getGenreBySlug(slug).catch(lookups.note);
     if (genre && genre.artists.length > 0) {
       const slice = genre.artists.slice(offset, offset + limit);
       return {
@@ -98,7 +101,9 @@ export const getTagArtists = async (
       };
     }
   }
-  return searchTagArtists(tag, options).catch(() => ({ artists: [], hasMore: false }));
+  const searched = await searchTagArtists(tag, options).catch(lookups.note);
+  lookups.tell(options?.onFailure, !searched?.artists.length);
+  return searched ?? { artists: [], hasMore: false };
 };
 
 const resolveKnownArtistForSimilar = async (
@@ -115,13 +120,17 @@ const getDeezerSimilarArtists = async (
   artist: MusicArtistRef,
   limit: number,
   knownArtist?: NormalizedArtist | null,
+  noteFailure: (error: unknown) => null = () => null,
 ) => {
   const mbid = normalizeMbid(artist.mbid);
   const name = text(artist.name);
   const known = await resolveKnownArtistForSimilar(mbid, name, knownArtist);
   const deezerId =
-    getLinkedDeezerArtistId(known?.links) || (await getDeezerArtist(name || text(known?.name)))?.id;
-  const related = await deezerGetRelatedArtists(deezerId ?? null, { limit }).catch(() => []);
+    getLinkedDeezerArtistId(known?.links) ||
+    (await getDeezerArtist(name || text(known?.name), { throwOnError: true }).catch(noteFailure))
+      ?.id;
+  const related =
+    (await deezerGetRelatedArtists(deezerId ?? null, { limit }).catch(noteFailure)) ?? [];
   return related.map((entry, index) => ({
     mbid: cachedArtistGuess(entry.name),
     name: entry.name,
@@ -132,12 +141,17 @@ const getDeezerSimilarArtists = async (
 
 export async function getSimilarArtists(
   artist: MusicArtistRef,
-  { limit = 50, health }: { limit?: number; health?: SourceHealth } = {},
+  {
+    limit = 50,
+    health,
+    onFailure,
+  }: { limit?: number; health?: SourceHealth } & FailureListener = {},
 ) {
+  const lookups = lookupFailures();
   const mbid = normalizeMbid(artist.mbid) ?? cachedArtistGuess(text(artist.name));
   let known: NormalizedArtist | null | undefined;
   if (mbid) {
-    known = await getArtistByMbid(mbid).catch(() => null);
+    known = await getArtistByMbid(mbid).catch(lookups.note);
     if (known?.similar.length) {
       recordHealth(health, true);
       for (const { id, genres } of known.similar) if (genres) listedGenres.set(id, genres);
@@ -149,16 +163,22 @@ export async function getSimilarArtists(
       }));
     }
   }
-  const related = await getDeezerSimilarArtists(artist, limit, known);
+  const related = await getDeezerSimilarArtists(artist, limit, known, lookups.note);
+  lookups.tell(onFailure, related.length === 0);
   recordHealth(health, related.length > 0 || known != null);
   return related;
 }
 
 export async function getArtistTagLists(
   artists: MusicArtistRef[],
-  { health }: { health?: SourceHealth } = {},
+  {
+    health,
+    onFailure,
+  }: { health?: SourceHealth; onFailure?: (error: unknown, index: number) => void } = {},
 ) {
-  const mbids = await mapWithConcurrency(artists, RESOLVE_CONCURRENCY, resolveArtistMbid);
+  const mbids = await mapWithConcurrency(artists, RESOLVE_CONCURRENCY, (artist, index) =>
+    resolveArtistMbid(artist, (error) => onFailure?.(error, index)),
+  );
   const unique = [...new Set(mbids.flatMap((mbid) => (mbid ? [mbid] : [])))];
   const fetched = new Map<string, { name: string; count: number }[]>();
   await mapWithConcurrency(unique, RESOLVE_CONCURRENCY, async (mbid) => {
@@ -169,9 +189,11 @@ export async function getArtistTagLists(
         mbid,
         genres.map((name) => ({ name: name.toLowerCase(), count: 100 })),
       );
-    } catch {
+    } catch (error) {
       recordHealth(health, false);
       fetched.set(mbid, []);
+      if (!isMetadataNotFoundError(error))
+        mbids.forEach((entry, index) => entry === mbid && onFailure?.(error, index));
     }
   });
   return mbids.map((mbid) => (mbid && fetched.get(mbid)) || []);
@@ -179,10 +201,11 @@ export async function getArtistTagLists(
 
 export const getArtistTopTracks = async (
   artist: MusicArtistRef,
-  { limit = 25, health }: { limit?: number; health?: SourceHealth } = {},
+  { limit = 25, onFailure }: { limit?: number } & FailureListener = {},
 ) => {
+  const lookups = lookupFailures();
   const mbid = normalizeMbid(artist.mbid);
-  const known = mbid ? await getArtistByMbid(mbid).catch(() => null) : null;
+  const known = mbid ? await getArtistByMbid(mbid).catch(lookups.note) : null;
   if (known?.topTracks.length) {
     const albumsById = new Map(known.albums.map((album) => [album.id, album.title]));
     return known.topTracks.slice(0, limit).map((track) => ({
@@ -195,10 +218,10 @@ export const getArtistTopTracks = async (
     }));
   }
   const name = text(artist.name) || text(known?.name);
-  if (!name) return [];
   const deezerArtistId = getLinkedDeezerArtistId(known?.links);
-  return deezerGetArtistTopTrackList(name, { limit, deezerArtistId }).catch(() => {
-    recordHealth(health, false);
-    return [];
-  });
+  const tracks = name
+    ? await deezerGetArtistTopTrackList(name, { limit, deezerArtistId }).catch(lookups.note)
+    : null;
+  lookups.tell(onFailure, !tracks?.length);
+  return tracks ?? [];
 };
