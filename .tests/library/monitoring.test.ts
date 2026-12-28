@@ -1357,6 +1357,39 @@ test("switching to the expanded edition adds the extra tracks of albums already 
   assert.deepEqual(queuedTitles(), ["Deluxe Album Track 3", "Deluxe Album Track 4"]);
 });
 
+test("track monitoring exclusions do not collide across different recording MBIDs with the same title", async () => {
+  const { addMonitoringExclusion, clearTrackMonitoringExclusion, indexArtistExclusions } =
+    await import("../../backend/services/monitoringStore.ts");
+  const liveMbid = "bbbb1111-1111-4111-8111-111111111111";
+  const studioMbid = "bbbb2222-2222-4222-8222-222222222222";
+
+  addMonitoringExclusion({
+    kind: "track",
+    mbid: liveMbid,
+    artistMbid,
+    artistName: "Monitored Artist",
+    title: "Shared Song",
+  });
+
+  const indexed = indexArtistExclusions(artistMbid);
+  assert.equal(indexed.isTrackExcluded({ mbid: liveMbid, title: "Shared Song" }), true);
+  assert.equal(indexed.isTrackExcluded({ mbid: studioMbid, title: "Shared Song" }), false);
+
+  assert.equal(
+    clearTrackMonitoringExclusion({
+      mbid: studioMbid,
+      artistMbid,
+      artistName: "Monitored Artist",
+      title: "Shared Song",
+    }),
+    false,
+  );
+  assert.equal(
+    indexArtistExclusions(artistMbid).isTrackExcluded({ mbid: liveMbid, title: "Shared Song" }),
+    true,
+  );
+});
+
 function getJob(id: Parameters<typeof downloadTracker.getJob>[0]) {
   const job = downloadTracker.getJob(id);
   assert.ok(job, `Expected download job ${id}`);

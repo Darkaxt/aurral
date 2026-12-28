@@ -109,7 +109,7 @@ const deleteTrackExclusionStmt = db.prepare(`
   DELETE FROM library_monitoring_exclusions
   WHERE kind = 'track'
     AND ((? IS NOT NULL AND mbid = ?)
-      OR (normalized_title = ? AND (artist_mbid = ? OR artist_name = ?)))
+      OR ((? IS NULL OR mbid IS NULL) AND normalized_title = ? AND (artist_mbid = ? OR artist_name = ?)))
 `);
 
 const normalizedTitle = (title: unknown) => getNormalizedText(title);
@@ -179,6 +179,7 @@ export function clearTrackMonitoringExclusion({
     deleteTrackExclusionStmt.run(
       id,
       id,
+      id,
       normalizedTitle(title),
       trimmed(artistMbid),
       trimmed(artistName),
@@ -196,6 +197,9 @@ export function indexArtistExclusions(artistMbid: string | null | undefined) {
     tracks.map((entry) => entry.mbid).filter(Boolean),
   );
   const trackTitles = new Set(tracks.map((entry) => entry.normalizedTitle));
+  const mbidlessTrackTitles = new Set(
+    tracks.filter((entry) => !entry.mbid).map((entry) => entry.normalizedTitle),
+  );
   return {
     isAlbumExcluded: (mbid: string | null) => albums.has(mbid),
     isTrackExcluded: ({
@@ -204,6 +208,10 @@ export function indexArtistExclusions(artistMbid: string | null | undefined) {
     }: {
       mbid?: string | null;
       title: string | null | undefined;
-    }) => (Boolean(mbid) && trackMbids.has(mbid)) || trackTitles.has(normalizedTitle(title)),
+    }) => {
+      const normalized = normalizedTitle(title);
+      if (mbid) return trackMbids.has(mbid) || mbidlessTrackTitles.has(normalized);
+      return trackTitles.has(normalized);
+    },
   };
 }
