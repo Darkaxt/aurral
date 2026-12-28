@@ -134,6 +134,37 @@ test("locateCompletedDownload does not fall back to the playlist root when the s
   await fs.rm(root, { recursive: true, force: true });
 });
 
+test("locateCompletedDownload takes nothing from outside slskd's folder or from a Library inside it", async () => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), "aurral-slskd-outside-"));
+  const root = path.join(base, "downloads");
+  const library = path.join(root, "music");
+  const remote = "Artist\\Album\\01 - Track.flac";
+  const place = async (...parts: string[]) => {
+    const file = path.join(...parts, "Album", "01 - Track.flac");
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, "audio");
+    return file;
+  };
+  const outside = await place(base, "elsewhere");
+  const inLibrary = await place(library);
+  await fs.symlink(path.dirname(outside), path.join(root, "linked"), "junction");
+  const linked = path.join(root, "linked", "01 - Track.flac");
+  const locate = (options: Parameters<typeof locateCompletedDownload>[3], slskdRoot = root) =>
+    locateCompletedDownload(slskdRoot, library, remote, options);
+
+  for (const file of [outside, inLibrary, linked]) {
+    assert.equal(await locate({ localFilename: file }), null);
+    assert.equal(await locate({ transfer: { filename: file } }), null);
+    assert.equal(await locate({ hintDir: path.dirname(file) }), null);
+  }
+  for (const unknown of ["", path.join(base, "gone")])
+    assert.equal(await locate({ localFilename: outside }, unknown), null);
+
+  const download = await place(root);
+  assert.equal(await locate({ localFilename: download }), download);
+  await fs.rm(base, { recursive: true, force: true });
+});
+
 test("commitDownloadedFile moves without overwriting existing targets", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "aurral-import-commit-"));
   const source = path.join(root, "slskd", "Track.flac");

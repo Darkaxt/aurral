@@ -627,6 +627,19 @@ function buildDownloadSearchRoots(slskdRoot: string | null | undefined) {
   return slskdRoot ? [slskdRoot] : [];
 }
 
+// minipc fork: a finished download is moved, so nothing outside slskd's folder (a stale saved name
+// can point into the Library) and nothing in a Library inside it may pass for one.
+async function isSlskdDownload(file: string, slskdRoot: string, playlistRoot?: string | null) {
+  const real = (target: string) => fs.realpath(target).catch(() => null);
+  const [found, root, library] = await Promise.all([
+    real(file),
+    real(slskdRoot),
+    playlistRoot ? real(playlistRoot) : null,
+  ]);
+  if (!found || !root || !isPathInside(found, root)) return false;
+  return !(library && isPathInside(library, root) && isPathInside(found, library));
+}
+
 async function locateInRoots(
   searchRoots: string[],
   remoteFile: string | null | undefined,
@@ -662,10 +675,13 @@ export async function locateCompletedDownload(
     hintDir?: string | null;
   } = {},
 ) {
+  if (!slskdRoot) return null;
   const expectedSizeBytes = Number(options.expectedSizeBytes || 0);
+  const accept = async (file: string | null) =>
+    file && (await isSlskdDownload(file, slskdRoot, playlistRoot)) ? file : null;
   const saved = resolveTransferLocalPath(options.localFilename, slskdRoot);
   if (saved) {
-    const matched = await statMatchingFile(saved, expectedSizeBytes);
+    const matched = await accept(await statMatchingFile(saved, expectedSizeBytes));
     if (matched) return matched;
   }
   const renamed =
@@ -674,14 +690,16 @@ export async function locateCompletedDownload(
       parseSlskdRemoteFile(remoteFile).fileName;
   if (!renamed) {
     const reported = resolveTransferLocalPath(readTransferFilename(options.transfer), slskdRoot);
-    const matched = reported && (await statMatchingFile(reported, expectedSizeBytes));
+    const matched = reported && (await accept(await statMatchingFile(reported, expectedSizeBytes)));
     if (matched) return matched;
   }
-  return locateInRoots(
-    buildDownloadSearchRoots(slskdRoot),
-    renamed ? options.localFilename : remoteFile,
-    expectedSizeBytes,
-    options.hintDir,
+  return accept(
+    await locateInRoots(
+      buildDownloadSearchRoots(slskdRoot),
+      renamed ? options.localFilename : remoteFile,
+      expectedSizeBytes,
+      options.hintDir,
+    ),
   );
 }
 
