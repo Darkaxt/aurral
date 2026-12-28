@@ -200,7 +200,11 @@ async function startFake() {
         fake.deleted.push(hashes);
         fake.deletedUnder.push(form.get("tag"));
         const removed = new Set(hashes.split("|"));
-        fake.torrents = fake.torrents.filter((torrent) => !removed.has(torrent.hash));
+        const tag = String(form.get("tag"));
+        // As torbox-qb: only what still carries the tag.
+        fake.torrents = fake.torrents.filter(
+          (torrent) => !removed.has(torrent.hash) || !torrent.tags.split(", ").includes(tag),
+        );
         return response.end();
       }
     }
@@ -468,6 +472,42 @@ test("a reused import is out of the seeded clean-up's reach, and one it just del
     fake.torrents = [];
   };
   assert.equal(await qbittorrentClient.addTorrent({ magnet }, "aurral-late"), false);
+});
+
+test("a clean-up that listed a torrent while it was being reused leaves its new tag on", async () => {
+  fake.duplicateStatus = 409;
+  const reused = existingTorrent("aurral-old, aurral-imported");
+  reused.state = "pausedUP";
+  fake.torrents = [reused];
+  const { addTag, deleteTorrents } = qbittorrentClient;
+  let reuseDone = () => {};
+  const afterReuse = new Promise<void>((resolve) => (reuseDone = resolve));
+  let listed = () => {};
+  const afterListing = new Promise<void>((resolve) => (listed = resolve));
+  let cleanup = Promise.resolve();
+  vi.spyOn(qbittorrentClient, "deleteTorrents").mockImplementation(async (hashes, tag) => {
+    listed();
+    await afterReuse;
+    return deleteTorrents.call(qbittorrentClient, hashes, tag);
+  });
+  vi.spyOn(qbittorrentClient, "addTag").mockImplementationOnce(async (hash, tag) => {
+    await addTag.call(qbittorrentClient, hash, tag);
+    cleanup = removeSeededTorrents();
+    await afterListing;
+  });
+  try {
+    const magnet = `magnet:?xt=urn:btih:${hexHash}`;
+    assert.equal(await qbittorrentClient.addTorrent({ magnet }, "aurral-new"), true);
+    reuseDone();
+    await cleanup;
+    assert.deepEqual(fake.deleted, [hexHash]);
+    assert.deepEqual(
+      (await qbittorrentClient.torrentsTagged("aurral-new")).map(({ hash }) => hash),
+      [hexHash],
+    );
+  } finally {
+    vi.restoreAllMocks();
+  }
 });
 
 test("a duplicate never gives Aurral control of personal or unfinished torrents", async () => {
@@ -866,6 +906,7 @@ test("cleanup removes imported and rejected torrents once qBittorrent stops seed
     { ...torrent, hash: "unimported", state: "stoppedUP", tags: "aurral-4" },
     { ...torrent, hash: "other", state: "stoppedUP", tags: "" },
   ];
+  fake.tagList = [1, 2, 3, 4, 5, 6].map((index) => `aurral-${index}`);
 
   await removeSeededTorrents();
 

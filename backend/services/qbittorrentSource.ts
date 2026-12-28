@@ -69,7 +69,6 @@ const tagList = (tags: string) =>
     .filter(Boolean);
 const isDownloadTag = (tag: string) =>
   tag.startsWith("aurral-") && tag !== IMPORTED_TAG && tag !== REJECTED_TAG;
-const downloadTags = (tags: string) => tagList(tags).filter(isDownloadTag);
 
 // qBittorrent keeps tags after their last torrent goes away. Losing one must
 // never lose the download or import that otherwise finished.
@@ -420,19 +419,16 @@ async function removeOrphanedDownloadTags() {
 
 export async function removeSeededTorrents() {
   if (!qbittorrentClient.isConfigured()) return;
-  const trackedTags = new Set<string>();
   for (const tag of [IMPORTED_TAG, REJECTED_TAG]) {
     const hashes = new Set<string>();
     for (const torrent of await qbittorrentClient.torrentsTagged(tag))
-      if (torrent.progress >= 1 && STOPPED_STATES.has(torrent.state)) {
-        hashes.add(torrent.hash);
-        for (const downloadTag of downloadTags(torrent.tags)) trackedTags.add(downloadTag);
-      }
+      if (torrent.progress >= 1 && STOPPED_STATES.has(torrent.state)) hashes.add(torrent.hash);
     await qbittorrentClient.deleteTorrents([...hashes], tag);
   }
   const present = async (tag: string) => (await qbittorrentClient.carriedTags()).has(tag);
   await discardAbandonedLifecycleTorrents(present, (tag) => qbittorrentSource.discard(tag));
   await releaseGoneTorrentReservations(present);
-  await deleteDownloadTags([...trackedTags]);
+  // minipc fork: only tags that no torrent carries any more. One of the listed torrents may have
+  // been reused meanwhile, and its new download is found by its tag.
   await removeOrphanedDownloadTags();
 }
