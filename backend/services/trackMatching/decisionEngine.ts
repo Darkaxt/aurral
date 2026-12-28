@@ -78,10 +78,15 @@ function withListedName<Candidate extends CandidateTrack>(
   const named =
     artistNames && !listed.wanted ? parseFilenameArtistTitle(listed.title, artistNames) : null;
   candidate.filenameTitle = named?.title ?? listed.title;
-  const credit = named?.artist ? { artist: named.artist, matched: true } : {};
-  const { trackNumber, discNumber, artists } = combineEvidence(candidate, { ...listed, ...credit });
+  const evidence = named?.artist
+    ? { ...listed, artist: named.artist, credit: "known" as const }
+    : listed;
+  const { trackNumber, discNumber, artists } = combineEvidence(candidate, evidence, {
+    others: true,
+  });
   Object.assign(candidate, { trackNumber, discNumber });
-  if (artistNames) candidate.artists = artists;
+  // The matcher weighs another artist's name, so "Archive feat. Guest" is no conflict.
+  if (artistNames || listed.credit === "other") candidate.artists = artists;
   return candidate;
 }
 

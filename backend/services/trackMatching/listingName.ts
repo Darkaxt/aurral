@@ -2,7 +2,7 @@
 // Every later step uses this result, and adds it to the tags with combineEvidence.
 
 import { spelledOut, titleMatchText } from "./nativeMatcher.ts";
-import { discFolderNumber } from "./titleText.ts";
+import { coreAlbumTitle, discFolderNumber } from "./titleText.ts";
 import { getNormalizedText } from "../providers/metadataRanking.ts";
 import { isVariousArtistsCredit } from "../../../lib/artistCredit.ts";
 
@@ -53,45 +53,82 @@ function wantedTitleStart(name: string, titles: Names) {
 export const isWantedTitle = (title: string | null | undefined, titles: Names) =>
   wantedTitleStart(String(title || "").trim(), titles) === 0;
 
+// What names no performer on its own: numbers, "CD1", and a name still behind its number.
+const NO_PERFORMER = /^(?:[\d\s.-]+$|(?:cd|dis[ck])\s*\d{1,2}$|0\d\s|\d{1,3}\s*[-._)\]])/iu;
 const LEADING_NUMBER = /^(?:\[?(\d{1,2})[-.](?=\d\d))?(\d{1,3})[\s\-._)\]]+/u;
 
-// Takes the artist out of what stands before the title, so that "Archive - 03 - " and
-// "03 - Archive - " both leave "03 - ". "2 Chainz" is tried whole before "2" counts as a number.
-function takeArtist(front: string, artists: Names) {
-  const key = (name: string | null | undefined) =>
-    getNormalizedText(name) || String(name || "").trim();
-  const known = new Set(artists.map(key).filter(Boolean));
+// Who a file name credits: nobody, a requested artist, or somebody else.
+type Credit = "none" | "known" | "other";
+
+export function creditOf(artist: string | null | undefined, matched: boolean): Credit {
+  if (!artist || isVariousArtistsCredit(artist)) return "none";
+  return matched ? "known" : "other";
+}
+
+const nameKey = (name: string | null | undefined) =>
+  getNormalizedText(name) || String(name || "").trim();
+
+// Takes out of what stands before the title every part that `drop` names, and keeps the number
+// written before it. A part is tried whole first, so "2 Chainz" is not track 2.
+function takePart(front: string, drop: (part: string) => boolean) {
   const parts = front.split(/(\s+[-–—]\s+)/u);
-  const named = parts.slice(0, -1).filter((_, index) => index % 2 === 0);
-  for (const [index, part] of named.entries())
+  for (let index = 0; index < parts.length - 1; index += 2) {
+    const part = parts[index] ?? "";
     for (const number of ["", LEADING_NUMBER.exec(part)?.[0] ?? ""]) {
-      const artist = part.slice(number.length).trim();
-      if (!artist || !known.has(key(artist))) continue;
-      const rest = [...parts];
-      rest.splice(index * 2, number ? 1 : 2, ...(number ? [number] : []));
-      const credited = isVariousArtistsCredit(artist) ? null : artist;
-      return { artist: credited, matched: true, rest: rest.join("") };
+      const name = part.slice(number.length).trim();
+      if (!name || !drop(name)) continue;
+      parts.splice(index, number ? 1 : 2, ...(number ? [number] : []));
+      return { name, rest: parts.join("") };
     }
-  const artist = named.find((part) => part.trim() && !/^[\d\s-]+$/u.test(part))?.trim() ?? null;
-  return { artist, matched: false, rest: front };
+  }
+  return null;
+}
+
+// Decides the credit once for all callers. "Various Artists" and the album's own title name
+// nobody. Without a requested performer, as on a compilation, any performer is a known one.
+function takeCredit(front: string, artists: Names | null, album: string | null | undefined) {
+  if (!artists) return { artist: null, credit: "none" as Credit, rest: front };
+  const known = new Set(
+    artists
+      .filter((name) => !isVariousArtistsCredit(name))
+      .map(nameKey)
+      .filter(Boolean),
+  );
+  const requested = takePart(front, (part) => known.has(nameKey(part)));
+  let rest = requested?.rest ?? front;
+  const albumKey = nameKey(coreAlbumTitle(album));
+  const isLabel = (part: string) =>
+    isVariousArtistsCredit(part) ||
+    (/\D/u.test(part) && nameKey(coreAlbumTitle(part)) === albumKey);
+  for (let label = takePart(rest, isLabel); label; label = takePart(rest, isLabel))
+    rest = label.rest;
+  if (requested) return { artist: requested.name, credit: "known" as Credit, rest };
+  const performer = takePart(rest, (part) => !NO_PERFORMER.test(part));
+  if (!performer) return { artist: null, credit: "none" as Credit, rest };
+  const credit: Credit = known.size ? "other" : "known";
+  return { artist: performer.name, credit, rest: performer.rest };
 }
 
 // minipc fork: a name that ends with a wanted title keeps that title whole, with any dash or
 // number in it. The artist and the patterns are read only from what stands before it.
-function readWantedName(base: string, titles: Names, artists: Names) {
+function readWantedName(
+  base: string,
+  titles: Names,
+  artists: Names | null,
+  album: string | null | undefined,
+) {
   const start = wantedTitleStart(base, titles);
   if (start < 0) return null;
   const title = base.slice(start);
   const front = base.slice(0, start);
-  const { artist, matched, rest } = takeArtist(front, artists);
+  const { rest, ...credited } = takeCredit(front, artists, album);
   const number = LEADING_NUMBER.exec(rest);
   // After the artist, a bare number belongs to the title: "Archive - 7 Rings" is not "Rings".
-  const inTitle = matched && /^\d{1,3}\s+$/u.test(rest);
+  const inTitle = rest !== front && /^\d{1,3}\s+$/u.test(rest);
   if (!inTitle && (!rest || number?.[0] === rest)) {
     return {
       title,
-      artist,
-      matched,
+      ...credited,
       trackNumber: number ? Number(number[2]) : null,
       discNumber: number?.[1] ? Number(number[1]) : null,
       wanted: true,
@@ -100,16 +137,16 @@ function readWantedName(base: string, titles: Names, artists: Names) {
   const read = matchListingTitlePattern(`${front}\0`);
   if (!read) return { title: base, trackNumber: null, discNumber: null };
   return read.title === "\0"
-    ? { ...read, title, artist, matched, wanted: true }
+    ? { ...read, title, ...credited, wanted: true }
     : { ...read, title: read.title.replace("\0", () => title) };
 }
 
 type ListedName = {
   title: string | null;
-  // Who the name credits before a wanted title, and whether that is one of `artists`. A name
-  // without a wanted title keeps "Artist - Title" in its title.
+  // Who the name credits before a wanted title. A name without a wanted title keeps
+  // "Artist - Title" in its title.
   artist: string | null;
-  matched: boolean;
+  credit: Credit;
   trackNumber: number | null;
   discNumber?: number;
   // The title is one of `titles`, whole.
@@ -118,18 +155,24 @@ type ListedName = {
   copyNumber: boolean;
 };
 
-// The album, when known, keeps a folder named for it from reading as a disc.
+// The album, when known, keeps a folder named for it from reading as a disc. Without `artists` the
+// name's credit is not read.
 export function parseListingTitle(
   path: string | null | undefined,
   {
     album = null,
     titles = [],
-    artists = [],
-  }: { album?: string | null; titles?: Names; artists?: Names } = {},
+    artists = null,
+  }: { album?: string | null; titles?: Names; artists?: Names | null } = {},
 ): ListedName {
   const segments = String(path || "").split(/[\\/]/);
   const base = (segments.at(-1) ?? "").replace(/\.[^.]+$/, "").trim();
-  const unread = { artist: null, matched: false, wanted: false, copyNumber: false };
+  const unread = {
+    artist: null,
+    credit: "none" as Credit,
+    wanted: false,
+    copyNumber: false,
+  };
   if (/^\d{1,3}$/u.test(base)) {
     return {
       ...unread,
@@ -147,7 +190,7 @@ export function parseListingTitle(
       ...listingDisc(segments, null, album),
     };
   }
-  const { discNumber, ...read } = readWantedName(base, titles, artists) ??
+  const { discNumber, ...read } = readWantedName(base, titles, artists, album) ??
     matchListingTitlePattern(base) ?? { title: base, trackNumber: null, discNumber: null };
   return { ...unread, ...read, ...listingDisc(segments, discNumber, album) };
 }
@@ -167,14 +210,20 @@ export const manifestArtists = (release: {
   ),
 ];
 
-type NamedEvidence = Pick<ListedName, "artist" | "matched" | "trackNumber" | "copyNumber"> & {
+const creditedArtists = (
+  { artist, credit }: Pick<ListedName, "artist" | "credit">,
+  others: boolean,
+) => (artist && (credit === "known" || (others && credit === "other")) ? [artist] : null);
+
+type NamedEvidence = Pick<ListedName, "artist" | "credit" | "trackNumber" | "copyNumber"> & {
   discNumber?: number | null;
 };
 
 // The one place where a file name is added to what the tags or the source supplied. Track, disc
 // and artist each keep their supplied value; the name fills only what is missing, and `fromName`
 // lists what it filled. "Night (2)" is as often a second copy as track 2, so its number counts
-// only in a whole folder.
+// only in a whole folder. Another artist than the requested one is credited where `others` is set,
+// so that it conflicts instead of counting as no artist.
 export function combineEvidence(
   supplied: {
     trackNumber?: number | null;
@@ -182,7 +231,7 @@ export function combineEvidence(
     artists?: (string | null)[];
   },
   named: NamedEvidence,
-  { wholeFolder = false } = {},
+  { wholeFolder = false, others = false } = {},
 ) {
   const fromName: ("trackNumber" | "discNumber" | "artists")[] = [];
   const pick = <Value>(
@@ -195,7 +244,7 @@ export function combineEvidence(
     return listed || null;
   };
   const listedTrack = named.copyNumber && !wholeFolder ? null : named.trackNumber;
-  const listedArtists = named.artist && named.matched ? [named.artist] : null;
+  const listedArtists = creditedArtists(named, others);
   return {
     trackNumber: pick("trackNumber", supplied.trackNumber, listedTrack),
     discNumber: pick("discNumber", supplied.discNumber, named.discNumber),

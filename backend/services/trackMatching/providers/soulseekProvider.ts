@@ -13,7 +13,7 @@ import {
   type CandidateTrack,
   type RawCandidate,
 } from "../candidateNormalizer.ts";
-import { combineEvidence, parseListingTitle } from "../listingName.ts";
+import { combineEvidence, creditOf, parseListingTitle } from "../listingName.ts";
 import type { SearchTrackRequest } from "../trackIdentity.ts";
 import { getNormalizedText } from "../../providers/metadataRanking.ts";
 import {
@@ -311,13 +311,12 @@ function parseFilenameArtistTitle(baseName: string, prepared: PreparedSoulseekRe
 function parseFilename(file: string, prepared: PreparedSoulseekRequest): ParsedSoulseekFilename {
   const { title, ...listed } = parseListingTitle(file, prepared.listing);
   const named = listed.wanted ? null : parseFilenameArtistTitle(getFileBaseName(file), prepared);
-  if (named) {
-    if (named.trackNumber == null) return { ...listed, ...named, trackNumber: listed.trackNumber };
-    return { ...listed, ...named, copyNumber: false };
-  }
-  if (!title) return null;
-  const anyArtist = prepared.normalizedArtistSet.size === 0 && Boolean(listed.artist);
-  return { ...listed, title, matched: listed.matched || anyArtist };
+  if (!named) return title ? { ...listed, title } : null;
+  const { matched, trackNumber, ...parsed } = named;
+  const credit = creditOf(parsed.artist, matched);
+  const artist = credit === "none" ? null : parsed.artist;
+  const position = trackNumber == null ? {} : { trackNumber, copyNumber: false };
+  return { ...listed, ...parsed, ...position, artist, credit };
 }
 
 function readAdvertisedDurationMs(item: SlskdFile) {
@@ -358,10 +357,13 @@ function resolveSoulseekArtistFlags(
   // vouch for guest/featured file names, otherwise an unmatched filename
   // artist is a contradiction.
   const folderVouchesForArtist = folder.artistScore >= 92;
-  const artistContradicted = Boolean(parsed?.artist && !parsed.matched && !folderVouchesForArtist);
+  const artistContradicted = parsed?.credit === "other" && !folderVouchesForArtist;
   const artistMissing = !parsed?.artist && !hasCandidateArtist && folder.artistScore < 45;
   const ambiguousTitleAlbumArtist =
-    !artistContradicted && !parsed?.matched && ambiguousTitleAlbum && folder.artistScore < 45;
+    !artistContradicted &&
+    parsed?.credit !== "known" &&
+    ambiguousTitleAlbum &&
+    folder.artistScore < 45;
   return {
     artistContradicted,
     artistMissing,
@@ -380,7 +382,7 @@ function buildSoulseekFolderEntry(
   return {
     ...folder,
     filenameArtist: parsed?.artist ?? null,
-    filenameArtistMatched: parsed ? parsed.matched : null,
+    filenameArtistMatched: parsed ? parsed.credit === "known" : null,
     filenameTitle: parsed?.title ?? null,
     directoryAlbum: albumDir || null,
     ...resolveSoulseekArtistFlags(folder, parsed, hasCandidateArtist, ambiguousTitleAlbum),

@@ -9,6 +9,7 @@ import { getFileName, splitSceneArtistTitle } from "./trackMatching/candidateNor
 import { MATCH_POLICY, normalizeMatchText } from "./trackMatching/nativeMatcher.ts";
 import {
   combineEvidence,
+  creditOf,
   manifestArtists,
   parseListingTitle,
 } from "./trackMatching/listingName.ts";
@@ -201,8 +202,10 @@ function soulseekFile(
   const { title, artist } = parsed.wanted
     ? { title: parsed.title, artist: parsed.artist }
     : splitSoulseekTitleArtist(parsed.title || "", prepared, manifest.compilation);
-  const matched = parsed.matched || !parsed.wanted;
-  const named = combineEvidence({}, { ...parsed, artist, matched }, { wholeFolder: true });
+  const credit = parsed.wanted ? parsed.credit : creditOf(artist, true);
+  // A folder that names the artist vouches for a guest's name; a compilation's names speak first.
+  const others = !artistFromFolder || manifest.compilation;
+  const named = combineEvidence({}, { ...parsed, artist, credit }, { wholeFolder: true, others });
   const seconds = Number(item.length);
   return {
     title,

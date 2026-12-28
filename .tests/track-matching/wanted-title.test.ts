@@ -67,7 +67,7 @@ test("the shared rule reads a wanted title whole, and nothing else", () => {
       {
         title: LONG,
         artist: null,
-        matched: false,
+        credit: "none",
         trackNumber,
         discNumber,
         wanted: true,
@@ -501,6 +501,109 @@ test("an artist that starts with a number is no track number", () => {
       ["Night", artist === "Various Artists" ? null : artist, trackNumber],
       name,
     );
+  }
+});
+
+// Who a name credits, for each request. "conflict" is another artist, "missing" nobody.
+const CREDITS: [string, string, "named" | "missing" | "conflict"][] = [
+  ["Various Artists", "Various Artists", "missing"],
+  ["Various Artists", "Somebody", "named"],
+  ["Various Artists", "", "missing"],
+  ["Archive", "Somebody", "conflict"],
+  ["Archive", "Archive", "named"],
+  ["Archive", "Various Artists", "missing"],
+  ["Archive", "Collected", "missing"],
+  ["Archive", "", "missing"],
+];
+
+test("a name credits nobody, the requested artist or somebody else, in either order", async () => {
+  for (const [artistName, credit, outcome] of CREDITS)
+    for (const name of credit
+      ? [
+          `01 - ${credit} - Night`,
+          `01. ${credit} - Night`,
+          `${credit} - 01 - Night`,
+          `${credit} - Night`,
+        ]
+      : ["01 - Night", "Night"]) {
+      const label = `${name} for ${artistName}`;
+      const request = {
+        artistName,
+        trackName: "Night",
+        albumName: "Collected",
+        artistAliases: [],
+        durationMs: 200000,
+      };
+      const artists = outcome === "named" ? [credit] : [];
+      const results = (folder: string) => [
+        { user: "u", file: `${folder}\\${name}.flac`, size: 3e7, bitrate: 900, length: 200 },
+      ];
+      // An upgrade takes no candidate that nothing but its title speaks for.
+      for (const upgrade of [false, true]) {
+        const found = [...soulseekEntries(results("Shared"), request, { upgrade })];
+        const offered = outcome !== "missing" || !upgrade;
+        assert.equal(found.length, offered ? 1 : 0, `${label}: upgrade ${upgrade}`);
+        if (!offered) continue;
+        const { candidate, folder } = requireFixture(found[0]);
+        assert.deepEqual([candidate.filenameTitle, candidate.artists], ["Night", artists], label);
+        assert.equal(folder.artistContradicted, outcome === "conflict", label);
+        assert.equal(folder.titleOnly, outcome === "missing", label);
+      }
+      // A folder that names the artist vouches for a guest's name.
+      const [vouched] = soulseekEntries(results(`${artistName}\\Collected`), request);
+      assert.equal(requireFixture(vouched).folder.artistContradicted, false, `${label}: vouched`);
+
+      for (const supplied of [{}, { title: "Night" }]) {
+        const general = await evaluateTrackCandidates({
+          source: "usenet",
+          candidates: [{ file: `${name}.flac`, durationMs: 200000, ...supplied }],
+          request,
+        });
+        const { decision, contradictions } = requireFixture(general.evaluations[0]);
+        // Without a requested performer there is no artist to agree with, so a file is checked.
+        const fits = artistName === "Various Artists" ? "verify" : "accept";
+        const expected = outcome === "conflict" ? ["reject", ["artist"]] : [fits, []];
+        assert.deepEqual([decision, contradictions], expected, `${label}: general path`);
+      }
+
+      const evidence = (artist?: string) =>
+        downloadedFileEvidence(`/staging/${name}.flac`, audioMetadata({ common: { artist } }), {
+          album: "Collected",
+          titles: ["Night"],
+          artists: [artistName],
+        });
+      const conflicting = outcome === "conflict" ? [credit] : [];
+      assert.deepEqual(evidence().artists, conflicting, `${label}: album file`);
+      assert.deepEqual(evidence("Tagged").artists, ["Tagged"], `${label}: tagged album file`);
+      if (outcome === "conflict") {
+        const checked = await validate(request, name, "Night", "Collected", { artist: undefined });
+        assert.notEqual(checked.decision, POST_DOWNLOAD_DECISIONS.VERIFIED, `${label}: downloaded`);
+      }
+    }
+});
+
+test("a guest beside the requested artist is no conflict in either order", async () => {
+  for (const name of ["01 - Archive feat. Guest - Night", "Archive feat. Guest - 01 - Night"]) {
+    const general = await evaluateTrackCandidates({
+      source: "usenet",
+      candidates: [{ file: `${name}.flac`, durationMs: 200000 }],
+      request: NIGHT,
+    });
+    assert.equal(general.evaluations[0]?.decision, "accept", name);
+  }
+});
+
+test("an album folder rejects another artist's name unless the folder names the artist", () => {
+  const titles = ["Night", "Second Song", "Third Song"];
+  const manifest = collected("Archive", titles);
+  manifest.tracks.forEach((track, index) => (track.trackNumber = index + 1));
+  for (const write of [
+    (title: string, index: number) => `0${index + 1} - Somebody - ${title}`,
+    (title: string, index: number) => `Somebody - 0${index + 1} - ${title}`,
+  ]) {
+    const names = titles.map(write);
+    assert.equal(pickFolder("Archive", manifest, names, "Shared\\Collected"), null, names[0]);
+    assert.equal(pickFolder("Archive", manifest, names)?.files.length, 3, names[0]);
   }
 });
 

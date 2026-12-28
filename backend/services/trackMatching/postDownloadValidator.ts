@@ -141,10 +141,15 @@ export function downloadedFileEvidence(
 ) {
   const listedPath = evidencePath(filePath, source);
   const listing = parseListingTitle(listedPath, { album, titles, artists });
+  const tagged = [
+    ...new Set([parsed.common.artist, ...(parsed.common.artists ?? [])].filter(Boolean)),
+  ];
   const position = combineEvidence(parsed.common, listing, { wholeFolder: true });
+  // A name must not confirm a file as if it were tagged, but another artist's name conflicts.
+  const other = listing.credit === "other" && listing.artist ? [listing.artist] : [];
   return {
     title: String(parsed.common.title || listing.title || "").trim(),
-    artists: [...new Set([parsed.common.artist, ...(parsed.common.artists ?? [])].filter(Boolean))],
+    artists: tagged.length ? tagged : other,
     durationMs: readDurationMsFromParsed(parsed),
     trackNumber: position.trackNumber,
     discNumber: position.discNumber,
