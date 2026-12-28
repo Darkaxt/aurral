@@ -15,6 +15,12 @@ test("normalizeTitle preserves non-Latin scripts", () => {
   assert.equal(normalizeTitle("Кино"), "кино");
 });
 
+test("normalizeTitle preserves symbol-only titles", () => {
+  assert.equal(normalizeTitle("÷"), "÷");
+  assert.equal(normalizeTitle("  +++  "), "+++");
+  assert.equal(normalizeTitle("   "), "");
+});
+
 test("normalizeTitle stays fast on long adversarial titles", { timeout: 1_000 }, () => {
   assert.equal(normalizeTitle(`x${" ".repeat(100_000)}y`), "x y");
   assert.equal(normalizeTitle("(live".repeat(20_000)), Array(20_000).fill("live").join(" "));

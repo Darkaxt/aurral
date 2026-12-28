@@ -557,7 +557,7 @@ function withoutEditionGroups(title: string) {
 }
 
 export function normalizeTitle(title: unknown) {
-  return withoutEditionGroups(foldDiacritics(title).toLowerCase())
+  const normalized = withoutEditionGroups(foldDiacritics(title).toLowerCase())
     .replace(EDITION_SUFFIX, "")
     .replace(/[’']/g, "")
     .replace(/&/g, "and")
@@ -565,6 +565,12 @@ export function normalizeTitle(title: unknown) {
     .replace(/\b(the|a|an)\b/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+  return (
+    normalized ||
+    String(title || "")
+      .trim()
+      .toLowerCase()
+  );
 }
 
 function getReleaseYear(value: unknown) {
