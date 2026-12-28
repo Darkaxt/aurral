@@ -1,6 +1,7 @@
 import { test, beforeEach, afterAll } from "vite-plus/test";
 import assert from "node:assert/strict";
 
+import { DISCOVERY_FEEDBACK_LIMIT } from "../../lib/discoveryFeedback.ts";
 import { playlistTrack, requireFixture } from "../playlists/fixtures.ts";
 import type { hc, InferResponseType } from "hono/client";
 import type discoveryApp from "../../backend/routes/discovery/index.ts";
@@ -84,6 +85,33 @@ test("resetting discovery tastes preserves artist blocks", () => {
     remaining.map((entry) => entry.action),
     ["block_artist"],
   );
+});
+
+test("newer ratings push out old ratings but never an artist block", () => {
+  const block = discovery.addDiscoveryFeedback("7", {
+    artistName: "Blocked Artist",
+    action: "block_artist",
+  });
+  for (let index = 0; index <= DISCOVERY_FEEDBACK_LIMIT; index += 1) {
+    discovery.addDiscoveryFeedback("7", {
+      artistName: `Rated Artist ${index}`,
+      action: "more_like_this",
+    });
+  }
+  const saved = discovery.getDiscoveryFeedback("7");
+  assert.equal(discovery.isArtistBlockedForUser("7", { name: "Blocked Artist" }), true);
+  assert.equal(saved.length, DISCOVERY_FEEDBACK_LIMIT + 1);
+  assert.equal(
+    saved.some((entry) => entry.artistName === "Rated Artist 0"),
+    false,
+  );
+
+  const restored = discovery.restoreDiscoveryFeedback("7", {
+    removeIds: [block.id],
+    entries: [block],
+  });
+  assert.equal(restored.length, DISCOVERY_FEEDBACK_LIMIT + 1);
+  assert.equal(discovery.isArtistBlockedForUser("7", { name: "Blocked Artist" }), true);
 });
 
 test("flows exclude only hard-blocked artists", async () => {

@@ -117,6 +117,14 @@ const createNormalizedFeedbackEntry = (
   expiresAt: null,
 });
 
+// A block holds until the user lifts it, so only the other entries age out.
+const withinFeedbackLimit = (entries: DiscoveryFeedbackEntry[]) => {
+  let kept = 0;
+  return entries.filter(
+    (entry) => entry.action === "block_artist" || kept++ < DISCOVERY_FEEDBACK_LIMIT,
+  );
+};
+
 const saveFeedback = (
   userId: DiscoveryFeedbackUserId,
   action: string,
@@ -132,7 +140,7 @@ const saveFeedback = (
   );
   dbOps.setJSONSetting(
     getDiscoveryFeedbackKey(userId),
-    [...entries, ...existing].slice(0, DISCOVERY_FEEDBACK_LIMIT),
+    withinFeedbackLimit([...entries, ...existing]),
   );
 };
 
@@ -184,7 +192,7 @@ export const restoreDiscoveryFeedback = (
     const index = next.findIndex((existing) => feedbackTime(existing) <= feedbackTime(entry));
     next.splice(index < 0 ? next.length : index, 0, entry);
   }
-  dbOps.setJSONSetting(getDiscoveryFeedbackKey(userId), next.slice(0, DISCOVERY_FEEDBACK_LIMIT));
+  dbOps.setJSONSetting(getDiscoveryFeedbackKey(userId), withinFeedbackLimit(next));
   return getDiscoveryFeedback(userId);
 };
 
