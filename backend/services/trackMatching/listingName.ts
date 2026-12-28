@@ -53,6 +53,7 @@ function wantedTitleStart(name: string, titles: Names) {
 export const isWantedTitle = (title: string | null | undefined, titles: Names) =>
   wantedTitleStart(String(title || "").trim(), titles) === 0;
 
+const DISC_LABEL = /^(?:cd|dis[ck])\s*\d{1,2}$/iu;
 // What names no performer on its own: numbers, "CD1", and a name still behind its number.
 const NO_PERFORMER = /^(?:[\d\s.-]+$|(?:cd|dis[ck])\s*\d{1,2}$|0\d\s|\d{1,3}\s*[-._)\]])/iu;
 const LEADING_NUMBER = /^(?:\[?(\d{1,2})[-.](?=\d\d))?(\d{1,3})[\s\-._)\]]+/u;
@@ -60,13 +61,21 @@ const LEADING_NUMBER = /^(?:\[?(\d{1,2})[-.](?=\d\d))?(\d{1,3})[\s\-._)\]]+/u;
 // Who a file name credits: nobody, a requested artist, or somebody else.
 type Credit = "none" | "known" | "other";
 
-export function creditOf(artist: string | null | undefined, matched: boolean): Credit {
-  if (!artist || isVariousArtistsCredit(artist)) return "none";
-  return matched ? "known" : "other";
-}
-
 const nameKey = (name: string | null | undefined) =>
   getNormalizedText(name) || String(name || "").trim();
+
+// The credit of an artist that a caller split off itself. "CD1" is a disc, unless a requested
+// artist has that name.
+export function creditOf(
+  artist: string | null | undefined,
+  matched: boolean,
+  artists: Names,
+): Credit {
+  if (!artist || isVariousArtistsCredit(artist)) return "none";
+  const requested = artists.some((name) => nameKey(name) === nameKey(artist));
+  if (!requested && DISC_LABEL.test(artist.trim())) return "none";
+  return matched ? "known" : "other";
+}
 
 // Takes out of what stands before the title every part that `drop` names, and keeps the number
 // written before it. A part is tried whole first, so "2 Chainz" is not track 2.

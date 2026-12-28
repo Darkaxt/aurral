@@ -2336,3 +2336,46 @@ test("reuseTrackForPlaylist for library without requestGroupId scopes its librar
     [promoted.finalPath],
   );
 });
+
+test("a library file keeps its tagged artist whatever its name puts before the title", async () => {
+  const { findLibraryCopies } = await import("../../backend/services/libraryTrackLookup.ts");
+  const names = ["01 - Somebody - Night", "Somebody - 01 - Night", "01 - Archive - Night"];
+  for (const [index, name] of names.entries()) {
+    const artistName = `Archive ${index}`;
+    const artist = libraryStore.upsertLibraryArtist({
+      identityKey: `name:archive-${index}`,
+      name: artistName,
+    });
+    const album = libraryStore.upsertLibraryAlbum({
+      identityKey: `name:archive-${index}:collected`,
+      artistId: artist.id,
+      title: "Collected",
+    });
+    const track = libraryStore.upsertLibraryTrack({
+      identityKey: `name:archive-${index}:night`,
+      title: "Night",
+      artistName,
+    });
+    libraryStore.linkLibraryAlbumTrack({ albumId: album.id, trackId: track.id, trackNumber: 1 });
+    const filePath = path.join(downloadRoot, artistName, "Collected", `${name}.flac`);
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(filePath, "audio");
+    libraryStore.upsertLibraryMediaFile({
+      trackId: track.id,
+      albumId: album.id,
+      source: "aurral",
+      path: filePath,
+      format: "flac",
+      durationMs: 200_000,
+      available: true,
+    });
+    const find = (trackName: string) =>
+      findLibraryCopies({ artistName, trackName, albumName: "Collected", durationMs: 200_000 });
+    assert.deepEqual(
+      find("Night").map((copy) => copy.file.path),
+      [filePath],
+      name,
+    );
+    assert.deepEqual(find("Day"), [], name);
+  }
+});

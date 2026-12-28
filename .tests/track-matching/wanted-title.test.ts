@@ -582,6 +582,45 @@ test("a name credits nobody, the requested artist or somebody else, in either or
     }
 });
 
+test("a disc label credits nobody, unless a requested artist has that name", () => {
+  const read = (artistName: string, name: string, upgrade = false) => {
+    const request = { artistName, trackName: "Night", albumName: "Collected", durationMs: 200000 };
+    const file = `Shared\\${name}.flac`;
+    const results = [{ user: "u", file, size: 3e7, bitrate: 900, length: 200 }];
+    const [entry] = soulseekEntries(results, { ...request, artistAliases: [] }, { upgrade });
+    if (!entry) return null;
+    const { candidate, folder } = entry;
+    const { artistContradicted, titleOnly } = folder;
+    return [
+      candidate.filenameTitle,
+      candidate.trackNumber,
+      candidate.artists,
+      artistContradicted,
+      titleOnly,
+    ];
+  };
+  for (const artistName of ["Various Artists", "Archive"])
+    for (const name of [
+      "01 - Night",
+      "01 - CD1 - Night",
+      "CD1 - 01 - Night",
+      "01 - Disc 2 - Night",
+    ]) {
+      const label = `${name} for ${artistName}`;
+      assert.deepEqual(read(artistName, name), ["Night", 1, [], false, true], label);
+      assert.equal(read(artistName, name, true), null, `${label}: upgrade`);
+    }
+  for (const name of ["01 - CD1 - Night", "CD1 - 01 - Night"])
+    assert.deepEqual(read("CD1", name, true), ["Night", 1, ["CD1"], false, false], name);
+
+  // A compilation's folder takes any performer in front of the title, but not the disc.
+  const titles = ["Night", "Second Song", "Third Song"];
+  const manifest = { ...collected("Archive", titles), compilation: true };
+  manifest.tracks.forEach((track, index) => (track.trackNumber = index + 1));
+  const names = titles.map((title, index) => `0${index + 1} - CD1 - ${title}`);
+  assert.equal(pickFolder("Archive", manifest, names, "Shared\\Collected")?.files.length, 3);
+});
+
 test("a guest beside the requested artist is no conflict in either order", async () => {
   for (const name of ["01 - Archive feat. Guest - Night", "Archive feat. Guest - 01 - Night"]) {
     const general = await evaluateTrackCandidates({

@@ -313,7 +313,7 @@ function parseFilename(file: string, prepared: PreparedSoulseekRequest): ParsedS
   const named = listed.wanted ? null : parseFilenameArtistTitle(getFileBaseName(file), prepared);
   if (!named) return title ? { ...listed, title } : null;
   const { matched, trackNumber, ...parsed } = named;
-  const credit = creditOf(parsed.artist, matched);
+  const credit = creditOf(parsed.artist, matched, prepared.artistNames);
   const artist = credit === "none" ? null : parsed.artist;
   const position = trackNumber == null ? {} : { trackNumber, copyNumber: false };
   return { ...listed, ...parsed, ...position, artist, credit };

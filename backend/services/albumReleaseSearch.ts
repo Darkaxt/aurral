@@ -202,7 +202,7 @@ function soulseekFile(
   const { title, artist } = parsed.wanted
     ? { title: parsed.title, artist: parsed.artist }
     : splitSoulseekTitleArtist(parsed.title || "", prepared, manifest.compilation);
-  const credit = parsed.wanted ? parsed.credit : creditOf(artist, true);
+  const credit = parsed.wanted ? parsed.credit : creditOf(artist, true, prepared.names);
   // A folder that names the artist vouches for a guest's name; a compilation's names speak first.
   const others = !artistFromFolder || manifest.compilation;
   const named = combineEvidence({}, { ...parsed, artist, credit }, { wholeFolder: true, others });
