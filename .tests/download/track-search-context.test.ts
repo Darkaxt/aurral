@@ -908,6 +908,15 @@ test("a download takes the album of its title from the year it names, when the a
   });
   assert.equal(resolved.albumMbid, "new-hits");
   assert.deepEqual(fetched, ["/v1/album/new-hits"]);
+
+  const older = await resolveTrackSearchContext({
+    artistName: "Hits Band",
+    artistMbid: "hits-band",
+    trackName: "Africa",
+    albumName: "Greatest Hits",
+    releaseYear: "1999",
+  });
+  assert.equal(older.albumMbid, "old-hits");
 });
 
 const editionAlbum = () => {

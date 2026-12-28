@@ -234,7 +234,15 @@ async function resolveReleaseGroup(track: DownloadTrackFields): Promise<ReleaseG
   const safeArtist = String(track.artistName || "").trim();
   const safeMbid = String(track.artistMbid || "").trim();
   if (!safeAlbum && !safeMbid) return null;
-  const cacheKey = JSON.stringify([safeArtist, safeMbid, safeAlbum, track.trackName]);
+  const cacheKey = JSON.stringify([
+    safeArtist,
+    safeMbid,
+    safeAlbum,
+    track.trackName,
+    getYear(track.releaseYear),
+    track.discNumber,
+    track.trackNumber,
+  ]);
   const cachedReleaseGroup = releaseGroupSearchCache.get(cacheKey);
   if (cachedReleaseGroup !== undefined) return cachedReleaseGroup;
   const state = { unreachable: false };
