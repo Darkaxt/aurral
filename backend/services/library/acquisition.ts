@@ -1342,6 +1342,24 @@ async function resolveArtistForAlbumRequest(
   return { artist: created, createdArtist: true };
 }
 
+// An artist's page also offers the albums the artist only appears on. Those
+// belong to the artist they are credited to, whichever page asked for them.
+async function resolveRequestedAlbumArtist(
+  albumMbid: string,
+  artistMbid: string,
+  artistName: string,
+  existingAlbum: MappedLibraryAlbum | null,
+): Promise<[string, string]> {
+  if (normId(existingAlbum?.artistMbid) === normId(artistMbid)) return [artistMbid, artistName];
+  const artist = await metadataLookups
+    .add(() => getMetadataArtistByMbid(artistMbid))
+    .catch(() => null);
+  const appearance = artist?.appearsOn.find((entry) => normId(entry.id) === normId(albumMbid));
+  return appearance?.artistId && appearance.artistName
+    ? [appearance.artistId, appearance.artistName]
+    : [artistMbid, artistName];
+}
+
 function requirePair(
   first: string | null | undefined,
   second: string | null | undefined,
@@ -1366,7 +1384,7 @@ export async function requestAlbumFromSearch(
     input.albumName,
     "albumMbid and albumName are required",
   );
-  const [artistMbid, artistName] = requirePair(
+  const [requestedArtistMbid, requestedArtistName] = requirePair(
     input.artistMbid,
     input.artistName,
     "artistMbid and artistName are required",
@@ -1374,6 +1392,12 @@ export async function requestAlbumFromSearch(
   const user = input.user ?? null;
 
   const existingAlbum = libraryAlbumForReference(albumMbid);
+  const [artistMbid, artistName] = await resolveRequestedAlbumArtist(
+    albumMbid,
+    requestedArtistMbid,
+    requestedArtistName,
+    existingAlbum,
+  );
   const { artist, createdArtist } = await resolveArtistForAlbumRequest(
     artistMbid,
     artistName,

@@ -122,7 +122,63 @@ const tribute = {
   ],
 };
 
-const albums = new Map([
+const host = "a1a1a1a1-0000-4000-8000-000000000001";
+const guestArtist = "a1a1a1a1-0000-4000-8000-000000000002";
+const guestSpotMbid = "e1e1e1e1-e1e1-4e1e-8e1e-e1e1e1e1e1e1";
+const jointMbid = "e2e2e2e2-e2e2-4e2e-8e2e-e2e2e2e2e2e2";
+const hostAlbum = (id: string, title: string, artists: { id: string; name: string }[]) => ({
+  id,
+  title,
+  artistId: host,
+  artists,
+  releases: [
+    {
+      id: `${id}-release`,
+      status: "Official",
+      tracks: [
+        {
+          id: `${id}-track`,
+          recordingId: id.replace("-4", "-5"),
+          title: `${title} Song`,
+          artistId: host,
+          durationMs: 180000,
+          trackPosition: 1,
+          mediumNumber: 1,
+        },
+      ],
+    },
+  ],
+});
+
+const albums = new Map<string, object>([
+  [
+    `/v1/artist/${guestArtist}`,
+    {
+      id: guestArtist,
+      name: "Guest Singer",
+      albums: [{ id: jointMbid, title: "Joint Album", type: "Album" }],
+      appearsOn: [
+        {
+          id: guestSpotMbid,
+          title: "Host Album",
+          type: "Album",
+          artistId: host,
+          artistName: "Host Band",
+        },
+      ],
+    },
+  ],
+  [
+    `/v1/album/${guestSpotMbid}`,
+    hostAlbum(guestSpotMbid, "Host Album", [{ id: host, name: "Host Band" }]),
+  ],
+  [
+    `/v1/album/${jointMbid}`,
+    hostAlbum(jointMbid, "Joint Album", [
+      { id: host, name: "Host Band" },
+      { id: guestArtist, name: "Guest Singer" },
+    ]),
+  ],
   [
     `/v1/album/${albumMbid}`,
     compilation(albumMbid, "Guardians of the Galaxy: Awesome Mix, Vol. 1", tracks, "aaaaaaaa"),
@@ -341,4 +397,26 @@ test("a compilation requested from one of its artists searches each track by its
       ["Stumblin' In", "Various Artists", variousArtists, ["CYRIL"]],
     ],
   );
+});
+
+test("an album requested from a guest's page goes to its own artist, and a joint album stays with the artist asked for", async () => {
+  const requestFromGuest = async (mbid: string, albumName: string) => {
+    const response = await app.request("/library/albums/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        albumMbid: mbid,
+        albumName,
+        artistMbid: guestArtist,
+        artistName: "Guest Singer",
+      }),
+    });
+    assert.equal(response.status, 201, await response.clone().text());
+    const { artist } = await response.json();
+    return [artist.mbid, artist.artistName];
+  };
+
+  assert.deepEqual(await requestFromGuest(guestSpotMbid, "Host Album"), [host, "Host Band"]);
+  assert.deepEqual(await requestFromGuest(guestSpotMbid, "Host Album"), [host, "Host Band"]);
+  assert.deepEqual(await requestFromGuest(jointMbid, "Joint Album"), [guestArtist, "Guest Singer"]);
 });
