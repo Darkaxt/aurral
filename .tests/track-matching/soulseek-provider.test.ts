@@ -323,6 +323,26 @@ test("accepts an exact filename title that contains a dash", async () => {
   );
 });
 
+test("a title that holds a number between dashes is read whole, with or without a track number before it", async () => {
+  for (const [trackName, name, trackNumber] of [
+    ["Archive - 12 - Night", "Archive - 12 - Night", null],
+    ["Archive - 12 - Night", "03 - Archive - 12 - Night", 3],
+    ["99 - Night", "99 - Night", null],
+    ["99 - Night", "04 - 99 - Night", 4],
+    ["Night", "12 - Night", 12],
+  ] as const) {
+    const evaluation = await evaluate(
+      [result({ user: "u", file: `Composer\\Soundtrack (2020)\\${name}.flac` })],
+      { artistName: "Composer", trackName, albumName: "Soundtrack", artistAliases: [] },
+    );
+    const candidate = requireFixture(
+      requireFixture(usableEvaluationEntries(evaluation)[0]).candidate,
+    );
+    assert.equal(candidate.filenameTitle, trackName, name);
+    assert.equal(candidate.trackNumber ?? null, trackNumber, name);
+  }
+});
+
 test("a compilation track is found in its own artist's folders, never vouched for by a Various Artists folder", async () => {
   const evaluation = await evaluate(
     [

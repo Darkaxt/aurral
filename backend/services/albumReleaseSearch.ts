@@ -182,7 +182,10 @@ function parseUnderscoreListingPrefix(rawTitle: string, manifest: ReleaseManifes
 }
 
 function parseFolderListingTitle(file: string | null | undefined, manifest: ReleaseManifest) {
-  const parsed = parseListingTitle(file, { album: manifest.title });
+  const parsed = parseListingTitle(file, {
+    album: manifest.title,
+    titles: manifest.tracks.map((track) => track.title),
+  });
   const base = getFileName(file)
     .replace(/\.[^.]+$/u, "")
     .trim();

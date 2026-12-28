@@ -1776,3 +1776,20 @@ test("a romanized artist's reversed credit needs a native alias and cannot overr
   );
   assert.equal((await validate(["湊結衣"])).decision, POST_DOWNLOAD_DECISIONS.VERIFIED);
 });
+
+test("a downloaded file named exactly like a title with a number between dashes is accepted", async () => {
+  for (const [trackName, name] of [
+    ["Archive - 12 - Night", "Archive - 12 - Night"],
+    ["Archive - 12 - Night", "03 - Archive - 12 - Night"],
+    ["99 - Night", "99 - Night"],
+  ] as const)
+    for (const title of [trackName, null]) {
+      const outcome = await validateDownloadedTrackFile({
+        request: { ...GET_LUCKY, artistName: "Composer", trackName, trackNumber: undefined },
+        filePath: `/staging/${name}.flac`,
+        source: "soulseek",
+        options: { parseFile: stubParseFile(stubParsed({ title, artist: "Composer" })) },
+      });
+      assert.equal(outcome.decision, POST_DOWNLOAD_DECISIONS.VERIFIED, `${name}, tag ${title}`);
+    }
+});

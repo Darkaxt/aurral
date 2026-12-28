@@ -127,10 +127,14 @@ function evidencePath(filePath: string, source?: string) {
 export function downloadedFileEvidence(
   filePath: string,
   parsed: IAudioMetadata,
-  { album = null, source }: { album?: string | null; source?: string } = {},
+  {
+    album = null,
+    source,
+    titles,
+  }: { album?: string | null; source?: string; titles?: (string | null | undefined)[] } = {},
 ) {
   const listedPath = evidencePath(filePath, source);
-  const listing = parseListingTitle(listedPath, { album });
+  const listing = parseListingTitle(listedPath, { album, titles });
   return {
     title: String(parsed.common.title || listing.title || "").trim(),
     artists: [...new Set([parsed.common.artist, ...(parsed.common.artists ?? [])].filter(Boolean))],
@@ -299,7 +303,9 @@ function resolveCandidateFilenameTitle(
   requestedArtists: string[],
   hasYtdlpIdFilename: boolean,
 ) {
-  const listedTitle = parseListingTitle(actualFilename).title;
+  const listedTitle = parseListingTitle(actualFilename, {
+    titles: [trackRequest.trackName],
+  }).title;
   // "Artist [Album] 08 - Title" names more than the artist before the title,
   // so the last part counts when it is closer to the requested title.
   const filenameTitle =
@@ -923,7 +929,10 @@ async function resolveReleaseCandidatePool(
 ) {
   const files = await resolveListingFileIsrcs(
     parsedFiles.map(({ filePath, parsed }) =>
-      downloadedFileEvidence(filePath, parsed, { album: release.title }),
+      downloadedFileEvidence(filePath, parsed, {
+        album: release.title,
+        titles: release.tracks.map((track) => track.title),
+      }),
     ),
     release,
   );

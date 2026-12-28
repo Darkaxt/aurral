@@ -584,3 +584,27 @@ test("a release's own silent track does not condemn a real rip, and one damaged 
     ["clean", "damaged"],
   );
 });
+
+test("an album folder is found when a track title holds a number between dashes", () => {
+  for (const title of ["Archive - 12 - Night", "99 - Night"]) {
+    const manifest = manifestFor("Soundtrack", "Composer", [
+      [1, 1, title],
+      [1, 2, "Second Song"],
+      [1, 3, "Third Song"],
+    ]);
+    for (const names of [
+      [title, "Second Song", "Third Song"],
+      [`01 - ${title}`, "02 - Second Song", "03 - Third Song"],
+    ])
+      assert.deepEqual(
+        picked(
+          selectSoulseekAlbumFolder(
+            results("peer", "Composer\\Soundtrack", names, manifest),
+            jobsFor(manifest),
+            { manifest },
+          ),
+        ),
+        names.map((name, index) => [`job-${index}`, `${name}.flac`]),
+      );
+  }
+});

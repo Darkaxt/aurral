@@ -157,10 +157,29 @@ function matchListingTitlePattern(base: string) {
   return null;
 }
 
+// minipc fork: a name that is one of the wanted titles, alone or after a track number, is read
+// whole. The patterns above would take a number inside the title for the track number.
+function matchWantedTitle(base: string, titles: readonly (string | null | undefined)[]) {
+  const wanted = new Set(titles.map(normalizeMatchText).filter(Boolean));
+  if (!wanted.size) return null;
+  if (wanted.has(normalizeMatchText(base)))
+    return { title: base, trackNumber: null, discNumber: null };
+  const numbered = /^(?:(\d{1,2})-)?(\d{1,3})(?:\s*[-._)\]]\s*|\s+)(.+)$/u.exec(base);
+  if (!numbered || !wanted.has(normalizeMatchText(numbered[3]))) return null;
+  return {
+    title: (numbered[3] ?? "").trim(),
+    trackNumber: Number(numbered[2]),
+    discNumber: numbered[1] ? Number(numbered[1]) : null,
+  };
+}
+
 // The album, when known, keeps a folder named for it from reading as a disc.
 export function parseListingTitle(
   path: string | null | undefined,
-  { album = null }: { album?: string | null } = {},
+  {
+    album = null,
+    titles = [],
+  }: { album?: string | null; titles?: readonly (string | null | undefined)[] } = {},
 ) {
   const segments = String(path || "").split(/[\\/]/);
   const base = (segments.at(-1) ?? "").replace(/\.[^.]+$/, "").trim();
@@ -179,7 +198,7 @@ export function parseListingTitle(
       ...listingDisc(segments, null, album),
     };
   }
-  const matched = matchListingTitlePattern(base);
+  const matched = matchWantedTitle(base, titles) ?? matchListingTitlePattern(base);
   if (matched) {
     return {
       title: matched.title,

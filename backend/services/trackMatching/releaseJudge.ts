@@ -332,7 +332,12 @@ function directoryOf(path: string | null | undefined) {
   return parts.length > 1 ? parts.slice(0, -1).join("/") : null;
 }
 
-function fileCandidate(listing: JudgedListing, file: ReleaseListingFile, labelArtists: NameList) {
+function fileCandidate(
+  listing: JudgedListing,
+  file: ReleaseListingFile,
+  labelArtists: NameList,
+  titles: (string | null | undefined)[],
+) {
   const filename =
     file.filename ||
     String(file.path || "")
@@ -346,7 +351,7 @@ function fileCandidate(listing: JudgedListing, file: ReleaseListingFile, labelAr
     recordingMbid: file.recordingMbid,
     isrcRecordingMbid: file.isrcRecordingMbid,
     album: [...new Set([file.album, listing.albumLabel].filter(Boolean))],
-    filename: filename ? parseListingTitle(filename).title : null,
+    filename: filename ? parseListingTitle(filename, { titles }).title : null,
     directoryPath: directoryOf(file.path),
     trackNumber: file.trackNumber,
     discNumber: file.discNumber,
@@ -524,7 +529,8 @@ function judgePair(
     );
   }
   const candidate =
-    fileCandidates[fileIndex] ?? fileCandidate(context.listing, file, context.labelArtists);
+    fileCandidates[fileIndex] ??
+    fileCandidate(context.listing, file, context.labelArtists, [entry.track.title]);
   const comparison = compareRecording(
     entry.request,
     titled ? candidate : { ...candidate, title: null, versionTitle: file.title },
@@ -638,6 +644,7 @@ function buildReleaseJudgeContext(
     !isVariousArtistsCredit(listing.artistLabel) &&
     namesArtist(listing.artistLabel, prepared, policy.minArtistSimilarity);
   const labelArtists = artistVouched ? [listing.artistLabel] : [];
+  const titles = prepared.tracks.map((entry) => entry.track.title);
   return {
     listing: judgedListing,
     policy,
@@ -645,7 +652,7 @@ function buildReleaseJudgeContext(
     artistVouched,
     ordered: prepared.ordered,
     fileTitles: files.map((file) => titleFacts(file.title)),
-    fileCandidates: files.map((file) => fileCandidate(judgedListing, file, labelArtists)),
+    fileCandidates: files.map((file) => fileCandidate(judgedListing, file, labelArtists, titles)),
     labels: new Map(),
   };
 }

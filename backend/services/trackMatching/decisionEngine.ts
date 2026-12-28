@@ -119,7 +119,9 @@ function matcherCandidate(
     return youtubeMatcherCandidate(candidate, request);
   const title =
     candidate.filenameTitle ||
-    (candidate.path ? parseListingTitle(candidate.path).title : null) ||
+    (candidate.path
+      ? parseListingTitle(candidate.path, { titles: [request.trackName] }).title
+      : null) ||
     candidate.cleanedTitle ||
     candidate.title;
   return {

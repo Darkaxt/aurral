@@ -20,7 +20,7 @@ const albumValidationConcurrency = () => Math.min(4, Math.max(1, availableParall
 
 async function parseReadableAlbumFiles(
   filePaths: string[] | null | undefined,
-  manifestTitle: string,
+  manifest: Pick<ReleaseManifest, "title" | "tracks">,
   source: string,
   parseAudio: typeof parseFile,
 ) {
@@ -43,7 +43,11 @@ async function parseReadableAlbumFiles(
         return {
           filePath: resolved,
           parsed,
-          evidence: downloadedFileEvidence(resolved, parsed, { album: manifestTitle, source }),
+          evidence: downloadedFileEvidence(resolved, parsed, {
+            album: manifest.title,
+            source,
+            titles: manifest.tracks.map((track) => track.title),
+          }),
         };
       } catch {
         return null;
@@ -176,7 +180,7 @@ export async function assignDownloadedAlbumFiles({
   manualSelection?: boolean;
   parseAudio?: typeof parseFile;
 }) {
-  const readable = await parseReadableAlbumFiles(filePaths, manifest.title, source, parseAudio);
+  const readable = await parseReadableAlbumFiles(filePaths, manifest, source, parseAudio);
   const unreadableCount = (filePaths || []).length - readable.length;
   const failedRelease = (reason: string) => ({
     accepted: [],

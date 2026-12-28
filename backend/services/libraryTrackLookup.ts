@@ -992,7 +992,10 @@ function matchesCopyRecording(
   const offered = {
     ...copy,
     secondaryTypes: album.metadata?.secondaryTypes ?? [],
-    fileNameTitle: parseListingTitle(file.path, { album: album.title }).title,
+    fileNameTitle: parseListingTitle(file.path, {
+      album: album.title,
+      titles: [wantedForMatch.trackName],
+    }).title,
     path: file.path,
   };
   const wantedMembership = strippedTitle

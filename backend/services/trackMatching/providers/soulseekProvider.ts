@@ -300,17 +300,19 @@ function parseFilenameArtistTitle(baseName: string, prepared: PreparedSoulseekRe
 }
 
 // minipc fork: a file named exactly like the wanted song names no artist, also when the title
-// has a dash in it.
-function parseFilename(baseName: string, prepared: PreparedSoulseekRequest) {
-  const { leadingTrackNumber, withoutNumber } = extractLeadingTrackPrefix(baseName.trim());
-  if (
-    !prepared.normalizedTrackName ||
-    getNormalizedText(withoutNumber) !== prepared.normalizedTrackName
-  ) {
-    return parseFilenameArtistTitle(baseName, prepared);
-  }
-  if (leadingTrackNumber == null) return null;
-  return { artist: null, title: withoutNumber, matched: false, trackNumber: leadingTrackNumber };
+// has a dash or a number in it.
+function parseFilename(
+  baseName: string,
+  prepared: PreparedSoulseekRequest,
+): ParsedSoulseekFilename {
+  const wanted = prepared.normalizedTrackName;
+  const raw = baseName.trim();
+  if (wanted && getNormalizedText(raw) === wanted)
+    return { artist: null, title: raw, matched: false, trackNumber: null };
+  const { leadingTrackNumber, withoutNumber } = extractLeadingTrackPrefix(raw);
+  if (wanted && getNormalizedText(withoutNumber) === wanted)
+    return { artist: null, title: withoutNumber, matched: false, trackNumber: leadingTrackNumber };
+  return parseFilenameArtistTitle(baseName, prepared);
 }
 
 function readAdvertisedDurationMs(item: SlskdFile) {
@@ -318,7 +320,12 @@ function readAdvertisedDurationMs(item: SlskdFile) {
   return Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) : null;
 }
 
-type ParsedSoulseekFilename = ReturnType<typeof parseFilenameArtistTitle>;
+type ParsedSoulseekFilename = {
+  artist: string | null;
+  title: string;
+  matched: boolean;
+  trackNumber: number | null;
+} | null;
 
 function enrichSoulseekCandidate<File extends SlskdFile>(
   candidate: CandidateTrack<File>,
