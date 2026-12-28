@@ -1,5 +1,11 @@
 import * as v from "valibot";
-import { lifecycleBatch, releaseGoneTransferReservations } from "./lifecycleAdmission.ts";
+import {
+  admitBatch,
+  definiteReject,
+  enqueueRefusal,
+  notDispatched,
+  releaseGoneReservations,
+} from "./slskdLifecycle.ts";
 import { createHttpClient, type HttpOptions } from "../../lib/http.ts";
 import { randomUUID } from "crypto";
 import { dbOps } from "../db/helpers/index.ts";
@@ -1246,36 +1252,9 @@ export class SlskdClient {
       endpoint,
     });
     if (requestCount > 0 && failed.length >= requestCount && transfers.length === 0) {
-      throw Object.assign(new Error(`slskd enqueue failed: ${summarizeBatchFailures(failed)}`), {
-        lifecycleDefiniteReject: true,
-      });
+      throw definiteReject(new Error(`slskd enqueue failed: ${summarizeBatchFailures(failed)}`));
     }
     return { transferId: transfers[0]?.id || null, username: normalizedUsername, transfers };
-  }
-
-  // minipc fork: tells the lifecycle whether slskd refused before it created a transfer.
-  // A 4xx answer is a definite refusal: the transfer was never queued. So is slskd's
-  // 500 "User X appears to be offline", which it throws before creating any transfer
-  // record. Holding that as ambiguous kept the reservation dispatching forever and
-  // filled every lifecycle slot (2026-12-11). The same holds for "Failed to connect to
-  // user X: Failed to establish a direct or indirect message connection": slskd 0.26.2
-  // EnqueueAsync primes the peer connection and rethrows before it opens the database.
-  // "The server connection must be connected and logged in" is slskd's own login state:
-  // nothing was dispatched, so the reservation is dropped and the same candidate is
-  // retried once slskd is logged in again (2026-12-12).
-  enqueueRefusal(status: number, detail: string) {
-    if (/must be connected and logged in/i.test(detail)) {
-      return Object.assign(soulseekLoggedOutError(`enqueue refused (${detail})`), {
-        lifecycleNotDispatched: true,
-      });
-    }
-    return Object.assign(new Error(`slskd enqueue failed: ${detail}`), {
-      lifecycleDefiniteReject:
-        (status >= 400 && status < 500) ||
-        /appears to be offline|Failed to connect to user|Failed to establish a direct or indirect message connection/i.test(
-          detail,
-        ),
-    });
   }
 
   async enqueueBatch({
@@ -1312,18 +1291,15 @@ export class SlskdClient {
             delaySeconds *= 2;
             continue;
           }
-          throw this.enqueueRefusal(
-            response.status,
-            `HTTP ${response.status} ${String(response.data || "")}`,
-          );
+          const detail = `HTTP ${response.status} ${String(response.data || "")}`;
+          if (/must be connected and logged in/i.test(detail)) {
+            throw notDispatched(soulseekLoggedOutError(`enqueue refused (${detail})`));
+          }
+          throw enqueueRefusal(response.status, detail);
         }
         throw new Error("slskd enqueue busy after retries");
       };
-      return lifecycleBatch(normalizedUsername, requests, submit, async () => {
-        const result = await client.get("/api/v0/transfers/downloads");
-        if (result.status !== 200) throw new Error("Cannot observe original transfers");
-        return result.data;
-      });
+      return admitBatch(client, normalizedUsername, requests, submit);
     });
   }
 
@@ -1453,13 +1429,7 @@ export class SlskdClient {
 
   // minipc fork: frees lifecycle slots whose slskd transfers are gone.
   async releaseGoneLifecycleReservations() {
-    if (!this.isConfigured()) return;
-    const client = buildClient(this._config);
-    await releaseGoneTransferReservations(async () => {
-      const result = await client.get("/api/v0/transfers/downloads");
-      if (result.status !== 200) throw new Error("Cannot observe slskd transfers");
-      return result.data;
-    });
+    if (this.isConfigured()) await releaseGoneReservations(buildClient(this._config));
   }
 
   async removeCompletedDownloads() {
