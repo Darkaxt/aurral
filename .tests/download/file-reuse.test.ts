@@ -747,7 +747,7 @@ test("a shared flow file that a person's Navidrome playlist uses keeps its path"
   const folder = path.join(downloadRoot, "_flows", "owner-flow", "Burial", "Untrue");
   await fs.mkdir(folder, { recursive: true });
   const jobs: Record<string, string> = {};
-  for (const trackName of ["Loved", "Plain", "Not Indexed"]) {
+  for (const trackName of ["Loved", "Plain", "Restored", "Not Indexed"]) {
     const track = { artistName: "Burial", trackName, albumName: "Untrue" };
     const file = path.join(folder, `${trackName}.flac`);
     await fs.writeFile(file, "audio");
@@ -764,11 +764,12 @@ test("a shared flow file that a person's Navidrome playlist uses keeps its path"
     CREATE TABLE annotation(user_id TEXT, item_type TEXT, item_id TEXT, starred INTEGER);
     CREATE TABLE playlist(id TEXT, owner_id TEXT);
     CREATE TABLE playlist_tracks(playlist_id TEXT, media_file_id TEXT);
-    INSERT INTO album VALUES('a1','',''),('a2','','');
+    INSERT INTO album VALUES('a1','',''),('a2','',''),('a3','','');
     INSERT INTO media_file VALUES('t1','_flows/owner-flow/Burial/Untrue/Loved.flac','a1','x','x',0),
-      ('t2','_flows/owner-flow/Burial/Untrue/Plain.flac','a2','y','y',0);
+      ('t2','_flows/owner-flow/Burial/Untrue/Plain.flac','a2','y','y',0),
+      ('t3','_flows/owner-flow/Burial/Untrue/Restored.flac','a3','y','y',1);
     INSERT INTO user VALUES('u1','person'); INSERT INTO playlist VALUES('p1','u1');
-    INSERT INTO playlist_tracks VALUES('p1','t1');`);
+    INSERT INTO playlist_tracks VALUES('p1','t1'),('p1','t3');`);
   navidrome.close();
   const config = path.join(isolatedState.baseDir, "lifecycle-config.json");
   await fs.writeFile(config, JSON.stringify({ aurral_music_root: downloadRoot }));
@@ -790,6 +791,7 @@ test("a shared flow file that a person's Navidrome playlist uses keeps its path"
   assert.equal(folderOf("Loved"), "owner-flow");
   assert.equal(await fs.readFile(path.join(folder, "Loved.flac"), "utf8"), "audio");
   assert.equal(folderOf("Plain"), keepers.id);
+  assert.equal(folderOf("Restored"), "owner-flow");
   assert.equal(folderOf("Not Indexed"), keepers.id);
 });
 

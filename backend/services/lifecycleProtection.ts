@@ -39,7 +39,12 @@ export function nativeProtectionReason(
       "SELECT id,album_id,artist_id,album_artist_id FROM media_file WHERE path=? AND missing=0",
     )
     .get(nativePath) as Row | undefined;
-  if (!track) return "lifecycle-unindexed-path";
+  if (!track)
+    // A restored file is still marked missing until the next scan, and its row keeps its stars and
+    // playlist entries. Only a path without any row has nothing to lose.
+    return db.prepare("SELECT 1 FROM media_file WHERE path=?").get(nativePath)
+      ? "lifecycle-missing-path"
+      : "lifecycle-unindexed-path";
   const ownAlbum = db
     .prepare("SELECT id,mbz_album_id,mbz_release_group_id FROM album WHERE id=?")
     .get(track.album_id) as Row | undefined;

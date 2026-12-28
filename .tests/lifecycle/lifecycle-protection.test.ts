@@ -84,6 +84,9 @@ test("unknown and unindexed paths are kept", () => {
     protection.nativeProtectionReason(db, path.join(root, "New", "x.flac"), config),
     "lifecycle-unindexed-path",
   );
+  // Restored, but not scanned yet: its row still has the stars and playlists.
+  db.exec("UPDATE media_file SET missing=1");
+  assert.equal(protection.nativeProtectionReason(db, file, config), "lifecycle-missing-path");
 });
 
 test("an unreadable Navidrome state keeps every file", async () => {
