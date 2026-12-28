@@ -61,6 +61,8 @@ const [
   { db },
   { clearMetadataProviderCaches },
   { getArtistTopTracks },
+  { default: artistDetailsRoute },
+  { default: artistAppearsOnRoute },
 ] = await setupIsolatedBackend(
   "artist-provider-errors",
   () => import("../lib/http.ts"),
@@ -70,6 +72,8 @@ const [
   () => import("../backend/config/db-sqlite.ts"),
   () => import("../backend/services/providers/metadataProvider.ts"),
   () => import("../backend/services/musicDataSource/index.ts"),
+  () => import("../backend/routes/artists/handlers/details.ts"),
+  () => import("../backend/routes/artists/handlers/appearsOn.ts"),
 );
 
 beforeEach(() => {
@@ -398,4 +402,19 @@ test("cached album previews still attach to each request's current tracks", asyn
       previewTrackId: "41",
     },
   ]);
+});
+
+test("artist details and appears-on return uncached 503 during a metadata provider outage", async () => {
+  artistStatus = 503;
+  const detailsRes = await artistDetailsRoute.request(`/artists/${mbid}`);
+  assert.equal(detailsRes.status, 503);
+  assert.match(detailsRes.headers.get("cache-control") ?? "", /no-store/);
+
+  const appearsOnRes = await artistAppearsOnRoute.request(`/artists/${mbid}/appears-on`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  assert.equal(appearsOnRes.status, 503);
+  assert.match(appearsOnRes.headers.get("cache-control") ?? "", /no-store/);
 });

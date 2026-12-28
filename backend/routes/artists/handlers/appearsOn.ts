@@ -1,7 +1,10 @@
 import { Hono } from "hono";
 import * as v from "valibot";
 import { UUID_REGEX } from "../../../../lib/uuid.ts";
-import { getArtistByMbid } from "../../../services/providers/metadataProvider.ts";
+import {
+  getArtistByMbid,
+  isMetadataNotFoundError,
+} from "../../../services/providers/metadataProvider.ts";
 import { listedReleaseGroup, toAppearsOnReleaseGroup } from "../shared/transform.ts";
 import type { AppEnv } from "../../../middleware/requestUser.ts";
 import { validate } from "../../../middleware/validate.ts";
@@ -38,7 +41,10 @@ export default new Hono<AppEnv>()
     const { signal } = c.req.raw;
 
     try {
-      const metadataArtist = await getArtistByMbid(mbid, { signal }).catch(() => null);
+      const metadataArtist = await getArtistByMbid(mbid, { signal }).catch((error) => {
+        if (isMetadataNotFoundError(error)) return null;
+        throw error;
+      });
       const unseen = (metadataArtist?.appearsOn ?? [])
         .filter((item) => !excluded.has(item.id))
         .map(toAppearsOnReleaseGroup);
@@ -52,9 +58,12 @@ export default new Hono<AppEnv>()
         200,
       );
     } catch (error) {
+      c.header("Cache-Control", "no-cache, no-store, must-revalidate");
+      c.header("Pragma", "no-cache");
+      c.header("Expires", "0");
       return c.json(
         { error: "Failed to load artist appearances", message: asAppError(error)?.message },
-        502,
+        503,
       );
     }
   });

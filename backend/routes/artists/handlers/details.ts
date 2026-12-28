@@ -34,7 +34,12 @@ import {
   toDirectSimilarArtists,
 } from "../shared/transform.ts";
 import { asAppError, errorResponseText } from "../../../../lib/errors.ts";
-import { isErrorStatus } from "../../shared/errorStatus.ts";
+
+function setNoCacheHeaders<E extends AppEnv>(c: Context<E>) {
+  c.header("Cache-Control", "no-cache, no-store, must-revalidate");
+  c.header("Pragma", "no-cache");
+  c.header("Expires", "0");
+}
 
 function filterByReleaseTypes<T extends { type: string; secondaryTypes?: string[] }>(
   albums: T[],
@@ -45,23 +50,6 @@ function filterByReleaseTypes<T extends { type: string; secondaryTypes?: string[
   return albums.filter(
     (album) => allowed.has(album.type) || (album.secondaryTypes ?? []).some((t) => allowed.has(t)),
   );
-}
-
-function emptyArtistDetails(artistName: string, resolvedMbid: string, discographyOnly: boolean) {
-  return {
-    ...buildArtistBase(artistName || "Unknown Artist", resolvedMbid),
-    tags: [],
-    genres: [],
-    images: [],
-    similar: [],
-    topTracks: [],
-    "release-groups": [],
-    "appears-on-release-groups": [],
-    "appears-on-has-more": false,
-    "release-group-count": 0,
-    "release-count": 0,
-    ...(discographyOnly && { hasArchive: false }),
-  };
 }
 
 function compareArchiveAlbums(
@@ -118,7 +106,10 @@ async function loadArtistDetails(
     appearsOnLimit: number | null;
   },
 ) {
-  const metadataArtist = await getArtistByMbid(mbid).catch(() => null);
+  const metadataArtist = await getArtistByMbid(mbid).catch((error) => {
+    if (isMetadataNotFoundError(error)) return null;
+    throw error;
+  });
   const name = artistName || metadataArtist?.name || "Unknown Artist";
   const { releaseGroups, hasArchive } = buildReleaseGroupsForArtist(
     metadataArtist,
@@ -163,13 +154,13 @@ async function resolvePendingArtistDetails<E extends AppEnv>(
     return c.json(await pending, 200);
   } catch (error) {
     const failure = asAppError(error);
-    const status = failure?.response?.status;
+    setNoCacheHeaders(c);
     return c.json(
       {
         error: "Failed to fetch artist details",
         message: errorResponseText(failure, "error") || failure?.message,
       },
-      isErrorStatus(status) ? status : 500,
+      503,
     );
   }
 }
@@ -228,8 +219,6 @@ async function fetchAndDeduplicateArtistDetails(
   pendingArtistRequests.set(requestKey, fetchPromise);
   try {
     return await fetchPromise;
-  } catch {
-    return emptyArtistDetails(query.artistName, resolvedMbid, discographyOnly);
   } finally {
     pendingArtistRequests.delete(requestKey);
   }
@@ -331,6 +320,7 @@ export default new Hono<AppEnv>()
       );
     } catch (error) {
       if (isMetadataNotFoundError(error)) return c.json({ error: "Artist not found" }, 404);
+      setNoCacheHeaders(c);
       return c.json({ error: "Couldn't load the release archive" }, 503);
     }
   })
@@ -363,6 +353,7 @@ export default new Hono<AppEnv>()
       const failure = asAppError(error);
       logger.error("api", "Unexpected error in artist details route", { error: failure?.message });
       logger.error("api", "Error stack", { stack: failure?.stack });
-      return c.json({ error: "Failed to fetch artist details", message: failure?.message }, 500);
+      setNoCacheHeaders(c);
+      return c.json({ error: "Failed to fetch artist details", message: failure?.message }, 503);
     }
   });
