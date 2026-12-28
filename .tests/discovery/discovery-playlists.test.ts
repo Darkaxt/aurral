@@ -242,6 +242,56 @@ test("a rebuild that can't reach metadata keeps last week's playlist", async () 
   );
 });
 
+test("partial metadata lookup failures keep existing Made for You playlists instead of deleting them", async () => {
+  stubMetadata();
+  store.upsertLibraryArtist({
+    identityKey: "mbid:" + ARTISTS[0].mbid,
+    mbid: ARTISTS[0].mbid,
+    name: ARTISTS[0].name,
+  });
+  await buildDiscoveryPlaylists(userId, NOW);
+  const before = getDiscoveryPlaylist(userId, "new-releases");
+  assert.ok(before && before.tracks.length >= 5);
+
+  vi.restoreAllMocks();
+  metadata.clearMetadataProviderCaches();
+  let albumCalls = 0;
+  vi.spyOn(http, "get").mockImplementation(async (rawUrl) => {
+    const url = new URL(String(rawUrl));
+    if (url.hostname === "data.aurral.org" && url.pathname.startsWith("/v1/album/")) {
+      albumCalls += 1;
+      if (albumCalls > 1) throw new Error("provider outage");
+      const albumMbid = url.pathname.slice("/v1/album/".length);
+      return ok({
+        id: albumMbid,
+        title: `Record ${albumMbid}`,
+        artistId: ARTISTS[0].mbid,
+        artists: [{ id: ARTISTS[0].mbid, name: ARTISTS[0].name }],
+        releases: [
+          {
+            id: `rel-${albumMbid}`,
+            title: `Record ${albumMbid}`,
+            status: "Official",
+            tracks: [
+              {
+                id: `trk-${albumMbid}`,
+                recordingId: `rec-${albumMbid}`,
+                title: "Only Surviving Track",
+                trackNumber: 1,
+                durationMs: 200_000,
+              },
+            ],
+          },
+        ],
+      });
+    }
+    throw new Error("provider outage");
+  });
+
+  await buildDiscoveryPlaylists(userId, NOW + 7 * 24 * 60 * 60 * 1000);
+  assert.deepEqual(getDiscoveryPlaylist(userId, "new-releases"), before);
+});
+
 test("New to You rotates artists and tracks across weekly rebuilds instead of locking to the top 30", async () => {
   const { dbOps } = await import("../../backend/db/helpers/index.ts");
   stubMetadata();

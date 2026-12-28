@@ -157,7 +157,7 @@ async function forEachArtist<T>(artists: T[], work: (artist: T) => Promise<Catal
     ),
   );
   if (artists.length && !answered) throw failure;
-  return results;
+  return { results, failed: failure !== null };
 }
 
 const withoutOwned = (tracks: CatalogTrack[]) => {
@@ -207,7 +207,7 @@ async function newToYou(
           .sort((left, right) => left.score - right.score)
           .slice(0, PLAYLIST_SIZE)
           .map(({ artist }) => artist);
-  const picks = await forEachArtist(recommendations, async (artist) => {
+  const { results: picks, failed } = await forEachArtist(recommendations, async (artist) => {
     const tracks = await topTracks(
       { name: artist.name, mbid: artist.mbid || null },
       NEW_TO_YOU_PICKS,
@@ -217,7 +217,9 @@ async function newToYou(
     const pool = fresh.length ? fresh : tracks;
     return pool.slice(Math.floor(random() * pool.length)).slice(0, 1);
   });
-  return picks.flat();
+  const tracks = picks.flat();
+  if (failed && tracks.length < MIN_TRACKS) return null;
+  return tracks;
 }
 
 async function newReleases(now: number) {
@@ -235,10 +237,14 @@ async function newReleases(now: number) {
     .filter((release) => release.releaseDate <= today)
     .sort((left, right) => right.releaseDate.localeCompare(left.releaseDate))
     .slice(0, PLAYLIST_SIZE);
+  let failedCount = 0;
   const picks = await mapWithConcurrency(recent, CONCURRENCY, async (release) => {
     const albumMbid = release.releaseGroupMbid.trim();
     if (!albumMbid) return null;
-    const tracks = await getAlbumTracksByAlbumMbid(albumMbid).catch(() => []);
+    const tracks = await getAlbumTracksByAlbumMbid(albumMbid).catch(() => {
+      failedCount += 1;
+      return [];
+    });
     const pick =
       tracks.find((track) => track.title.trim() && (track.durationMs ?? 0) >= MIN_LEAD_TRACK_MS) ??
       tracks.find((track) => track.title.trim());
@@ -259,6 +265,7 @@ async function newReleases(now: number) {
   });
   const found = picks.filter(isPresent);
   if (recent.length && !found.length) throw new Error("No new release tracks could be loaded");
+  if (failedCount > 0 && found.length < MIN_TRACKS) return null;
   return found;
 }
 
@@ -269,7 +276,7 @@ async function deepCuts(
 ) {
   const artists = getTopPlayedArtists(userId, { limit: DEEP_CUT_ARTISTS });
   const prev = previousKeys(previous);
-  const perArtist = await forEachArtist(artists, async (artist) => {
+  const { results: perArtist, failed } = await forEachArtist(artists, async (artist) => {
     const cuts = withoutOwned(
       (await topTracks({ name: artist.artistName, mbid: artist.mbid }, DEEP_CUT_TOP_TRACKS)).slice(
         DEEP_CUT_SKIP,
@@ -281,7 +288,9 @@ async function deepCuts(
       .slice(0, DEEP_CUTS_PER_ARTIST)
       .map(({ track }) => track);
   });
-  return interleaveLists(...perArtist);
+  const tracks = interleaveLists(...perArtist);
+  if (failed && tracks.length < MIN_TRACKS) return null;
+  return tracks;
 }
 
 const deleteStmt = db.prepare<[number, string]>(
@@ -329,7 +338,7 @@ export async function buildDiscoveryPlaylists(userId: number, now = Date.now()) 
   const existing = new Map(
     selectStmt.all(userId).map((row) => [row.id, readTracks(row.tracks_json)]),
   );
-  const settle = (id: PlaylistId, work: Promise<CatalogTrack[]>) =>
+  const settle = (id: PlaylistId, work: Promise<CatalogTrack[] | null>) =>
     work.then(
       (tracks): { id: PlaylistId; tracks: CatalogTrack[] | null } => ({ id, tracks }),
       (error: unknown) => {
