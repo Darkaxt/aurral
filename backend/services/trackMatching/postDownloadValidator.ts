@@ -40,7 +40,7 @@ import {
   titleSimilarity,
   verifyDownloadedRecording,
 } from "./nativeMatcher.ts";
-import { listedPosition, parseListingTitle } from "./listingName.ts";
+import { combineEvidence, manifestArtists, parseListingTitle } from "./listingName.ts";
 import { judgeRelease } from "./releaseJudge.ts";
 import { resolveListingFileIsrcs } from "./isrcRecording.ts";
 import { manifestIndexFor, type ReleaseManifest } from "../releaseManifest.ts";
@@ -131,16 +131,23 @@ export function downloadedFileEvidence(
     album = null,
     source,
     titles,
-  }: { album?: string | null; source?: string; titles?: (string | null | undefined)[] } = {},
+    artists,
+  }: {
+    album?: string | null;
+    source?: string;
+    titles?: (string | null | undefined)[];
+    artists?: string[];
+  } = {},
 ) {
   const listedPath = evidencePath(filePath, source);
-  const listing = parseListingTitle(listedPath, { album, titles });
+  const listing = parseListingTitle(listedPath, { album, titles, artists });
+  const position = combineEvidence(parsed.common, listing, { wholeFolder: true });
   return {
     title: String(parsed.common.title || listing.title || "").trim(),
     artists: [...new Set([parsed.common.artist, ...(parsed.common.artists ?? [])].filter(Boolean))],
     durationMs: readDurationMsFromParsed(parsed),
-    trackNumber: parsed.common.trackNumber || listing.trackNumber || null,
-    discNumber: parsed.common.discNumber || listing.discNumber || null,
+    trackNumber: position.trackNumber,
+    discNumber: position.discNumber,
     recordingMbid: readRecordingMbid(parsed.common.mbRecordingId),
     isrc: readIsrc(parsed.common.isrcs),
     album: String(parsed.common.album || "").trim() || null,
@@ -477,9 +484,11 @@ function runDownloadedRecordingVerification(params: {
           ...trackRequest.titleAliases,
           ...trackRequest.albumTrackTitles,
         ],
+        artists: requestedArtists,
       });
-  // minipc fork: a file without a track number tag stands where its name says.
-  const position = listed && !actual.trackNumber ? listedPosition(listed, actual.filename) : actual;
+  // minipc fork: the name fills a missing track or disc number. The artist stays the tags' own: a
+  // name must not confirm the file as if it were tagged.
+  const position = listed ? combineEvidence(actual, listed) : actual;
   const importedRelease = options.albumImport === true ? options.release : null;
   return verifyDownloadedRecording(
     recordingRequest(trackRequest, importedRelease),
@@ -939,6 +948,7 @@ async function resolveReleaseCandidatePool(
       downloadedFileEvidence(filePath, parsed, {
         album: release.title,
         titles: release.tracks.map((track) => track.title),
+        artists: manifestArtists(release),
       }),
     ),
     release,

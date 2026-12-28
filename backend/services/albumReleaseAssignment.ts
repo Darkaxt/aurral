@@ -11,6 +11,7 @@ import {
 import { resolveListingFileIsrcs } from "./trackMatching/isrcRecording.ts";
 import { mapRequest, trackRequestFor, type ReleaseManifest } from "./releaseManifest.ts";
 import { judgeRelease } from "./trackMatching/releaseJudge.ts";
+import { manifestArtists } from "./trackMatching/listingName.ts";
 
 type ManifestJob = Parameters<typeof mapRequest>[1][number];
 type AlbumJob = ManifestJob & { upgradeForJobId?: string | null };
@@ -20,7 +21,7 @@ const albumValidationConcurrency = () => Math.min(4, Math.max(1, availableParall
 
 async function parseReadableAlbumFiles(
   filePaths: string[] | null | undefined,
-  manifest: Pick<ReleaseManifest, "title" | "tracks">,
+  manifest: Pick<ReleaseManifest, "title" | "tracks" | "artistNames">,
   source: string,
   parseAudio: typeof parseFile,
 ) {
@@ -47,6 +48,7 @@ async function parseReadableAlbumFiles(
             album: manifest.title,
             source,
             titles: manifest.tracks.map((track) => track.title),
+            artists: manifestArtists(manifest),
           }),
         };
       } catch {

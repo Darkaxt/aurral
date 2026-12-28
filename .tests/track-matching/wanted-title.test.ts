@@ -14,10 +14,12 @@ import {
   validateDownloadedTrackFile,
 } from "../../backend/services/trackMatching/index.ts";
 import {
+  combineEvidence,
   isWantedTitle,
   parseListingTitle,
 } from "../../backend/services/trackMatching/listingName.ts";
 import { hasSoulseekMatches } from "../../backend/services/trackMatching/decisionEngine.ts";
+import { downloadedFileEvidence } from "../../backend/services/trackMatching/postDownloadValidator.ts";
 import { soulseekEntries } from "../../backend/services/trackMatching/providers/soulseekProvider.ts";
 import {
   parseYoutubeTitle,
@@ -62,7 +64,15 @@ test("the shared rule reads a wanted title whole, and nothing else", () => {
     const listed = parseListingTitle(`${prefix}${LONG}.flac`, { titles: [LONG] });
     assert.deepEqual(
       { discNumber: null, ...listed },
-      { title: LONG, trackNumber, discNumber, wanted: true, titleOnly: true },
+      {
+        title: LONG,
+        artist: null,
+        matched: false,
+        trackNumber,
+        discNumber,
+        wanted: true,
+        copyNumber: false,
+      },
     );
   }
   const read = (name: string, ...titles: (string | null)[]) => parseListingTitle(name, { titles });
@@ -74,7 +84,15 @@ test("the shared rule reads a wanted title whole, and nothing else", () => {
 
 type Validation = NonNullable<Parameters<typeof validateDownloadedTrackFile>[0]>;
 
-const validate = (request: Validation["request"], name: string, title?: string, album?: string) =>
+type Tags = NonNullable<NonNullable<Parameters<typeof audioMetadata>[0]>["common"]>;
+
+const validate = (
+  request: Validation["request"],
+  name: string,
+  title?: string,
+  album?: string,
+  tags: Tags = {},
+) =>
   validateDownloadedTrackFile({
     request,
     filePath: `/staging/${name}.flac`,
@@ -82,7 +100,7 @@ const validate = (request: Validation["request"], name: string, title?: string, 
     options: {
       parseFile: async () =>
         audioMetadata({
-          common: { title, album, artist: String(request?.artistName) },
+          common: { title, album, artist: String(request?.artistName), ...tags },
           format: {
             duration: 200,
             lossless: true,
@@ -114,11 +132,16 @@ const collected = (artist: string, titles: string[]) => ({
   })),
 });
 
-const pickFolder = (artist: string, manifest: ReturnType<typeof collected>, names: string[]) =>
+const pickFolder = (
+  artist: string,
+  manifest: ReturnType<typeof collected>,
+  names: string[],
+  directory = `Music\\${artist}\\Collected`,
+) =>
   selectSoulseekAlbumFolder(
     names.map((name, index) => ({
       user: "peer",
-      file: `Music\\${artist}\\Collected\\${name}.flac`,
+      file: `${directory}\\${name}.flac`,
       length: 200 + index * 10,
       size: 3e7,
       bitRate: 1000,
@@ -271,6 +294,212 @@ test("title and position stay together, so a name on another track of the album 
       outcome.decision === POST_DOWNLOAD_DECISIONS.VERIFIED,
       fits,
       `${name}: after the download`,
+    );
+  }
+});
+
+// How a name may write its number, and what each order makes of it. Every name is "Night".
+const NUMBERS: Record<string, string[]> = {
+  none: [""],
+  "3": ["03 - ", "03. ", "03 "],
+  "2-03": ["2-03 - ", "2-03 "],
+};
+const ORDERS: [string, (number: string) => string, string[]][] = [
+  ["title only", (number) => `${number}Night`, []],
+  ["number first", (number) => `${number}Archive - Night`, ["Archive"]],
+  ["artist first", (number) => `Archive - ${number}Night`, ["Archive"]],
+];
+
+// [number in the name, track tag, disc tag, track, disc, whether it can be the album's track 1]
+// Track 3 of the first disc is "Night (Reprise)"; a later disc counts from 1 again.
+const TAGGED: [string, number | null, number | null, number | null, number | null, boolean][] = [
+  ["none", null, null, null, null, true],
+  ["none", null, 1, null, 1, true],
+  ["none", null, 2, null, 2, true],
+  ["none", 1, null, 1, null, true],
+  ["none", 1, 1, 1, 1, true],
+  ["none", 1, 2, 1, 2, true],
+  ["none", 3, null, 3, null, false],
+  ["3", null, null, 3, null, false],
+  ["3", null, 1, 3, 1, false],
+  ["3", null, 2, 3, 2, true],
+  ["3", 1, null, 1, null, true],
+  ["3", 1, 1, 1, 1, true],
+  ["3", 1, 2, 1, 2, true],
+  ["2-03", null, null, 3, 2, true],
+  ["2-03", null, 1, 3, 1, false],
+  ["2-03", null, 2, 3, 2, true],
+  ["2-03", 1, null, 1, 2, true],
+  ["2-03", 1, 1, 1, 1, true],
+  ["2-03", 1, 2, 1, 2, true],
+];
+
+const NIGHT = {
+  artistName: "Archive",
+  trackName: "Night",
+  albumName: "Collected",
+  artistAliases: [],
+  trackNumber: 1,
+  albumTrackTitles: ["Night", "Second Song", "Night (Reprise)"],
+  albumTrackCount: 3,
+  durationMs: 200000,
+};
+
+test("tags keep their track, disc and artist, and the name fills only what is missing", async () => {
+  for (const [form, trackTag, discTag, trackNumber, discNumber, fits] of TAGGED)
+    for (const number of requireFixture(NUMBERS[form]))
+      for (const [order, write, artists] of ORDERS) {
+        const name = write(number);
+        // "Archive - 03 Night" is its own case below.
+        if (name === "Archive - 03 Night") continue;
+        const label = `${name} (${order}), tags ${discTag}/${trackTag}`;
+        const tags = { trackNumber: trackTag ?? undefined, discNumber: discTag ?? undefined };
+        const expected = [trackNumber, discNumber, artists];
+
+        const results = [{ user: "u", file: `Shared\\Archive\\Collected\\${name}.flac`, ...tags }];
+        const listing = results.map((entry) => ({
+          ...entry,
+          size: 3e7,
+          bitrate: 900,
+          length: 200,
+        }));
+        const [entry] = soulseekEntries(listing, NIGHT);
+        const early = requireFixture(entry).candidate;
+        assert.deepEqual([early.trackNumber, early.discNumber, early.artists], expected, label);
+        assert.equal(
+          hasSoulseekMatches(NIGHT, soulseekEntries(listing, NIGHT), () => true, 1),
+          fits,
+          `${label}: early search`,
+        );
+        const full = await buildSourceCandidates({
+          source: "soulseek",
+          results: listing,
+          request: NIGHT,
+        });
+        const found = requireFixture(full.evaluations[0]).candidate;
+        assert.deepEqual([found.trackNumber, found.discNumber, found.artists], expected, label);
+        assert.equal(usableEvaluationEntries(full).length, fits ? 1 : 0, `${label}: full search`);
+
+        const general = await evaluateTrackCandidates({
+          source: "usenet",
+          candidates: [{ file: `${name}.flac`, ...tags }],
+          request: NIGHT,
+        });
+        const { candidate } = requireFixture(general.evaluations[0]);
+        assert.deepEqual(
+          [candidate.trackNumber, candidate.discNumber, candidate.artists],
+          expected,
+          `${label}: general path`,
+        );
+        assert.equal(candidate.filenameTitle, "Night", `${label}: general path`);
+
+        // The album folder after its download. Here and below the artist is the tags' alone: a
+        // name must not confirm a file as if it were tagged.
+        const evidence = downloadedFileEvidence(
+          `/staging/${name}.flac`,
+          audioMetadata({ common: tags }),
+          { album: "Collected", titles: NIGHT.albumTrackTitles, artists: ["Archive"] },
+        );
+        assert.deepEqual(
+          [evidence.title, evidence.trackNumber, evidence.discNumber, evidence.artists],
+          ["Night", trackNumber, discNumber, []],
+          `${label}: album folder`,
+        );
+
+        const outcome = await validate(NIGHT, name, "Night", "Collected", tags);
+        assert.equal(
+          outcome.decision === POST_DOWNLOAD_DECISIONS.VERIFIED,
+          fits,
+          `${label}: after the download`,
+        );
+      }
+});
+
+test("after the artist, a bare number stays in the title at every stage", async () => {
+  const name = "Archive - 03 Night";
+  const listed = parseListingTitle(name, { titles: ["Night"], artists: ["Archive"] });
+  assert.deepEqual([listed.title, listed.trackNumber, listed.wanted], [name, null, false]);
+  const results = [
+    { user: "u", file: `Archive\\Collected\\${name}.flac`, size: 3e7, bitrate: 900, length: 200 },
+  ];
+  assert.equal(
+    hasSoulseekMatches(NIGHT, soulseekEntries(results, NIGHT), () => true, 1),
+    false,
+  );
+  const full = await buildSourceCandidates({ source: "soulseek", results, request: NIGHT });
+  assert.equal(usableEvaluationEntries(full).length, 0);
+  const general = await evaluateTrackCandidates({
+    source: "usenet",
+    candidates: [{ file: `${name}.flac` }],
+    request: NIGHT,
+  });
+  const { candidate, decision } = requireFixture(general.evaluations[0]);
+  assert.deepEqual(
+    [candidate.filenameTitle, candidate.artists, decision],
+    ["03 Night", ["Archive"], "reject"],
+  );
+  const outcome = await validate(NIGHT, name, "Night", "Collected");
+  assert.notEqual(outcome.decision, POST_DOWNLOAD_DECISIONS.VERIFIED);
+});
+
+test("the result says what came from the name, and a tagged artist stays", () => {
+  const listed = parseListingTitle("2-03 - Archive - Night.flac", {
+    titles: ["Night"],
+    artists: ["Archive"],
+  });
+  assert.deepEqual(combineEvidence({}, listed), {
+    trackNumber: 3,
+    discNumber: 2,
+    artists: ["Archive"],
+    fromName: ["trackNumber", "discNumber", "artists"],
+  });
+  assert.deepEqual(combineEvidence({ discNumber: 1, artists: ["Composer"] }, listed), {
+    trackNumber: 3,
+    discNumber: 1,
+    artists: ["Composer"],
+    fromName: ["trackNumber"],
+  });
+});
+
+test("an artist is credited in either order, and one second of difference gets one verdict", async () => {
+  const decisions = [];
+  for (const name of ["01 - Archive - Night", "Archive - 01 - Night"]) {
+    const { evaluations } = await evaluateTrackCandidates({
+      source: "usenet",
+      candidates: [{ file: `${name}.flac`, durationMs: 199000 }],
+      request: NIGHT,
+    });
+    const { candidate, decision } = requireFixture(evaluations[0]);
+    assert.deepEqual(candidate.artists, ["Archive"], name);
+    decisions.push(decision);
+
+    // The folder does not name the artist, so only the file names can.
+    const manifest = collected("Archive", NIGHT.albumTrackTitles);
+    manifest.tracks.forEach((track, index) => (track.trackNumber = index + 1));
+    const others = ["02 - Archive - Second Song", "03 - Archive - Night (Reprise)"];
+    const folder = pickFolder("Archive", manifest, [name, ...others], "Shared\\Collected");
+    assert.equal(folder?.files.length, 3, `${name}: album folder`);
+  }
+  assert.deepEqual(decisions, ["verify", "verify"]);
+});
+
+test("an artist that starts with a number is no track number", () => {
+  for (const [artist, name, trackNumber] of [
+    ["2 Chainz", "2 Chainz - Night", null],
+    ["2 Chainz", "03 - 2 Chainz - Night", 3],
+    ["2 Chainz", "2 Chainz - 03 - Night", 3],
+    ["311", "311 - Night", null],
+    ["311", "311 - 03 - Night", 3],
+    ["Archive", "2 Archive - Night", 2],
+    // "Various Artists" credits nobody.
+    ["Various Artists", "03 - Various Artists - Night", 3],
+    ["Various Artists", "Various Artists - 03 - Night", 3],
+  ] as const) {
+    const listed = parseListingTitle(name, { titles: ["Night"], artists: [artist] });
+    assert.deepEqual(
+      [listed.title, listed.artist, listed.trackNumber],
+      ["Night", artist === "Various Artists" ? null : artist, trackNumber],
+      name,
     );
   }
 });

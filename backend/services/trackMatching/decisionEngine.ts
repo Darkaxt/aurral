@@ -16,7 +16,7 @@ import {
   MATCH_POLICY,
   prepareRecordingRequest,
 } from "./nativeMatcher.ts";
-import { isWantedTitle, listedPosition, parseListingTitle } from "./listingName.ts";
+import { combineEvidence, isWantedTitle, parseListingTitle } from "./listingName.ts";
 import {
   isRequestedYoutubeAlbum,
   parseYoutubeTitle,
@@ -68,19 +68,20 @@ const listedTitles = (request: SearchTrackRequest) => [
   ...(request.albumTrackTitles || []),
 ];
 
-// minipc fork: title and position come from the one reading of the file name; the artist is taken
-// off what that reading left.
+// minipc fork: title, artist and position come from the one reading of the file name. Only a name
+// without a wanted title still has its artist in the title.
 function withListedName<Candidate extends CandidateTrack>(
   candidate: Candidate,
   listed: ReturnType<typeof parseListingTitle>,
-  file: string,
   artistNames: string[] | null,
 ) {
   const named =
     artistNames && !listed.wanted ? parseFilenameArtistTitle(listed.title, artistNames) : null;
   candidate.filenameTitle = named?.title ?? listed.title;
-  if (named?.artist && !candidate.artists.length) candidate.artists = [named.artist];
-  if (!candidate.trackNumber) Object.assign(candidate, listedPosition(listed, file));
+  const credit = named?.artist ? { artist: named.artist, matched: true } : {};
+  const { trackNumber, discNumber, artists } = combineEvidence(candidate, { ...listed, ...credit });
+  Object.assign(candidate, { trackNumber, discNumber });
+  if (artistNames) candidate.artists = artists;
   return candidate;
 }
 
@@ -98,7 +99,11 @@ function normalizeSourceCandidates<Raw extends RawSearchResult>(
       if (isNormalizedCandidate(entry)) return entry;
       const file = getPathParts(entry.file || entry.path || entry.filename).join("/");
       const listed = file
-        ? parseListingTitle(file, { album: request.albumName, titles: listedTitles(request) })
+        ? parseListingTitle(file, {
+            album: request.albumName,
+            titles: listedTitles(request),
+            artists: knownArtistNames,
+          })
         : null;
       const candidate = normalizeCandidate(source, entry, {
         capabilities:
@@ -106,7 +111,7 @@ function normalizeSourceCandidates<Raw extends RawSearchResult>(
       });
       if (!candidate || !listed) return candidate;
       const artistNames = capabilities.filename && !entry.title ? knownArtistNames : null;
-      return withListedName(candidate, listed, file, artistNames);
+      return withListedName(candidate, listed, artistNames);
     })
     .filter((entry): entry is NormalizedCandidate<Raw> => Boolean(entry));
 }

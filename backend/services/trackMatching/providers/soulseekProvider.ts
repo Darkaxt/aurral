@@ -13,7 +13,7 @@ import {
   type CandidateTrack,
   type RawCandidate,
 } from "../candidateNormalizer.ts";
-import { listedPosition, parseListingTitle } from "../listingName.ts";
+import { combineEvidence, parseListingTitle } from "../listingName.ts";
 import type { SearchTrackRequest } from "../trackIdentity.ts";
 import { getNormalizedText } from "../../providers/metadataRanking.ts";
 import {
@@ -91,6 +91,7 @@ function prepareSoulseekRequest(
     listing: {
       album: request.albumName,
       titles: [request.trackName, ...(request.titleAliases || []), ...titles],
+      artists: names,
     },
     normalizedTrackName: getNormalizedText(request.trackName),
     normalizedAlbumName,
@@ -305,24 +306,18 @@ function parseFilenameArtistTitle(baseName: string, prepared: PreparedSoulseekRe
   return null;
 }
 
-// minipc fork: the shared reading gives title and position; this one adds the artist, and reads
+// minipc fork: the shared reading gives title, artist and position; the parse above only reads
 // "Artist - Title" names that hold no wanted title.
 function parseFilename(file: string, prepared: PreparedSoulseekRequest): ParsedSoulseekFilename {
-  const baseName = getFileBaseName(file);
-  const listed = parseListingTitle(file, prepared.listing);
-  const position = listedPosition(listed, file);
-  const named = listed.titleOnly ? null : parseFilenameArtistTitle(baseName, prepared);
-  if (named && !listed.wanted) {
-    const trackNumber = named.trackNumber ?? position.trackNumber;
-    return { ...named, ...position, trackNumber };
+  const { title, ...listed } = parseListingTitle(file, prepared.listing);
+  const named = listed.wanted ? null : parseFilenameArtistTitle(getFileBaseName(file), prepared);
+  if (named) {
+    if (named.trackNumber == null) return { ...listed, ...named, trackNumber: listed.trackNumber };
+    return { ...listed, ...named, copyNumber: false };
   }
-  if (!listed.title) return null;
-  return {
-    artist: named?.artist ?? null,
-    matched: named?.matched ?? false,
-    title: listed.title,
-    ...position,
-  };
+  if (!title) return null;
+  const anyArtist = prepared.normalizedArtistSet.size === 0 && Boolean(listed.artist);
+  return { ...listed, title, matched: listed.matched || anyArtist };
 }
 
 function readAdvertisedDurationMs(item: SlskdFile) {
@@ -330,13 +325,9 @@ function readAdvertisedDurationMs(item: SlskdFile) {
   return Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) : null;
 }
 
-type ParsedSoulseekFilename = {
-  artist: string | null;
-  title: string;
-  matched: boolean;
-  trackNumber: number | null;
-  discNumber: number | null;
-} | null;
+type ParsedSoulseekFilename =
+  | (Omit<ReturnType<typeof parseListingTitle>, "title"> & { title: string })
+  | null;
 
 function enrichSoulseekCandidate<File extends SlskdFile>(
   candidate: CandidateTrack<File>,
@@ -349,13 +340,8 @@ function enrichSoulseekCandidate<File extends SlskdFile>(
   // one.
   if (parsed) {
     if (parsed.title) candidate.filenameTitle = parsed.title;
-    if (parsed.artist && parsed.matched && !candidate.artists.length) {
-      candidate.artists = [parsed.artist];
-    }
-    if (parsed.trackNumber != null && !candidate.trackNumber) {
-      candidate.trackNumber = parsed.trackNumber;
-      candidate.discNumber ||= parsed.discNumber;
-    }
+    const { trackNumber, discNumber, artists } = combineEvidence(candidate, parsed);
+    Object.assign(candidate, { trackNumber, discNumber, artists });
   }
   const sizeBytes = Number(item.size);
   if (sizeBytes > 0) candidate.sizeBytes = sizeBytes;

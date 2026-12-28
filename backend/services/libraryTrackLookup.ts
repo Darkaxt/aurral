@@ -995,6 +995,7 @@ function matchesCopyRecording(
     fileNameTitle: parseListingTitle(file.path, {
       album: album.title,
       titles: [wantedForMatch.trackName],
+      artists: names,
     }).title,
     path: file.path,
   };

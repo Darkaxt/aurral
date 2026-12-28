@@ -7,18 +7,17 @@ import {
 } from "./downloadJobs/trackSearchQueries.ts";
 import { getFileName, splitSceneArtistTitle } from "./trackMatching/candidateNormalizer.ts";
 import { MATCH_POLICY, normalizeMatchText } from "./trackMatching/nativeMatcher.ts";
-import { parseListingTitle } from "./trackMatching/listingName.ts";
+import {
+  combineEvidence,
+  manifestArtists,
+  parseListingTitle,
+} from "./trackMatching/listingName.ts";
 import {
   getAdvertisedQualityRank,
   isAdvertisedQualityEligible,
   normalizeQualityProfile,
 } from "./qualityProfileModel.ts";
-import {
-  manifestIndexFor,
-  mapRequest,
-  type ReleaseManifest,
-  type ReleaseManifestTrack,
-} from "./releaseManifest.ts";
+import { manifestIndexFor, mapRequest, type ReleaseManifest } from "./releaseManifest.ts";
 import { judgeRelease, judgeReleaseExact, releaseHolds } from "./trackMatching/releaseJudge.ts";
 import {
   coreAlbumTitle,
@@ -57,19 +56,7 @@ const preparedManifestSearches = new WeakMap<ReleaseManifest, PreparedManifestSe
 function prepareManifestSearch(manifest: ReleaseManifest): PreparedManifestSearch {
   let prepared = preparedManifestSearches.get(manifest);
   if (!prepared) {
-    const names = [
-      ...new Set(
-        [
-          ...manifest.artistNames,
-          ...manifest.tracks.flatMap((track: ReleaseManifestTrack) => [
-            ...track.artists,
-            ...track.artistAliases,
-          ]),
-        ]
-          .map((name) => String(name || "").trim())
-          .filter(Boolean),
-      ),
-    ];
+    const names = manifestArtists(manifest);
     prepared = {
       albumName: normalizeMatchText(coreAlbumTitle(manifest.title)),
       names,
@@ -178,10 +165,15 @@ function parseUnderscoreListingPrefix(rawTitle: string, manifest: ReleaseManifes
   return { title: (match[3] ?? "").trim(), trackNumber, discNumber };
 }
 
-function parseFolderListingTitle(file: string | null | undefined, manifest: ReleaseManifest) {
+function parseFolderListingTitle(
+  file: string | null | undefined,
+  manifest: ReleaseManifest,
+  artists: string[],
+) {
   const parsed = parseListingTitle(file, {
     album: manifest.title,
     titles: manifest.tracks.map((track) => track.title),
+    artists,
   });
   const base = getFileName(file)
     .replace(/\.[^.]+$/u, "")
@@ -189,7 +181,8 @@ function parseFolderListingTitle(file: string | null | undefined, manifest: Rele
   const underscore = base ? parseUnderscoreListingPrefix(base, manifest) : null;
   if (!underscore || parsed.wanted) return parsed;
   return {
-    wanted: false,
+    ...parsed,
+    copyNumber: false,
     title: underscore.title,
     trackNumber: underscore.trackNumber,
     discNumber: underscore.discNumber ?? parsed.discNumber,
@@ -204,18 +197,20 @@ function soulseekFile(
   artistFromFolder: string | null,
   manifest: ReleaseManifest,
 ) {
-  const parsed = parseFolderListingTitle(item.file, manifest);
+  const parsed = parseFolderListingTitle(item.file, manifest, prepared.names);
   const { title, artist } = parsed.wanted
-    ? { title: parsed.title, artist: null }
+    ? { title: parsed.title, artist: parsed.artist }
     : splitSoulseekTitleArtist(parsed.title || "", prepared, manifest.compilation);
+  const matched = parsed.matched || !parsed.wanted;
+  const named = combineEvidence({}, { ...parsed, artist, matched }, { wholeFolder: true });
   const seconds = Number(item.length);
   return {
     title,
-    artists: [artist || artistFromFolder].filter(Boolean),
+    artists: named.artists.length ? named.artists : [artistFromFolder].filter(Boolean),
     durationMs: Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) : null,
     sizeBytes: Number(item.size) || null,
-    trackNumber: parsed.trackNumber,
-    discNumber: parsed.discNumber || null,
+    trackNumber: named.trackNumber,
+    discNumber: named.discNumber,
     path: item.file,
     filename: getFileName(item.file),
     raw: item,
