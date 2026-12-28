@@ -179,7 +179,7 @@ export async function getArtistTagLists(
 
 export const getArtistTopTracks = async (
   artist: MusicArtistRef,
-  { limit = 25 }: { limit?: number } = {},
+  { limit = 25, health }: { limit?: number; health?: SourceHealth } = {},
 ) => {
   const mbid = normalizeMbid(artist.mbid);
   const known = mbid ? await getArtistByMbid(mbid).catch(() => null) : null;
@@ -197,5 +197,8 @@ export const getArtistTopTracks = async (
   const name = text(artist.name) || text(known?.name);
   if (!name) return [];
   const deezerArtistId = getLinkedDeezerArtistId(known?.links);
-  return deezerGetArtistTopTrackList(name, { limit, deezerArtistId }).catch(() => []);
+  return deezerGetArtistTopTrackList(name, { limit, deezerArtistId }).catch(() => {
+    recordHealth(health, false);
+    return [];
+  });
 };

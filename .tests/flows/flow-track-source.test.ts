@@ -136,6 +136,36 @@ test("a source can fill the whole flow when another source comes up empty", asyn
   assert.equal(plan.primaryTracks.length, 30);
 });
 
+test("a plan fails when every source in the flow failed, and not when one only came up empty", async () => {
+  const source = new FlowTrackSource();
+  source._getLibraryArtistKeySet = async () => new Set<string>();
+  source.getDiscoverTracks = async () => {
+    throw new Error("Recommendations unavailable");
+  };
+  source.getMixTracks = async () => {
+    throw new Error("Library unavailable");
+  };
+  const plan = () => source.buildFlowRunPlan({ size: 2, mix: { discover: 1, mix: 1 } });
+
+  await assert.rejects(plan(), /Every source of this flow failed/);
+
+  source.getMixTracks = async () => [];
+  assert.deepEqual(await plan(), { primaryTracks: [] });
+});
+
+test("a source fails when no artist's tracks could be loaded, and not when they have none", async () => {
+  const source = new FlowTrackSource();
+  source._getLibraryArtistKeySet = async () => new Set<string>();
+  source._getRecommendations = () => [{ name: "Offline Band", matchPercent: 90 }];
+  const plan = () => source.buildFlowRunPlan({ size: 1, mix: { discover: 1 } });
+  vi.mocked(globalThis.fetch).mockRejectedValue(new TypeError("fetch failed"));
+
+  await assert.rejects(plan(), /Every source of this flow failed/);
+
+  vi.mocked(globalThis.fetch).mockImplementation(async (input) => respond(new URL(String(input))));
+  assert.deepEqual(await plan(), { primaryTracks: [] });
+});
+
 test("Library can fill a large flow on its own", async () => {
   const source = new FlowTrackSource();
   source._getLibraryArtists = () =>

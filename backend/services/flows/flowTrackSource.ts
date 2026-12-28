@@ -285,9 +285,11 @@ export class FlowTrackSource {
     name: string,
     mbid: string | null,
   ): Promise<ArtistTopTrack[]> {
+    const health = { success: 0, failure: 0 };
     const promise = musicData
-      .getArtistTopTracks({ name, mbid }, { limit: 25 })
+      .getArtistTopTracks({ name, mbid }, { limit: 25, health })
       .then((trackList) => {
+        if (health.failure > 0) throw new Error(`Could not load top tracks for ${name || mbid}`);
         this.artistTopTracksCache.set(cacheKey, {
           trackList,
           expiresAt: Date.now() + ARTIST_TOP_TRACKS_CACHE_TTL_MS,
@@ -297,9 +299,9 @@ export class FlowTrackSource {
     this.artistTopTracksCache.set(cacheKey, { promise });
     try {
       return await promise;
-    } catch {
+    } catch (error) {
       this.artistTopTracksCache.delete(cacheKey);
-      return [];
+      throw error;
     }
   }
 
@@ -643,7 +645,7 @@ export class FlowTrackSource {
         : byTitle.get(this._releaseKey(track.albumName));
     const isOwned = (title: string) => owned?.ownedTitles.has(title.trim().toLowerCase()) === true;
     const hit = this._pickTrackFromRanges(
-      await this._getArtistTopTrackList(artistName, artistMbid),
+      await this._getArtistTopTrackList(artistName, artistMbid).catch(() => []),
       this._deepDiveRanges(deepDive),
       (track) => Boolean(releaseFor(track)) && !isOwned(track.name),
     );
@@ -730,6 +732,8 @@ export class FlowTrackSource {
     const tracks: FlowTrackEntry[] = [];
     const seenArtistKeys = new Set<string>();
     let cursor = 0;
+    let answered = 0;
+    let failure: unknown = null;
     while (tracks.length < limit && cursor < end) {
       const { batch, nextCursor } = this._takeHarvestBatch(
         artists,
@@ -742,7 +746,16 @@ export class FlowTrackSource {
       const eligible = await this._keepByTags(batch, filters, blockedTags);
       const entries = await Promise.all(
         eligible.map(async ({ artist, name }) => {
-          const picked = await pick(artist, name).catch(() => null);
+          const picked = await pick(artist, name).then(
+            (track) => {
+              answered += 1;
+              return track;
+            },
+            (error: unknown) => {
+              failure = error;
+              return null;
+            },
+          );
           return picked
             ? this._buildTrackEntry({
                 artistMbid: artistMbidOf(artist),
@@ -757,6 +770,7 @@ export class FlowTrackSource {
         if (entry && tracks.length < limit) tracks.push(entry);
       }
     }
+    if (failure && answered === 0) throw failure;
     return tracks;
   }
 
@@ -858,6 +872,7 @@ export class FlowTrackSource {
         this.getFocusTracks(limit, flow, { ...base, excludeArtistKeys: outsideLibrary }),
       newReleases: (limit) => this.getNewReleaseTracks(limit, { ...base, excludeArtistKeys }),
     };
+    const failures: unknown[] = [];
     const harvested = await Promise.all(
       FLOW_SOURCES.map(async (source) => {
         if (sourceTargets[source] <= 0) return [];
@@ -866,6 +881,7 @@ export class FlowTrackSource {
             Math.max(targetSize, this._harvestLimitFor(sourceTargets[source])),
           );
         } catch (error) {
+          failures.push(error);
           logger.warn(
             "flows",
             `Skipped the ${source} source for flow ${flow.id || "preview"}: ${asAppError(error)?.message}`,
@@ -874,6 +890,15 @@ export class FlowTrackSource {
         }
       }),
     );
+    // An empty plan would replace the flow's current tracks.
+    if (
+      failures.length > 0 &&
+      failures.length === FLOW_SOURCES.filter((source) => sourceTargets[source] > 0).length
+    ) {
+      throw new Error(`Every source of this flow failed: ${asAppError(failures[0])?.message}`, {
+        cause: failures[0],
+      });
+    }
     const candidateMap: Record<FlowSource, FlowTrackEntry[]> = {
       discover: [],
       mix: [],
