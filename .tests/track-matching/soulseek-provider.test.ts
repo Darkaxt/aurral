@@ -296,6 +296,33 @@ test("falls back to a valid track outside the album folder when the album folder
   );
 });
 
+test("accepts an exact filename title that contains a dash", async () => {
+  const evaluation = await evaluate(
+    [
+      result({
+        user: "dashUser",
+        file: "Composer\\Soundtrack (2020)\\01 - Beyond the Forgotten Mountains - Night.flac",
+      }),
+    ],
+    {
+      artistName: "Composer",
+      trackName: "Beyond the Forgotten Mountains - Night",
+      albumName: "Soundtrack",
+      releaseYear: "2020",
+      artistAliases: [],
+      albumTrackCount: 1,
+      albumTrackTitles: ["Beyond the Forgotten Mountains - Night"],
+      trackNumber: 1,
+    },
+  );
+  const usable = usableEvaluationEntries(evaluation);
+  assert.ok(usable.length > 0);
+  assert.match(
+    String(requireFixture(requireFixture(usable[0]).candidate).raw.file),
+    /01 - Beyond the Forgotten Mountains - Night\.flac$/,
+  );
+});
+
 test("a compilation track is found in its own artist's folders, never vouched for by a Various Artists folder", async () => {
   const evaluation = await evaluate(
     [

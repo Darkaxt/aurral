@@ -38,6 +38,7 @@ type SoulseekOptions = {
 
 type PreparedSoulseekRequest = {
   normalizedAlbumName: string;
+  normalizedTrackName: string;
   hasAlbumContext: boolean;
   ambiguousTitleAlbum: boolean;
   titleIsAlbum: boolean;
@@ -79,13 +80,14 @@ function prepareSoulseekRequest(
 ): PreparedSoulseekRequest {
   const albumName = stripReleaseTypeSuffix(request.albumName);
   const normalizedAlbumName = getNormalizedText(albumName);
-  const titleIsAlbum =
-    Boolean(normalizedAlbumName) && normalizedAlbumName === getNormalizedText(request.trackName);
+  const normalizedTrackName = getNormalizedText(request.trackName);
+  const titleIsAlbum = Boolean(normalizedAlbumName) && normalizedAlbumName === normalizedTrackName;
   const names = artistNames(request);
   const normalizedArtistNames = names.map(getNormalizedText).filter(Boolean);
   const titles = Array.isArray(request.albumTrackTitles) ? request.albumTrackTitles : [];
   return {
     normalizedAlbumName,
+    normalizedTrackName,
     titleIsAlbum,
     upgrade,
     hasAlbumContext: Boolean(albumName),
@@ -261,6 +263,20 @@ function extractLeadingTrackPrefix(raw: string) {
   };
 }
 
+function isExactWantedTitle(withoutNumber: string, prepared: PreparedSoulseekRequest) {
+  return Boolean(
+    prepared.normalizedTrackName &&
+    withoutNumber &&
+    getNormalizedText(withoutNumber) === prepared.normalizedTrackName,
+  );
+}
+
+function isKnownSoulseekArtist(name: string, prepared: PreparedSoulseekRequest) {
+  return prepared.normalizedArtistSet.size === 0
+    ? !isNumericSegment(name)
+    : prepared.normalizedArtistSet.has(artistLabel(name));
+}
+
 // Parses "Artist - Title" file names. When a leading track number is
 // consumed, that number is returned so the candidate can carry the track
 // number. A parsed artist that does not match the request is kept as
@@ -271,18 +287,31 @@ function parseFilenameArtistTitle(baseName: string, prepared: PreparedSoulseekRe
   const { leadingTrackNumber, withoutNumber } = extractLeadingTrackPrefix(raw);
   const scene = splitSceneArtistTitle(withoutNumber, prepared.artistNames);
   if (scene) return { ...scene, matched: true, trackNumber: leadingTrackNumber };
-  const isKnownArtist = (name: string) =>
-    prepared.normalizedArtistSet.size === 0
-      ? !isNumericSegment(name)
-      : prepared.normalizedArtistSet.has(artistLabel(name));
   const withoutNumberParse = withoutNumber !== raw ? splitArtistTitlePair(withoutNumber) : null;
-  if (withoutNumberParse && isKnownArtist(withoutNumberParse.artist)) {
+  if (withoutNumberParse && isKnownSoulseekArtist(withoutNumberParse.artist, prepared)) {
     return { ...withoutNumberParse, matched: true, trackNumber: leadingTrackNumber };
   }
   const fullParse = splitArtistTitlePair(raw);
-  if (fullParse && isKnownArtist(fullParse.artist)) {
+  if (fullParse && isKnownSoulseekArtist(fullParse.artist, prepared)) {
     return { ...fullParse, matched: true, trackNumber: null };
   }
+  if (isExactWantedTitle(withoutNumber, prepared)) {
+    return { artist: null, title: withoutNumber, matched: false, trackNumber: leadingTrackNumber };
+  }
+  return parseUnmatchedFilenameArtistTitle(
+    withoutNumberParse,
+    fullParse,
+    leadingTrackNumber,
+    withoutNumber,
+  );
+}
+
+function parseUnmatchedFilenameArtistTitle(
+  withoutNumberParse: ReturnType<typeof splitArtistTitlePair>,
+  fullParse: ReturnType<typeof splitArtistTitlePair>,
+  leadingTrackNumber: number | null,
+  withoutNumber: string,
+) {
   if (withoutNumberParse) {
     return { ...withoutNumberParse, matched: false, trackNumber: leadingTrackNumber };
   }
