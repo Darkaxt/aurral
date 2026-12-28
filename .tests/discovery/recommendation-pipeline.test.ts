@@ -43,6 +43,32 @@ test("buildDiscoverySeedList prefers listening-history weight when the same arti
   assert.equal(seeds[1]?.source, "koito");
 });
 
+test("buildDiscoverySeedList keeps same-named artists with different MBIDs separate", () => {
+  const seeds = buildDiscoverySeedList({
+    libraryArtists: [
+      {
+        mbid: "11111111-1111-1111-1111-111111111111",
+        artistName: "Nirvana",
+        source: "library",
+      },
+    ],
+    historyArtists: [
+      {
+        mbid: "22222222-2222-2222-2222-222222222222",
+        artistName: "Nirvana",
+        source: "listenbrainz",
+        playcount: 50,
+      },
+    ],
+  });
+
+  assert.equal(seeds.length, 2);
+  assert.deepEqual(seeds.map((seed) => seed.mbid).sort(), [
+    "11111111-1111-1111-1111-111111111111",
+    "22222222-2222-2222-2222-222222222222",
+  ]);
+});
+
 test("recommendation candidates aggregate across multiple seeds", () => {
   const accumulator = new Map();
   const existingArtistKeys = new Set<string>();

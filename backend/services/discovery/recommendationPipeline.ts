@@ -447,7 +447,13 @@ export const buildDiscoverySeedList = ({
     const parsed = parseSeedArtist(combined[index], index);
     if (!parsed) continue;
 
-    const existing = parsed.identityKeys.map((key) => seedsByKey.get(key)).find(Boolean);
+    const existing = parsed.identityKeys
+      .map((key) => seedsByKey.get(key))
+      .find(
+        (candidate): candidate is DiscoverySeed =>
+          candidate !== undefined &&
+          (!candidate.mbid || !parsed.mbid || candidate.mbid === parsed.mbid),
+      );
     if (existing) {
       mergeSeedIntoExisting(existing, parsed, seedsByKey);
       continue;
@@ -463,7 +469,9 @@ export const buildDiscoverySeedList = ({
       affinityWeight: Math.max(parsed.weight, parsed.affinityInput || parsed.weight),
       profileBucket: parsed.profileBucket,
     };
-    parsed.identityKeys.forEach((key) => seedsByKey.set(key, seed));
+    parsed.identityKeys.forEach((key) => {
+      if (!seedsByKey.has(key)) seedsByKey.set(key, seed);
+    });
     seeds.push(seed);
   }
 
