@@ -223,6 +223,28 @@ test.each(outageFlows)(
   },
 );
 
+test("Focus fails when one artist's lookup failed and the other artists' matches are all in the Library", async () => {
+  const source = new FlowTrackSource();
+  source._getLibraryArtistKeySet = async () => new Set([source._artistKey("Owned Band")]);
+  let answers = false;
+  source._getSimilarArtists = async (seed) => {
+    if (seed === "Silent Seed" && !answers) throw new Error("fetch failed");
+    return seed === "Silent Seed"
+      ? []
+      : [{ name: "Owned Band", mbid: null, match: 0, image: null }];
+  };
+  const plan = () =>
+    source.buildFlowRunPlan({
+      size: 1,
+      mix: { focus: 1 },
+      relatedArtists: ["Silent Seed", "Known Seed"],
+    });
+  await assert.rejects(plan(), /This flow's sources failed: fetch failed/);
+
+  answers = true;
+  assert.deepEqual(await plan(), { primaryTracks: [] });
+});
+
 test("Library can fill a large flow on its own", async () => {
   const source = new FlowTrackSource();
   source._getLibraryArtists = () =>

@@ -1083,9 +1083,13 @@ export class FlowTrackSource {
     );
   }
 
-  async _buildFocusArtistPool(seeds: string[], limit: number, filters: FlowFilters) {
+  async _buildFocusArtistPool(
+    seeds: string[],
+    limit: number,
+    filters: FlowFilters,
+    lookups = lookupFailures(),
+  ) {
     const perGroup = Math.min(150, Math.max(limit * 6, 60));
-    const lookups = lookupFailures();
     const groups = await Promise.all([
       ...seeds.map(async (seed) => ({
         reason: `Similar to ${seed}`,
@@ -1096,7 +1100,6 @@ export class FlowTrackSource {
         artists: await this._getTagArtists(tag, perGroup).catch(lookups.none),
       })),
     ]);
-    lookups.throwIf(groups.every((group) => group.artists.length === 0));
     const ranked: { artist: HarvestArtist; score: number; groups: Set<number> }[] = [];
     const byKey = new Map<string, (typeof ranked)[number]>();
     const deepest = Math.max(0, ...groups.map((group) => group.artists.length));
@@ -1141,13 +1144,16 @@ export class FlowTrackSource {
         : []),
     ]);
     if (limit <= 0 || (filters.tags.size === 0 && seeds.length === 0)) return [];
-    const pool = await this._buildFocusArtistPool(seeds, limit, filters);
-    return this._harvestArtists(lastRunLast(pool, lastRunArtistKeys), limit, {
+    const lookups = lookupFailures();
+    const pool = await this._buildFocusArtistPool(seeds, limit, filters, lookups);
+    const tracks = await this._harvestArtists(lastRunLast(pool, lastRunArtistKeys), limit, {
       filters,
       excludeArtistKeys,
       blockedTags,
       pick: (artist, name) => this._pickTrack(name, filters, deepDive, null, artistMbidOf(artist)),
     });
+    lookups.throwIf(tracks.length === 0);
+    return tracks;
   }
 
   _firstDefined(...values: unknown[]) {
