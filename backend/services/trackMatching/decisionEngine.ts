@@ -1,6 +1,7 @@
 import { buildTrackRequest, recordingRequest, type SearchTrackRequest } from "./trackIdentity.ts";
 import {
   getCapabilities,
+  getFileBaseName,
   normalizeCandidate,
   type CandidateTrack,
   type RawCandidate,
@@ -14,6 +15,7 @@ import {
   MATCH_POLICY,
   parseListingTitle,
   prepareRecordingRequest,
+  readWantedTitle,
 } from "./nativeMatcher.ts";
 import {
   isRequestedYoutubeAlbum,
@@ -55,6 +57,11 @@ function isNormalizedCandidate<Raw extends RawSearchResult>(
   return Boolean(entry?.source);
 }
 
+const requestTitles = (request: SearchTrackRequest) => [
+  request.trackName,
+  ...(request.titleAliases || []),
+];
+
 function normalizeSourceCandidates<Raw extends RawSearchResult>(
   source: string | undefined,
   candidates: SearchResult<Raw>[],
@@ -71,7 +78,14 @@ function normalizeSourceCandidates<Raw extends RawSearchResult>(
         : normalizeCandidate(source, entry, {
             capabilities:
               entry.song === true ? { ...capabilities, structuredArtist: true } : capabilities,
-            parseFilename: Boolean(capabilities.filename && !entry.title),
+            parseFilename: Boolean(
+              capabilities.filename &&
+              !entry.title &&
+              !readWantedTitle(
+                getFileBaseName(entry.file || entry.path || entry.filename),
+                requestTitles(request),
+              ),
+            ),
             knownArtistNames,
           }),
     )
@@ -117,12 +131,14 @@ function matcherCandidate(
 ) {
   if (candidate.source === "ytdlp" && !isYoutubeSong(candidate))
     return youtubeMatcherCandidate(candidate, request);
+  const titles = requestTitles(request);
   const title =
+    readWantedTitle(candidate.filenameTitle, titles)?.title ||
     candidate.filenameTitle ||
-    (candidate.path
-      ? parseListingTitle(candidate.path, { titles: [request.trackName] }).title
-      : null) ||
-    candidate.cleanedTitle ||
+    (candidate.path ? parseListingTitle(candidate.path, { titles }).title : null) ||
+    (readWantedTitle(candidate.title, titles)?.trackNumber === null
+      ? candidate.title
+      : candidate.cleanedTitle) ||
     candidate.title;
   return {
     ...candidate,

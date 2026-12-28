@@ -5,6 +5,7 @@ import {
   isSameAlbumTitle,
   MATCH_POLICY,
   normalizeMatchText,
+  readWantedTitle,
   titleSimilarity,
 } from "./nativeMatcher.ts";
 import type { SearchTrackRequest } from "./trackIdentity.ts";
@@ -55,7 +56,12 @@ export function parseYoutubeTitle(
   const cleaned = stripPromoDescriptors(raw.replace(/[「『]([^」』]+)[」』]/gu, " - $1 - ")) || raw;
   const segments = cleaned
     .split(/\s+\|\s+/u)
-    .flatMap((part) => splitArtistTitleSegments(part) || [part])
+    .flatMap((part) =>
+      // minipc fork: the wanted title with a dash in it stays whole.
+      readWantedTitle(part, [requestedTitle])?.trackNumber === null
+        ? [part]
+        : splitArtistTitleSegments(part) || [part],
+    )
     .map((segment) => segment.trim())
     .filter((segment) => segment && !isPromoGroup(segment));
   if (segments.length === 0) return { title: cleaned, versionTitle: cleaned, artist: null };
@@ -112,7 +118,13 @@ export function readYoutubeFile(
   const credited = tagArtists
     .map(channelArtistName)
     .filter((name) => upload.channelArtist || !uploader || normalizeMatchText(name) !== uploader)
-    .filter((name) => titleSimilarity(requestedTitle, name) < 1);
+    .filter((name) => titleSimilarity(requestedTitle, name) < 1)
+    // minipc fork: yt-dlp split the wanted title itself, so this is no artist.
+    .filter(
+      (name) =>
+        readWantedTitle(`${name} - ${stripPromoDescriptors(tagTitle)}`, [requestedTitle])
+          ?.trackNumber !== null,
+    );
   const tagFromVideoTitle =
     !videoTitle || normalizeMatchText(videoTitle).includes(normalizeMatchText(tagTitle));
   const title =
@@ -125,7 +137,9 @@ export function readYoutubeFile(
   return {
     title,
     versionTitle: [fromTags.versionTitle, fromVideo?.versionTitle].filter(Boolean).join(" "),
-    artists: credited.length ? credited : [fromVideo?.artist].filter(Boolean),
+    artists: credited.length
+      ? credited
+      : [fromVideo?.artist || upload.channelArtist].filter(Boolean),
     officialAudio: upload.officialAudio,
   };
 }

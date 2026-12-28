@@ -13,6 +13,7 @@ import {
   type CandidateTrack,
   type RawCandidate,
 } from "../candidateNormalizer.ts";
+import { readWantedTitle } from "../nativeMatcher.ts";
 import type { SearchTrackRequest } from "../trackIdentity.ts";
 import { getNormalizedText } from "../../providers/metadataRanking.ts";
 import {
@@ -37,6 +38,7 @@ type SoulseekOptions = {
 };
 
 type PreparedSoulseekRequest = {
+  wantedTitles: (string | null | undefined)[];
   normalizedTrackName: string;
   normalizedAlbumName: string;
   hasAlbumContext: boolean;
@@ -86,6 +88,7 @@ function prepareSoulseekRequest(
   const normalizedArtistNames = names.map(getNormalizedText).filter(Boolean);
   const titles = Array.isArray(request.albumTrackTitles) ? request.albumTrackTitles : [];
   return {
+    wantedTitles: [request.trackName, ...(request.titleAliases || []), ...titles],
     normalizedTrackName: getNormalizedText(request.trackName),
     normalizedAlbumName,
     titleIsAlbum,
@@ -299,20 +302,18 @@ function parseFilenameArtistTitle(baseName: string, prepared: PreparedSoulseekRe
   return null;
 }
 
-// minipc fork: a file named exactly like the wanted song names no artist, also when the title
-// has a dash or a number in it.
 function parseFilename(
   baseName: string,
   prepared: PreparedSoulseekRequest,
 ): ParsedSoulseekFilename {
-  const wanted = prepared.normalizedTrackName;
-  const raw = baseName.trim();
-  if (wanted && getNormalizedText(raw) === wanted)
-    return { artist: null, title: raw, matched: false, trackNumber: null };
-  const { leadingTrackNumber, withoutNumber } = extractLeadingTrackPrefix(raw);
-  if (wanted && getNormalizedText(withoutNumber) === wanted)
-    return { artist: null, title: withoutNumber, matched: false, trackNumber: leadingTrackNumber };
-  return parseFilenameArtistTitle(baseName, prepared);
+  const wanted = readWantedTitle(baseName, prepared.wantedTitles);
+  if (wanted)
+    return { artist: null, title: wanted.title, matched: false, trackNumber: wanted.trackNumber };
+  const parsed = parseFilenameArtistTitle(baseName, prepared);
+  // "Artist - 03 - Title"
+  const rest = readWantedTitle(parsed?.title, prepared.wantedTitles);
+  if (!parsed || !rest) return parsed;
+  return { ...parsed, title: rest.title, trackNumber: parsed.trackNumber ?? rest.trackNumber };
 }
 
 function readAdvertisedDurationMs(item: SlskdFile) {

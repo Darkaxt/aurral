@@ -773,7 +773,7 @@ async function findVideo(artist: string, title: string) {
 }
 
 function cleanShelfVideoTitle(rawTitle: string, artist: string) {
-  const parsed = parseYoutubeTitle(rawTitle, [artist], rawTitle);
+  const parsed = parseYoutubeTitle(rawTitle, [artist], null);
   const cleaned = parsed.title.trim();
   return cleaned || rawTitle.trim();
 }

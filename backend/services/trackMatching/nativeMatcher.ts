@@ -157,29 +157,48 @@ function matchListingTitlePattern(base: string) {
   return null;
 }
 
-// minipc fork: a name that is one of the wanted titles, alone or after a track number, is read
-// whole. The patterns above would take a number inside the title for the track number.
-function matchWantedTitle(base: string, titles: readonly (string | null | undefined)[]) {
-  const wanted = new Set(titles.map(normalizeMatchText).filter(Boolean));
-  if (!wanted.size) return null;
-  if (wanted.has(normalizeMatchText(base)))
-    return { title: base, trackNumber: null, discNumber: null };
-  const numbered = /^(?:(\d{1,2})-)?(\d{1,3})(?:\s*[-._)\]]\s*|\s+)(.+)$/u.exec(base);
-  if (!numbered || !wanted.has(normalizeMatchText(numbered[3]))) return null;
+type WantedTitles = readonly (string | null | undefined)[];
+
+// Where a wanted title starts in a name that ends with it, the longest title first.
+function wantedTitleStart(name: string, titles: WantedTitles) {
+  const key = (title: string | null | undefined) => titleMatchText(spelledOut(title));
+  const wanted = new Set(titles.map(key).filter(Boolean));
+  if (!wanted.size) return -1;
+  if (wanted.has(key(name))) return 0;
+  for (const { index } of name.matchAll(/(?<=[\s\-._)\]])[^\s\-._)\]]/gu))
+    if (wanted.has(key(name.slice(index)))) return index;
+  return -1;
+}
+
+// minipc fork: the one rule for a name that is a wanted title, alone or after a track number. It
+// goes before any split at a dash: the title is whole, and its first part credits no artist.
+export function readWantedTitle(value: string | null | undefined, titles: WantedTitles) {
+  const name = String(value || "").trim();
+  const start = wantedTitleStart(name, titles);
+  if (start < 0) return null;
+  const number = /^(?:\[?(\d{1,2})[-.])?(\d{1,3})[\s\-._)\]]+$/u.exec(name.slice(0, start));
+  if (start > 0 && !number) return null;
   return {
-    title: (numbered[3] ?? "").trim(),
-    trackNumber: Number(numbered[2]),
-    discNumber: numbered[1] ? Number(numbered[1]) : null,
+    title: name.slice(start),
+    trackNumber: number ? Number(number[2]) : null,
+    discNumber: number?.[1] ? Number(number[1]) : null,
   };
+}
+
+// After an artist, a wanted title is hidden from the patterns, which would split it at its number.
+function matchListingTitle(base: string, titles: WantedTitles) {
+  const whole = readWantedTitle(base, titles);
+  if (whole) return whole;
+  const start = wantedTitleStart(base, titles);
+  if (start < 0) return matchListingTitlePattern(base);
+  const matched = matchListingTitlePattern(`${base.slice(0, start)}\0`);
+  return matched && { ...matched, title: matched.title.replace("\0", () => base.slice(start)) };
 }
 
 // The album, when known, keeps a folder named for it from reading as a disc.
 export function parseListingTitle(
   path: string | null | undefined,
-  {
-    album = null,
-    titles = [],
-  }: { album?: string | null; titles?: readonly (string | null | undefined)[] } = {},
+  { album = null, titles = [] }: { album?: string | null; titles?: WantedTitles } = {},
 ) {
   const segments = String(path || "").split(/[\\/]/);
   const base = (segments.at(-1) ?? "").replace(/\.[^.]+$/, "").trim();
@@ -198,7 +217,7 @@ export function parseListingTitle(
       ...listingDisc(segments, null, album),
     };
   }
-  const matched = matchWantedTitle(base, titles) ?? matchListingTitlePattern(base);
+  const matched = matchListingTitle(base, titles);
   if (matched) {
     return {
       title: matched.title,

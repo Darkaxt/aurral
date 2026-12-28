@@ -10,6 +10,7 @@ import {
   MATCH_POLICY,
   normalizeMatchText,
   parseListingTitle,
+  readWantedTitle,
 } from "./trackMatching/nativeMatcher.ts";
 import {
   getAdvertisedQualityRank,
@@ -145,8 +146,13 @@ function groupAlbumDiscFolders(groups: SoulseekFolder[], manifest: ReleaseManife
 function splitSoulseekTitleArtist(
   rawTitle: string,
   prepared: PreparedManifestSearch,
-  isCompilation: boolean,
+  manifest: ReleaseManifest,
 ) {
+  const wanted = readWantedTitle(
+    rawTitle,
+    manifest.tracks.map((track) => track.title),
+  );
+  if (wanted) return { title: wanted.title, artist: null };
   const scene = splitSceneArtistTitle(rawTitle, prepared.names);
   if (scene) return scene;
   let title = rawTitle;
@@ -158,7 +164,7 @@ function splitSoulseekTitleArtist(
       break;
     }
   }
-  if (isCompilation && !artist) {
+  if (manifest.compilation && !artist) {
     const credited = /^(.+?)\s+[-–—]\s+(.+)$/u.exec(title);
     if (credited) {
       artist = credited[1] ?? null;
@@ -207,11 +213,7 @@ function soulseekFile(
   manifest: ReleaseManifest,
 ) {
   const parsed = parseFolderListingTitle(item.file, manifest);
-  const { title, artist } = splitSoulseekTitleArtist(
-    parsed.title || "",
-    prepared,
-    manifest.compilation,
-  );
+  const { title, artist } = splitSoulseekTitleArtist(parsed.title || "", prepared, manifest);
   const seconds = Number(item.length);
   return {
     title,

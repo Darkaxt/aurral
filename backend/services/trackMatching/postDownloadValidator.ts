@@ -38,6 +38,7 @@ import {
   parseListingTitle,
   readIsrc,
   readRecordingMbid,
+  readWantedTitle,
   titleSimilarity,
   verifyDownloadedRecording,
 } from "./nativeMatcher.ts";
@@ -303,12 +304,12 @@ function resolveCandidateFilenameTitle(
   requestedArtists: string[],
   hasYtdlpIdFilename: boolean,
 ) {
-  const listedTitle = parseListingTitle(actualFilename, {
-    titles: [trackRequest.trackName],
-  }).title;
+  const titles = [trackRequest.trackName, ...trackRequest.titleAliases];
+  const listedTitle = parseListingTitle(actualFilename, { titles }).title;
   // "Artist [Album] 08 - Title" names more than the artist before the title,
   // so the last part counts when it is closer to the requested title.
   const filenameTitle =
+    readWantedTitle(listedTitle, titles)?.title ||
     parseFilenameArtistTitle(listedTitle, requestedArtists).title ||
     [listedTitle, claimedTitle(listedTitle)]
       .filter((option): option is string => Boolean(option))
