@@ -10,6 +10,7 @@ import { prowlarrClient } from "./prowlarrClient.ts";
 import { normalizeBaseUrl } from "./usenetClientCommon.ts";
 
 export const IMPORTED_TAG = "aurral-imported";
+export const REJECTED_TAG = "aurral-rejected";
 
 type QbittorrentConfig = Record<string, unknown> | null;
 
@@ -289,7 +290,10 @@ export class QbittorrentClient {
     );
     if (!existing) return false;
     await this.addTag(existing.hash, tag);
-    return true;
+    // minipc fork: the hourly clean-up deletes what carries either tag. It may have done so just
+    // before they came off, so only a torrent that is still listed counts as reused.
+    await this.removeTags(existing.hash, [IMPORTED_TAG, REJECTED_TAG]);
+    return (await this.carriedTags()).has(tag);
   }
 
   async torrents() {
@@ -360,6 +364,13 @@ export class QbittorrentClient {
     await this._request("/api/v2/torrents/addTags", {
       method: "POST",
       body: new URLSearchParams({ hashes: hash, tags: tag }),
+    });
+  }
+
+  async removeTags(hash: string, tags: string[]) {
+    await this._request("/api/v2/torrents/removeTags", {
+      method: "POST",
+      body: new URLSearchParams({ hashes: hash, tags: tags.join(",") }),
     });
   }
 

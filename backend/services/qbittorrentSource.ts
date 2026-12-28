@@ -25,7 +25,7 @@ import { prowlarrClient } from "./prowlarrClient.ts";
 import { orderAdvertisedQualityCandidates } from "./qualityProfileModel.ts";
 import { getQualityProfile } from "./qualityProfile.ts";
 import { logger } from "./logger.ts";
-import { IMPORTED_TAG, qbittorrentClient } from "./qbittorrentClient.ts";
+import { IMPORTED_TAG, REJECTED_TAG, qbittorrentClient } from "./qbittorrentClient.ts";
 import {
   isLifecycleEnabled,
   LIFECYCLE_SOURCE_REJECTED,
@@ -46,7 +46,6 @@ const STOPPED_STATES = new Set(["stoppedUP", "pausedUP"]);
 const METADATA_STOPPED_STATES = new Set(["stoppedDL", "pausedDL"]);
 const downloading = (torrent: { progress: number; state: string }) =>
   torrent.progress < 1 || BUSY_STATES.has(torrent.state);
-const REJECTED_TAG = "aurral-rejected";
 const STALL_SECONDS = 60 * 60;
 
 // `time_active` doesn't count time in qBittorrent's queue, so a queued torrent waits for a slot.

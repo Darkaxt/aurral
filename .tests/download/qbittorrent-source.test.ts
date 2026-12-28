@@ -84,6 +84,7 @@ async function startFake() {
     deletedTags: [] as string[],
     failTagDeletion: false,
     onAdd: (_tag: string) => {},
+    onClaim: () => {},
   };
   const rememberTags = (value: string) => {
     for (const tag of value.split(",").map((entry) => entry.trim()))
@@ -159,6 +160,18 @@ async function startFake() {
         const torrent = byHash(form.get("hashes"));
         rememberTags(String(form.get("tags") ?? ""));
         if (torrent) torrent.tags = [torrent.tags, form.get("tags")].filter(Boolean).join(", ");
+        fake.onClaim();
+        return response.end();
+      }
+      if (url.pathname === "/api/v2/torrents/removeTags") {
+        const form = new URLSearchParams(payload.toString());
+        const gone = String(form.get("tags")).split(",");
+        const torrent = byHash(form.get("hashes"));
+        if (torrent)
+          torrent.tags = torrent.tags
+            .split(", ")
+            .filter((tag) => !gone.includes(tag))
+            .join(", ");
         return response.end();
       }
       if (url.pathname === "/api/v2/torrents/tags") return json(response, fake.tagList);
@@ -430,13 +443,31 @@ test("a duplicate magnet or torrent file reuses a completed Aurral import", asyn
     fake.torrents = [fileTorrent, magnetTorrent];
     const magnet = `magnet:?xt=urn:btih:${hash}`;
     assert.equal(await qbittorrentClient.addTorrent({ magnet }, "aurral-new"), true);
-    assert.equal(magnetTorrent.tags, "music, aurral-imported, aurral-new");
+    assert.equal(magnetTorrent.tags, "music, aurral-new");
   }
 
   fake.duplicateStatus = 200;
   const file = Buffer.from("d4:infod4:name8:Lowlandsee");
   assert.equal(await qbittorrentClient.addTorrent({ file }, "aurral-file"), true);
-  assert.equal(fileTorrent.tags, "aurral-imported, aurral-file");
+  assert.equal(fileTorrent.tags, "aurral-file");
+});
+
+test("a reused import is out of the seeded clean-up's reach, and one it just deleted is not reused", async () => {
+  fake.duplicateStatus = 409;
+  const magnet = `magnet:?xt=urn:btih:${hexHash}`;
+  const reused = existingTorrent("aurral-imported, aurral-rejected");
+  reused.state = "pausedUP";
+  fake.torrents = [reused];
+  assert.equal(await qbittorrentClient.addTorrent({ magnet }, "aurral-new"), true);
+  await removeSeededTorrents();
+  assert.deepEqual(fake.torrents, [reused]);
+  assert.equal(reused.tags, "aurral-new");
+
+  fake.torrents = [existingTorrent("aurral-imported")];
+  fake.onClaim = () => {
+    fake.torrents = [];
+  };
+  assert.equal(await qbittorrentClient.addTorrent({ magnet }, "aurral-late"), false);
 });
 
 test("a duplicate never gives Aurral control of personal or unfinished torrents", async () => {
