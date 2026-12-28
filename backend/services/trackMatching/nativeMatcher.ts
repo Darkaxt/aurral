@@ -170,13 +170,18 @@ function wantedTitleStart(name: string, titles: WantedTitles) {
   return -1;
 }
 
-// minipc fork: the one rule for a name that is a wanted title, alone or after a track number. It
-// goes before any split at a dash: the title is whole, and its first part credits no artist.
+// minipc fork: the one rule for a name that is a wanted title. It goes before any split at a dash:
+// the title is whole, and its first part credits no artist.
+export const isWantedTitle = (title: string | null | undefined, titles: WantedTitles) =>
+  wantedTitleStart(String(title || "").trim(), titles) === 0;
+
+// The same after a track number. Only for a raw file name: in a parsed title the number is gone,
+// and the 7 of "03 - 7 Rings" belongs to the title.
 export function readWantedTitle(value: string | null | undefined, titles: WantedTitles) {
   const name = String(value || "").trim();
   const start = wantedTitleStart(name, titles);
   if (start < 0) return null;
-  const number = /^(?:\[?(\d{1,2})[-.])?(\d{1,3})[\s\-._)\]]+$/u.exec(name.slice(0, start));
+  const number = /^(?:\[?(\d{1,2})[-.](?=\d\d))?(\d{1,3})[\s\-._)\]]+$/u.exec(name.slice(0, start));
   if (start > 0 && !number) return null;
   return {
     title: name.slice(start),

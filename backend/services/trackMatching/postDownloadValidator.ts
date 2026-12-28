@@ -34,11 +34,11 @@ import {
   parseFilenameArtistTitle,
 } from "./candidateNormalizer.ts";
 import {
+  isWantedTitle,
   MATCH_POLICY,
   parseListingTitle,
   readIsrc,
   readRecordingMbid,
-  readWantedTitle,
   titleSimilarity,
   verifyDownloadedRecording,
 } from "./nativeMatcher.ts";
@@ -305,11 +305,13 @@ function resolveCandidateFilenameTitle(
   hasYtdlpIdFilename: boolean,
 ) {
   const titles = [trackRequest.trackName, ...trackRequest.titleAliases];
-  const listedTitle = parseListingTitle(actualFilename, { titles }).title;
+  const listedTitle = parseListingTitle(actualFilename, {
+    titles: [...titles, ...trackRequest.albumTrackTitles],
+  }).title;
   // "Artist [Album] 08 - Title" names more than the artist before the title,
   // so the last part counts when it is closer to the requested title.
   const filenameTitle =
-    readWantedTitle(listedTitle, titles)?.title ||
+    (isWantedTitle(listedTitle, titles) && listedTitle) ||
     parseFilenameArtistTitle(listedTitle, requestedArtists).title ||
     [listedTitle, claimedTitle(listedTitle)]
       .filter((option): option is string => Boolean(option))

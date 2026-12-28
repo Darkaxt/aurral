@@ -307,13 +307,8 @@ function parseFilename(
   prepared: PreparedSoulseekRequest,
 ): ParsedSoulseekFilename {
   const wanted = readWantedTitle(baseName, prepared.wantedTitles);
-  if (wanted)
-    return { artist: null, title: wanted.title, matched: false, trackNumber: wanted.trackNumber };
-  const parsed = parseFilenameArtistTitle(baseName, prepared);
-  // "Artist - 03 - Title"
-  const rest = readWantedTitle(parsed?.title, prepared.wantedTitles);
-  if (!parsed || !rest) return parsed;
-  return { ...parsed, title: rest.title, trackNumber: parsed.trackNumber ?? rest.trackNumber };
+  if (!wanted) return parseFilenameArtistTitle(baseName, prepared);
+  return { artist: null, title: wanted.title, matched: false, trackNumber: wanted.trackNumber };
 }
 
 function readAdvertisedDurationMs(item: SlskdFile) {

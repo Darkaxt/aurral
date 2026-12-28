@@ -12,6 +12,7 @@ import {
   decideRecording,
   isSameAlbumTitle,
   isSiblingTrackPosition,
+  isWantedTitle,
   MATCH_POLICY,
   parseListingTitle,
   prepareRecordingRequest,
@@ -132,13 +133,17 @@ function matcherCandidate(
   if (candidate.source === "ytdlp" && !isYoutubeSong(candidate))
     return youtubeMatcherCandidate(candidate, request);
   const titles = requestTitles(request);
+  // With the album's titles, "7 Rings" is not track 7 of the wanted "Rings".
+  const listed = candidate.path
+    ? parseListingTitle(candidate.path, {
+        titles: [...titles, ...(request.albumTrackTitles || [])],
+      }).title
+    : null;
   const title =
-    readWantedTitle(candidate.filenameTitle, titles)?.title ||
+    [listed, candidate.title].find((name) => isWantedTitle(name, titles)) ||
     candidate.filenameTitle ||
-    (candidate.path ? parseListingTitle(candidate.path, { titles }).title : null) ||
-    (readWantedTitle(candidate.title, titles)?.trackNumber === null
-      ? candidate.title
-      : candidate.cleanedTitle) ||
+    listed ||
+    candidate.cleanedTitle ||
     candidate.title;
   return {
     ...candidate,

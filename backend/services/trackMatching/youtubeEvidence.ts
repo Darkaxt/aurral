@@ -3,9 +3,9 @@ import { isPromoGroup, stripPromoDescriptors, type NameList } from "./semanticPo
 import {
   bestArtistSimilarity,
   isSameAlbumTitle,
+  isWantedTitle,
   MATCH_POLICY,
   normalizeMatchText,
-  readWantedTitle,
   titleSimilarity,
 } from "./nativeMatcher.ts";
 import type { SearchTrackRequest } from "./trackIdentity.ts";
@@ -58,9 +58,7 @@ export function parseYoutubeTitle(
     .split(/\s+\|\s+/u)
     .flatMap((part) =>
       // minipc fork: the wanted title with a dash in it stays whole.
-      readWantedTitle(part, [requestedTitle])?.trackNumber === null
-        ? [part]
-        : splitArtistTitleSegments(part) || [part],
+      isWantedTitle(part, [requestedTitle]) ? [part] : splitArtistTitleSegments(part) || [part],
     )
     .map((segment) => segment.trim())
     .filter((segment) => segment && !isPromoGroup(segment));
@@ -121,9 +119,7 @@ export function readYoutubeFile(
     .filter((name) => titleSimilarity(requestedTitle, name) < 1)
     // minipc fork: yt-dlp split the wanted title itself, so this is no artist.
     .filter(
-      (name) =>
-        readWantedTitle(`${name} - ${stripPromoDescriptors(tagTitle)}`, [requestedTitle])
-          ?.trackNumber !== null,
+      (name) => !isWantedTitle(`${name} - ${stripPromoDescriptors(tagTitle)}`, [requestedTitle]),
     );
   const tagFromVideoTitle =
     !videoTitle || normalizeMatchText(videoTitle).includes(normalizeMatchText(tagTitle));

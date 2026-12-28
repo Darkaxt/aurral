@@ -7,10 +7,10 @@ import {
 } from "./downloadJobs/trackSearchQueries.ts";
 import { getFileName, splitSceneArtistTitle } from "./trackMatching/candidateNormalizer.ts";
 import {
+  isWantedTitle,
   MATCH_POLICY,
   normalizeMatchText,
   parseListingTitle,
-  readWantedTitle,
 } from "./trackMatching/nativeMatcher.ts";
 import {
   getAdvertisedQualityRank,
@@ -148,11 +148,8 @@ function splitSoulseekTitleArtist(
   prepared: PreparedManifestSearch,
   manifest: ReleaseManifest,
 ) {
-  const wanted = readWantedTitle(
-    rawTitle,
-    manifest.tracks.map((track) => track.title),
-  );
-  if (wanted) return { title: wanted.title, artist: null };
+  const titles = manifest.tracks.map((track) => track.title);
+  if (isWantedTitle(rawTitle, titles)) return { title: rawTitle, artist: null };
   const scene = splitSceneArtistTitle(rawTitle, prepared.names);
   if (scene) return scene;
   let title = rawTitle;
