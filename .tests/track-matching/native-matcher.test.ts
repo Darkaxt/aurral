@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   decideRecording,
   MATCH_POLICY,
+  pairTracksWithFiles,
   parseListingTitle,
   titleSimilarity,
   verifyDownloadedRecording,
@@ -657,4 +658,36 @@ test("dual-script requests and files match across single-script renditions witho
       `reject verify ${reqTitle} -> ${candTitle}`,
     );
   }
+});
+
+test("two letters off in a short title is another song, one is a misspelling", () => {
+  assert.equal(titleSimilarity("Empire", "Vampire"), 0);
+  assert.equal(titleSimilarity("Home", "Hope"), 0);
+  assert.ok(titleSimilarity("Colours", "Colors") >= MATCH_POLICY.minTitleSimilarity);
+  assert.ok(
+    titleSimilarity("Protectors of the Earth", "Protector of Earth") >=
+      MATCH_POLICY.minTitleSimilarity,
+  );
+  const vampire = { title: "Vampire", artists: ["Brooklyn Duo"], durationMs: 200500 };
+  const decided = decideRecording(
+    { title: "Empire", artists: ["Brooklyn Duo"], durationMs: 200000 },
+    [vampire],
+  );
+  assert.equal(decided.selectedIndex, null);
+});
+
+test("a listing with part of a huge album is paired without weighing the absent tracks", () => {
+  const edges = Array.from({ length: 862 }, (_, trackIndex) =>
+    trackIndex % 3 === 0 ? [{ trackIndex, fileIndex: trackIndex / 3, score: 1 }] : [],
+  );
+  const started = performance.now();
+  for (let folder = 0; folder < 5; folder += 1) {
+    const paired = pairTracksWithFiles(edges, 288);
+    assert.equal(paired.pairs.length, 288);
+    assert.deepEqual(paired.pairs[1], { trackIndex: 3, fileIndex: 1, score: 1 });
+    assert.equal(paired.unassignedTrackIndexes.length, 574);
+    assert.deepEqual(paired.unassignedFileIndexes, []);
+  }
+  // Weighing all 862 tracks takes several seconds.
+  assert.ok(performance.now() - started < 1500);
 });

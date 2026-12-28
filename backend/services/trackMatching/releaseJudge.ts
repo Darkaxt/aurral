@@ -3,7 +3,6 @@ import {
   comparePosition,
   compareRecording,
   keyedArtistSimilarity,
-  keySimilarity,
   MATCH_POLICY,
   normalizeMatchText,
   pairTracksWithFiles,
@@ -13,6 +12,7 @@ import {
   requestedArtistKeys,
   titleKey,
   titleMatchText,
+  titleKeySimilarity,
 } from "./nativeMatcher.ts";
 import {
   labelContradictions,
@@ -508,7 +508,7 @@ function judgePair(
   const similarTitle = entry.titles.some(
     (title) =>
       readsAsTitle(title, fileTitle) &&
-      keySimilarity(title.key, fileTitle.key) >= policy.minTitleSimilarity,
+      titleKeySimilarity(title.key, fileTitle.key) >= policy.minTitleSimilarity,
   );
   if (titled && !similarTitle && !sameRecording && !sameIsrc) {
     return buildBlockedPairEdge(fileIndex, trackIndex, ["title"], false, null);

@@ -725,8 +725,12 @@ function labelAllowedVariants(allowed: Set<string>, requested: RequestedNames) {
     (track) => track.discNumber ?? 1,
   ).values()) {
     if (disc.length * 4 < requested.releaseTracks.length) continue;
+    // Every track of a release reads all the others here, so a title without
+    // a version word is passed over first.
     const versions = disc.map((track) =>
-      contextVariants(withoutNames(track.title, requested.names)),
+      ANY_EXTRACT_VARIANT_HINT.test(track.title ?? "")
+        ? contextVariants(withoutNames(track.title, requested.names))
+        : new Set<string>(),
     );
     if (versions.filter((found) => found.size > 0).length * 2 < disc.length) continue;
     for (const found of versions) for (const variant of found) labelAllowed.add(variant);

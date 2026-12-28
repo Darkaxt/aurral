@@ -212,6 +212,13 @@ export function keySimilarity(a: string | null | undefined, b: string | null | u
   return 1 - distance(a, b) / Math.max(a.length, b.length);
 }
 
+// In a title of up to eight letters, two that differ make another word, such
+// as "Vampire" for "Empire".
+export function titleKeySimilarity(a: string | null | undefined, b: string | null | undefined) {
+  const score = keySimilarity(a, b);
+  return Math.max(a?.length ?? 0, b?.length ?? 0) <= 8 && score < 0.8 ? 0 : score;
+}
+
 function similarity(left: string | null | undefined, right: string | null | undefined) {
   return keySimilarity(normalizeMatchText(left), normalizeMatchText(right));
 }
@@ -631,15 +638,15 @@ function hasPreparedNonLatinTitleContradiction(
 }
 
 function compareTitleVariants(left: PreparedTitleVariant, right: PreparedTitleVariant) {
-  let best = keySimilarity(left.key, right.key);
+  let best = titleKeySimilarity(left.key, right.key);
   if (best === 1) return 1;
   if (!right.mixed && left.renditions.length) {
     for (const rendition of left.renditions) {
-      best = Math.max(best, keySimilarity(rendition.key, right.key));
+      best = Math.max(best, titleKeySimilarity(rendition.key, right.key));
     }
   } else if (!left.mixed && right.renditions.length) {
     for (const rendition of right.renditions) {
-      best = Math.max(best, keySimilarity(left.key, rendition.key));
+      best = Math.max(best, titleKeySimilarity(left.key, rendition.key));
     }
   }
   return best;
@@ -850,21 +857,29 @@ export function pairTracksWithFiles<Edge extends { fileIndex: number; score: num
   edges: Edge[][],
   fileCount: number,
 ) {
+  // Only tracks and files that can pair are weighed. The cost is cubic, and a
+  // few files of an 862-track album would otherwise take seconds a folder.
+  const trackIndexes = edges.flatMap((trackEdges, index) => (trackEdges.length ? [index] : []));
+  const fileIndexes = [
+    ...new Set(edges.flatMap((trackEdges) => trackEdges.map((edge) => edge.fileIndex))),
+  ].sort((left, right) => left - right);
+  const columnForFile = new Map(fileIndexes.map((fileIndex, column) => [fileIndex, column]));
   const cardinalityBonus = edges.length + 1;
-  const weights = edges.map((trackEdges) => {
-    const row = new Array<number>(fileCount + edges.length).fill(0);
-    for (const edge of trackEdges) {
-      row[edge.fileIndex] = cardinalityBonus + edge.score;
+  const weights = trackIndexes.map((trackIndex) => {
+    const row = new Array<number>(fileIndexes.length + trackIndexes.length).fill(0);
+    for (const edge of edges[trackIndex] ?? []) {
+      const column = columnForFile.get(edge.fileIndex);
+      if (column !== undefined) row[column] = cardinalityBonus + edge.score;
     }
     return row;
   });
-  const assignedColumns = edges.length && fileCount ? maximumWeightColumns(weights) : [];
+  const assignedColumns = weights.length ? maximumWeightColumns(weights) : [];
   const trackForFile = new Array<number>(fileCount).fill(-1);
-  const pairs = assignedColumns.flatMap((fileIndex, trackIndex) => {
-    const edge =
-      fileIndex < fileCount
-        ? edges[trackIndex]?.find((item) => item.fileIndex === fileIndex)
-        : null;
+  const pairs = assignedColumns.flatMap((column, row) => {
+    const trackIndex = trackIndexes[row];
+    const fileIndex = fileIndexes[column];
+    if (trackIndex === undefined || fileIndex === undefined) return [];
+    const edge = edges[trackIndex]?.find((item) => item.fileIndex === fileIndex);
     if (!edge) return [];
     trackForFile[fileIndex] = trackIndex;
     return [{ ...edge, trackIndex, fileIndex }];
@@ -1025,7 +1040,7 @@ export function titleSimilarity(
   requested: string | null | undefined,
   offered: string | null | undefined,
 ) {
-  return keySimilarity(titleKey(requested), titleKey(offered));
+  return titleKeySimilarity(titleKey(requested), titleKey(offered));
 }
 
 const spelledOut = (title: string | null | undefined) =>
