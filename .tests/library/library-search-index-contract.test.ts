@@ -343,3 +343,59 @@ test("short searches match accented names through folded search documents", asyn
     ["Édith Piaf"],
   );
 });
+
+test("a short search that most tracks match fills the first page, and works inside an album too", async () => {
+  const { getLibraryPage } = await import("../../backend/services/libraryQueryService.ts");
+  const artist = libraryStore.upsertLibraryArtist({
+    identityKey: "majority:artist",
+    name: "Édouard",
+    syncSearch: true,
+  });
+  const album = libraryStore.upsertLibraryAlbum({
+    identityKey: "majority:album",
+    artistId: artist.id,
+    title: "Chants",
+    albumArtist: artist.name,
+    syncSearch: true,
+  });
+  const titles = Array.from({ length: 30 }, (_, index) => `Chant ${index + 10}`);
+  for (const [index, title] of [...titles, "Never Downloaded"].entries()) {
+    const track = libraryStore.upsertLibraryTrack({
+      identityKey: `majority:${index}`,
+      title,
+      artistName: artist.name,
+    });
+    libraryStore.linkLibraryAlbumTrack({ albumId: album.id, trackId: track.id });
+    searchIndex.syncLibrarySearchTrack(track.id);
+    if (title === "Never Downloaded") continue;
+    libraryStore.upsertLibraryMediaFile({
+      trackId: track.id,
+      albumId: album.id,
+      source: "aurral",
+      path: `/majority/${index}.flac`,
+    });
+  }
+
+  for (const query of ["ed", "édouard"]) {
+    const page = getLibraryPage({ kind: "tracks", query, pageSize: 10 });
+    assert.ok(page.total >= 30, query);
+    assert.deepEqual(
+      page.items.map((item) => item.title),
+      titles.slice(0, 10),
+      query,
+    );
+    const inAlbum = getLibraryPage({
+      kind: "tracks",
+      query,
+      albumId: album.id,
+      availableOnly: false,
+      pageSize: 50,
+    });
+    assert.equal(inAlbum.total, 31, query);
+    assert.ok(inAlbum.items.some((item) => item.title === "Never Downloaded"));
+  }
+  assert.equal(
+    getLibraryPage({ kind: "tracks", query: "zz", albumId: album.id, availableOnly: false }).total,
+    0,
+  );
+});

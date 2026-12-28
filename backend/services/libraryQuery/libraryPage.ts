@@ -335,6 +335,7 @@ function buildPageQuery(input: PageQueryInput, media = defaultPageMedia(input)) 
   const entityKind = ENTITY_KIND_SINGULAR[input.kind];
   const idExpression = ENTITY_ID_EXPRESSION[input.kind];
   let from = source.from;
+  let usesFts = false;
 
   if (input.favorites) {
     from += `
@@ -356,6 +357,7 @@ function buildPageQuery(input: PageQueryInput, media = defaultPageMedia(input)) 
         ON search_fts.rowid = search_document.id
         AND library_search_fts MATCH ?`;
       joinParameters.push(searchIndexed.match);
+      usesFts = true;
     }
     where.push(searchTermsSql(searchIndexed));
     parameters.push(...searchIndexed.terms);
@@ -388,6 +390,7 @@ function buildPageQuery(input: PageQueryInput, media = defaultPageMedia(input)) 
     orderBy,
     orderParameters,
     groupBy: source.groupBy,
+    usesFts,
   };
 }
 
@@ -492,9 +495,18 @@ function buildAlbumTrackPageQuery(
     parameters.push(Number(options.artistId));
   }
   if (options.query) {
-    const filter = likeFilter(ALBUM_TRACK_SEARCH_FIELDS, options.query);
-    conditions.push(filter.sql);
-    parameters.push(...filter.parameters);
+    const search = parseLibrarySearch(options.query);
+    if (search?.indexed) {
+      conditions.push(`EXISTS (
+        SELECT 1 FROM library_search_documents AS search_document
+        WHERE search_document.entity_kind = 'track' AND search_document.entity_id = track.id
+          AND ${searchTermsSql(search)})`);
+      parameters.push(...search.terms);
+    } else {
+      const filter = likeFilter(ALBUM_TRACK_SEARCH_FIELDS, options.query);
+      conditions.push(filter.sql);
+      parameters.push(...filter.parameters);
+    }
   }
   if (options.genre) {
     const predicate = trackGenrePredicate(options.genre);
@@ -952,13 +964,9 @@ function queryEntityPageIdsAndTotal(
     });
     if (fastIds !== null) return { total, ids: fastIds };
   }
-  const broadTrackSearch = isBroadTrackNameSearch(
-    input,
-    queryDefinition.groupBy,
-    currentOffset,
-    currentPageSize,
-    total,
-  );
+  const broadTrackSearch =
+    queryDefinition.usesFts &&
+    isBroadTrackNameSearch(input, queryDefinition.groupBy, currentOffset, currentPageSize, total);
   const pageQuery = broadTrackSearch
     ? `SELECT track.id AS page_id
        FROM library_tracks AS track INDEXED BY idx_library_tracks_title
